@@ -1,0 +1,5 @@
+{
+  "extends": "@smartprop/config/tsconfig/node.json",
+  "compilerOptions": { "noEmit": true, "rootDir": ".", "exactOptionalPropertyTypes": false },
+  "include": ["src", "*.config.ts", "*.config.js"]
+}

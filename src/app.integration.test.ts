@@ -1,0 +1,109 @@
+import { pino } from "pino";
+import request from "supertest";
+import { describe, expect, it } from "vitest";
+import { z } from "zod";
+import { createApp } from "./app.js";
+import type { Env } from "./config/env.js";
+import { AppError } from "./shared/errors/AppError.js";
+import { catchAsync } from "./shared/utils/catchAsync.js";
+
+const logger = pino({ level: "silent" });
+
+function build(nodeEnv: Env["NODE_ENV"], healthChecks: Array<() => boolean> = []) {
+  return createApp({
+    env: { NODE_ENV: nodeEnv, CORS_ORIGINS: ["http://allowed.test"] },
+    logger,
+    healthChecks,
+    registerRoutes: (app) => {
+      app.get(
+        "/boom",
+        catchAsync(async () => {
+          throw new Error("secreto interno: password=123");
+        }),
+      );
+      app.get("/forbidden", () => {
+        throw new AppError("Prohibido", 403);
+      });
+      app.get(
+        "/zod",
+        catchAsync(async (req) => {
+          z.object({ n: z.number() }).parse(req.query);
+        }),
+      );
+      app.post("/echo", (_req, res) => {
+        res.json({ ok: true });
+      });
+    },
+  });
+}
+
+describe("GET /health", () => {
+  it("responde 200 con el formato estandar y headers de seguridad", async () => {
+    const res = await request(build("test")).get("/health");
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({ status: "success", data: { status: "ok" } });
+    expect(typeof res.body.data.uptimeSeconds).toBe("number");
+    expect(res.headers["x-powered-by"]).toBeUndefined();
+    expect(res.headers["x-content-type-options"]).toBe("nosniff");
+  });
+
+  it("responde 503 en formato de error si un chequeo falla", async () => {
+    const res = await request(build("production", [() => false])).get("/health");
+    expect(res.status).toBe(503);
+    expect(res.body).toEqual({ status: "error", message: "Servicio no disponible" });
+  });
+
+  it("aplica CORS solo a los origenes configurados", async () => {
+    const app = build("test");
+    const allowed = await request(app).get("/health").set("Origin", "http://allowed.test");
+    const denied = await request(app).get("/health").set("Origin", "http://evil.test");
+    expect(allowed.headers["access-control-allow-origin"]).toBe("http://allowed.test");
+    expect(denied.headers["access-control-allow-origin"]).toBeUndefined();
+  });
+});
+
+describe("rutas inexistentes", () => {
+  it("responde 404 en el formato estandar", async () => {
+    const res = await request(build("test")).get("/no-existe");
+    expect(res.status).toBe(404);
+    expect(res.body).toEqual({ status: "fail", message: "Recurso no encontrado" });
+  });
+});
+
+describe("errores en handlers", () => {
+  it("un error no controlado responde 500 y en produccion no filtra stack ni mensaje", async () => {
+    const res = await request(build("production")).get("/boom");
+    expect(res.status).toBe(500);
+    expect(res.body).toEqual({ status: "error", message: "Error interno del servidor" });
+    expect(JSON.stringify(res.body)).not.toContain("secreto");
+  });
+
+  it("fuera de produccion incluye el stack para depurar", async () => {
+    const res = await request(build("development")).get("/boom");
+    expect(res.status).toBe(500);
+    expect(res.body.status).toBe("error");
+    expect(typeof res.body.stack).toBe("string");
+  });
+
+  it("un AppError conserva su codigo y mensaje", async () => {
+    const res = await request(build("production")).get("/forbidden");
+    expect(res.status).toBe(403);
+    expect(res.body).toEqual({ status: "fail", message: "Prohibido" });
+  });
+
+  it("un ZodError responde 400 con el detalle por campo", async () => {
+    const res = await request(build("production")).get("/zod");
+    expect(res.status).toBe(400);
+    expect(res.body.status).toBe("fail");
+    expect(res.body.errors).toEqual([expect.objectContaining({ field: "n" })]);
+  });
+
+  it("un JSON malformado responde 400 en el formato estandar", async () => {
+    const res = await request(build("production"))
+      .post("/echo")
+      .set("Content-Type", "application/json")
+      .send("{malformado");
+    expect(res.status).toBe(400);
+    expect(res.body).toEqual({ status: "fail", message: "Solicitud invalida" });
+  });
+});
