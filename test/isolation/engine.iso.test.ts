@@ -6,9 +6,9 @@ import {
   defineCanaryRoutes,
   defineVulnerableRoutes,
   VULNERABLE_ROUTES,
-} from "./coverage/canary-routes.js";
-import { ROUTE_CASES } from "./coverage/route-cases.js";
-import { ROUTE_EXEMPTIONS } from "./coverage/route-exemptions.js";
+} from "./cases/canary-routes.js";
+import { ROUTE_CASES } from "./cases/route-cases.js";
+import { ROUTE_EXEMPTIONS } from "./cases/route-exemptions.js";
 import { routeKey, type RouteCase } from "./engine/cases.js";
 import { auditCoverage, runRouteCase } from "./engine/routes-engine.js";
 

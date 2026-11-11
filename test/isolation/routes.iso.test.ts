@@ -2,16 +2,16 @@ import request from "supertest";
 import { afterAll, describe, expect, it } from "vitest";
 import { listRoutes } from "../../src/shared/http/route-registry.js";
 import { startIsolationWorld } from "../../test-utils/isolation-world.js";
-import { ROUTE_CASES } from "./coverage/route-cases.js";
-import { ROUTE_EXEMPTIONS } from "./coverage/route-exemptions.js";
+import { ROUTE_CASES } from "./cases/route-cases.js";
+import { ROUTE_EXEMPTIONS } from "./cases/route-exemptions.js";
 import { routeKey } from "./engine/cases.js";
 import { auditCoverage, runRouteCase, tenantMarkers } from "./engine/routes-engine.js";
 
 /**
  * SEC-01 / SEC-02 / SEC-11 / SEC-14 / SEC-15 GENERADOS DESDE EL REGISTRO DE RUTAS DE PRODUCCION.
  * Se arma la app real (`createApp` + `registerModuleRoutes`), se enumera `listRoutes()` y por cada ruta se
- * genera su prueba. Una ruta agregada sin caso en `coverage/route-cases.ts` (o exencion con motivo en
- * `coverage/route-exemptions.ts`) hace fallar la suite. El motor se prueba aparte, contra rutas canario
+ * genera su prueba. Una ruta agregada sin caso en `cases/route-cases.ts` (o exencion con motivo en
+ * `cases/route-exemptions.ts`) hace fallar la suite. El motor se prueba aparte, contra rutas canario
  * y rutas deliberadamente vulnerables, en `engine.iso.test.ts`.
  */
 const world = await startIsolationWorld();

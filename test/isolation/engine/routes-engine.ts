@@ -38,7 +38,7 @@ const KINDS_BY_SURFACE: Record<RouteMeta["surface"], readonly RouteCase["kind"][
 };
 
 const COVERAGE_FILES =
-  "test/isolation/coverage/route-cases.ts (caso) o test/isolation/coverage/route-exemptions.ts (exencion con motivo, revisada por un humano)";
+  "test/isolation/cases/route-cases.ts (caso) o test/isolation/cases/route-exemptions.ts (exencion con motivo, revisada por un humano)";
 
 /** Problemas de cobertura entre las rutas registradas y los registros de casos y exenciones. */
 export function auditCoverage(
