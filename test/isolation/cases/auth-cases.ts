@@ -20,6 +20,9 @@ import type { CustomCase } from "../engine/cases.js";
  * lista de violaciones. El comun a todos: lo que hace A no cambia a B y nada de B aparece en lo que A recibe.
  */
 
+/** Ventana de gracia del refresh (default de `AuthConfig.refreshReuseGraceSeconds`). */
+const REFRESH_REUSE_GRACE_SECONDS = 10;
+
 const PATHS = {
   login: "/api/v1/auth/login",
   twoFactor: "/api/v1/auth/login/2fa",
@@ -210,6 +213,88 @@ const twoFactor: CustomCase = {
         if (upd.rowCount !== 0) out.push("superadmin modifico usuarios de un tenant");
       });
     }
+    // Contrato del desafio (un solo uso, reintento por Set-Cookie). Paso TOTP nuevo: el de arriba ya se uso.
+    world.clock.advance(60_000);
+    const first = await post(world, PATHS.login, loginBody(world.passwords.root));
+    const c1 = parseSetCookies(first).sp_2fa?.value;
+    if (!c1) {
+      out.push("el login del superadmin no entrego desafio de 2FA");
+    } else {
+      const wrongCode = world.harness.totp(5); // fuera de la ventana: siempre incorrecto
+      const bad = await post(
+        world,
+        PATHS.twoFactor,
+        { code: wrongCode },
+        cookieHeader({ challenge: c1 }),
+      );
+      const c2 = parseSetCookies(bad).sp_2fa?.value;
+      if (bad.status !== 401 || !c2 || c2 === c1) {
+        out.push(
+          "2FA con codigo incorrecto: debe dar 401 con un desafio de reintento NUEVO en Set-Cookie",
+        );
+      }
+      if (parseSetCookies(bad).sp_access)
+        out.push("2FA con codigo incorrecto entrego un access token");
+      // El desafio ya usado no se reutiliza (nonce consumido), ni siquiera con el codigo correcto.
+      const replay = await post(
+        world,
+        PATHS.twoFactor,
+        { code: world.harness.totp() },
+        cookieHeader({ challenge: c1 }),
+      );
+      if (replay.status !== 401 || parseSetCookies(replay).sp_access) {
+        out.push("un desafio de 2FA ya consumido se pudo reutilizar");
+      }
+      if (c2) {
+        const ok = await post(
+          world,
+          PATHS.twoFactor,
+          { code: world.harness.totp() },
+          cookieHeader({ challenge: c2 }),
+        );
+        if (ok.status !== 200 || !parseSetCookies(ok).sp_access) {
+          out.push(`2FA con el desafio de reintento y el codigo correcto: respondio ${ok.status}`);
+        }
+        const again = await post(
+          world,
+          PATHS.twoFactor,
+          { code: world.harness.totp() },
+          cookieHeader({ challenge: c2 }),
+        );
+        if (again.status !== 401 || parseSetCookies(again).sp_access) {
+          out.push("el desafio de reintento se pudo usar dos veces");
+        }
+      }
+    }
+    // Un desafio emitido para un usuario de A o de B no abre sesion de superadmin ni toca nada.
+    world.clock.advance(60_000); // un paso TOTP nuevo: el codigo correcto de arriba ya se uso
+    const beforeForeign = {
+      a: await snapshotTenant(world.migrator, world.seed.a.id),
+      b: await bState(world),
+    };
+    for (const userId of [world.seed.a.ownerId, world.seed.b.ownerId, world.seed.a.agentId]) {
+      const foreign = await post(
+        world,
+        PATHS.twoFactor,
+        { code: world.harness.totp() },
+        cookieHeader({ challenge: world.harness.challenge.issue(userId).value }),
+      );
+      const cookies = parseSetCookies(foreign);
+      if (foreign.status !== 401 || cookies.sp_access || cookies.sp_refresh) {
+        out.push(`un desafio de un usuario de tenant (${userId}) abrio una sesion o no dio 401`);
+      }
+      leaks("2FA con desafio ajeno", foreign.text, world, out);
+    }
+    const afterForeign = {
+      a: diffSnapshots(beforeForeign.a, await snapshotTenant(world.migrator, world.seed.a.id)),
+      b: diffSnapshots(beforeForeign.b, await bState(world)),
+    };
+    if (afterForeign.a.length + afterForeign.b.length > 0) {
+      out.push(
+        `2FA con desafios ajenos: cambiaron tenants: ${[...afterForeign.a, ...afterForeign.b].join(", ")}`,
+      );
+    }
+
     const changedA = diffSnapshots(beforeA, await snapshotTenant(world.migrator, world.seed.a.id));
     const changedB = diffSnapshots(beforeB, await bState(world));
     if (changedA.length + changedB.length > 0) {
@@ -234,13 +319,43 @@ const refresh: CustomCase = {
     if (rotated.status !== 200 || !next)
       out.push(`refresh de A: respondio ${rotated.status}, se esperaba 200`);
     leaks("refresh de A", rotated.text, world, out);
-    // Reutilizar el ya rotado revoca la sesion de A... y solo la de A.
-    const reuse = await post(world, PATHS.refresh, {}, cookieHeader({ refresh: a.refresh }));
-    if (reuse.status !== 401)
-      out.push(`refresh reutilizado: respondio ${reuse.status}, se esperaba 401`);
+    // Rama 1: reutilizacion DENTRO de la ventana de gracia (carrera de dos pedidos del mismo navegador):
+    // 401 sin Set-Cookie (el navegador conserva sus cookies), la familia de A sigue viva y B no cambia.
+    const early = await post(world, PATHS.refresh, {}, cookieHeader({ refresh: a.refresh }));
+    if (early.status !== 401)
+      out.push(
+        `refresh reutilizado dentro de la gracia: respondio ${early.status}, se esperaba 401`,
+      );
+    if (early.headers["set-cookie"] !== undefined)
+      out.push("refresh reutilizado dentro de la gracia: no debe fijar ni borrar cookies");
+    let newest = next;
     if (next) {
-      const afterReuse = await post(world, PATHS.refresh, {}, cookieHeader({ refresh: next }));
-      if (afterReuse.status !== 401) out.push("la familia de A no se revoco tras la reutilizacion");
+      const alive = await post(world, PATHS.refresh, {}, cookieHeader({ refresh: next }));
+      newest = parseSetCookies(alive).sp_refresh?.value;
+      if (alive.status !== 200 || !newest)
+        out.push("la familia de A se revoco dentro de la ventana de gracia (debia seguir viva)");
+    }
+    const midChange = diffSnapshots(beforeB, await bState(world));
+    if (midChange.length > 0)
+      out.push(`refresh de A dentro de la gracia: el tenant B CAMBIO: ${midChange.join(", ")}`);
+
+    // Rama 2: pasada la ventana, reutilizar un token ya rotado revoca TODA la familia de A (y solo la de A).
+    world.clock.advance((REFRESH_REUSE_GRACE_SECONDS + 1) * 1000);
+    const late = await post(world, PATHS.refresh, {}, cookieHeader({ refresh: a.refresh }));
+    if (late.status !== 401)
+      out.push(`refresh reutilizado fuera de la gracia: respondio ${late.status}, se esperaba 401`);
+    if (parseSetCookies(late).sp_refresh?.attrs.includes("Max-Age=0") !== true)
+      out.push("refresh reutilizado fuera de la gracia: debe borrar las cookies (Max-Age=0)");
+    for (const token of [next, newest]) {
+      if (!token) continue;
+      const dead = await post(world, PATHS.refresh, {}, cookieHeader({ refresh: token }));
+      if (dead.status !== 401)
+        out.push("la familia de A no se revoco tras la reutilizacion tardia");
+    }
+    const rotatedAccess = parseSetCookies(rotated).sp_access?.value;
+    if (rotatedAccess) {
+      const probe = await request(world.app).get("/api/v1/users").set(bearer(rotatedAccess));
+      if (probe.status !== 401) out.push("el access token de la familia revocada sigue sirviendo");
     }
     const garbage = await post(
       world,
@@ -386,7 +501,7 @@ const reset: CustomCase = {
 /** `POST /tenant/transfer-ownership` (panel): el `userId` del body es un recurso por ID, no un `:param`. */
 const transferOwnership: CustomCase = {
   kind: "custom",
-  covers: ["SEC-01"],
+  covers: ["SEC-01", "SEC-15"],
   async run(world) {
     const out: string[] = [];
     await world.reset();
@@ -411,6 +526,43 @@ const transferOwnership: CustomCase = {
     const changed = diffSnapshots(beforeB, await bState(world));
     if (changed.length > 0)
       out.push(`transferir titularidad: el tenant B CAMBIO: ${changed.join(", ")}`);
+
+    // Dos transferencias simultaneas del mismo titular: una entra, la otra no, y queda UN solo titular.
+    const owners = async (tenantId: string) =>
+      Number(
+        (
+          await world.migrator.query<{ n: string }>(
+            `SELECT count(*) AS n FROM "User" WHERE "tenantId" = $1 AND "role" = 'owner'`,
+            [tenantId],
+          )
+        ).rows[0]!.n,
+      );
+    const ownersB = await owners(world.seed.b.id);
+    const results = await Promise.all([send(world.seed.a.agentId), send(world.adminIds.a)]);
+    const statuses = results.map((res) => res.status).sort();
+    if (statuses.filter((status) => status === 200).length !== 1) {
+      out.push(
+        `dos transferencias simultaneas: estados ${statuses.join(",")}; debia entrar exactamente una`,
+      );
+    }
+    // La perdedora lee el titular con FOR UPDATE (409) o ya no autentica porque el titular perdio sus sesiones.
+    for (const loser of results.filter((res) => res.status !== 200)) {
+      if (![401, 403, 409].includes(loser.status)) {
+        out.push(
+          `la transferencia perdedora respondio ${loser.status}, se esperaba 409 (o 401/403 si ya no autentica)`,
+        );
+      }
+    }
+    if ((await owners(world.seed.a.id)) !== 1)
+      out.push("el tenant A no quedo con exactamente un titular");
+    if ((await owners(world.seed.b.id)) !== ownersB)
+      out.push("cambio la cantidad de titulares de B");
+    const afterRace = diffSnapshots(beforeB, await bState(world));
+    if (afterRace.length > 0) {
+      out.push(`transferencias simultaneas en A: el tenant B CAMBIO: ${afterRace.join(", ")}`);
+    }
+    // Deja el mundo como estaba: los casos siguientes usan al titular original de A.
+    await world.reset();
     return out;
   },
 };
