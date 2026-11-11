@@ -4,6 +4,7 @@ import { PostgreSqlContainer, type StartedPostgreSqlContainer } from "@testconta
 import { Client } from "pg";
 import { bootstrapRoles, type RolePasswords } from "../src/db/roles.js";
 import { connectSequelize, migrateUp } from "./migrations.js";
+import { stopContainer } from "./stop-container.js";
 
 /** Misma imagen que `docker-compose.test.yml` y que produccion (Railway). */
 export const POSTGRES_IMAGE = "postgres:16";
@@ -106,7 +107,7 @@ export async function startPostgres(options: StartPostgresOptions = {}): Promise
     async stop() {
       if (stopped) return;
       stopped = true;
-      await container.stop({ remove: true, removeVolumes: true });
+      await stopContainer(container);
     },
   };
 

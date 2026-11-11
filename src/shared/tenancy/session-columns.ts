@@ -8,24 +8,36 @@ import { requireContext } from "./context.js";
  * ve y modifica sus propias filas; la clave siempre viaja por `bind`, nunca interpolada).
  */
 
-/** Marca una sesion como verificada con 2FA (la escribe `login/2fa` tras validar el codigo; la rotacion la hereda). */
+/**
+ * Marca una sesion como verificada con 2FA (la escribe `login/2fa` tras validar el codigo; la rotacion la hereda).
+ * Ademas de RLS, la consulta exige que el token sea del usuario (`userId`): una segunda barrera si un `tokenId`
+ * ajeno llegara hasta aca.
+ */
 export async function markSessionMfa(
   sequelize: Sequelize,
   tokenId: string,
+  userId: string,
   at: Date,
 ): Promise<void> {
-  await sequelize.query(`UPDATE "RefreshToken" SET "mfaVerifiedAt" = $1 WHERE "id" = $2`, {
-    bind: [at, tokenId],
-    transaction: requireContext().transaction,
-    type: QueryTypes.UPDATE,
-  });
+  await sequelize.query(
+    `UPDATE "RefreshToken" SET "mfaVerifiedAt" = $1 WHERE "id" = $2 AND "userId" = $3`,
+    {
+      bind: [at, tokenId, userId],
+      transaction: requireContext().transaction,
+      type: QueryTypes.UPDATE,
+    },
+  );
 }
 
 /** Instante en que el refresh token (y con el, su sesion) paso el 2FA, o `null` si no lo hizo. */
-export async function readSessionMfa(sequelize: Sequelize, tokenId: string): Promise<Date | null> {
+export async function readSessionMfa(
+  sequelize: Sequelize,
+  tokenId: string,
+  userId: string,
+): Promise<Date | null> {
   const rows = await sequelize.query<{ mfaVerifiedAt: Date | null }>(
-    `SELECT "mfaVerifiedAt" FROM "RefreshToken" WHERE "id" = $1`,
-    { bind: [tokenId], transaction: requireContext().transaction, type: QueryTypes.SELECT },
+    `SELECT "mfaVerifiedAt" FROM "RefreshToken" WHERE "id" = $1 AND "userId" = $2`,
+    { bind: [tokenId, userId], transaction: requireContext().transaction, type: QueryTypes.SELECT },
   );
   return rows[0]?.mfaVerifiedAt ?? null;
 }

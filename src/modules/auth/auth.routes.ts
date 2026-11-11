@@ -16,6 +16,7 @@ import type { RateLimiter } from "../../shared/ratelimit/index.js";
 import { resolveAuthConfig, SCOPES, type AuthConfig } from "./auth.config.js";
 import { createAuthController, requireTrustedOrigin } from "./auth.controller.js";
 import { createAuthService, type AuthService } from "./auth.service.js";
+import { createAuthObservability, type AuthObservability } from "./observability.js";
 import { createCredentialsService, type CredentialsService } from "./credentials.service.js";
 
 const FIFTEEN_MINUTES_MS = 15 * 60 * 1000;
@@ -31,7 +32,9 @@ export interface AuthModuleDeps {
   /** Sal del rate limiter (marca de codigos TOTP usados). */
   rateLimitSalt: string;
   config?: Partial<AuthConfig>;
-  logger?: Pick<Logger, "error">;
+  logger?: Pick<Logger, "error"> & Partial<Pick<Logger, "info">>;
+  /** Conteos tecnicos sin datos personales; si falta se crea uno (visible en `AuthModule.observability`). */
+  observability?: AuthObservability;
   /** Solo pruebas. */
   lookups?: Lookups;
 }
@@ -40,6 +43,7 @@ export interface AuthModule {
   auth: AuthService;
   credentials: CredentialsService;
   config: AuthConfig;
+  observability: AuthObservability;
 }
 
 /**
@@ -54,7 +58,12 @@ export function registerAuthRoutes(registry: RouteRegistry, deps: AuthModuleDeps
     ...deps.config,
     challengeTtlSeconds: deps.challenge.ttlSeconds,
   });
-  const auth = createAuthService({ ...deps, config });
+  const observability =
+    deps.observability ??
+    createAuthObservability(
+      deps.logger?.info ? { info: (f, m) => deps.logger?.info?.(f, m) } : undefined,
+    );
+  const auth = createAuthService({ ...deps, config, observability });
   const credentials = createCredentialsService({
     sequelize: deps.sequelize,
     clock: deps.clock,
@@ -142,5 +151,5 @@ export function registerAuthRoutes(registry: RouteRegistry, deps: AuthModuleDeps
       handler: controller.resetPassword,
     });
 
-  return { auth, credentials, config };
+  return { auth, credentials, config, observability };
 }

@@ -24,7 +24,10 @@ export interface AuthConfig {
   totpWindow: number;
   /** Origenes que pueden llamar a los endpoints que leen cookies (el resto: 403). */
   allowedOrigins: readonly string[];
-  /** Duracion minima de `POST /auth/password/forgot` (tiempo parejo exista o no la cuenta). */
+  /**
+   * Piso de `POST /auth/password/forgot` (tiempo parejo exista o no la cuenta). Holgado a proposito (>= 300 ms
+   * en produccion): el p99 del camino real solo lo sube, y con pocas muestras manda el piso.
+   */
   forgotMinDurationMs: number;
   /** Costo de bcrypt. En produccion siempre `BCRYPT_COST` (12); las pruebas pueden bajarlo. */
   bcryptCost: number;
@@ -60,7 +63,7 @@ export const DEFAULT_AUTH_CONFIG: AuthConfig = {
   twoFactorWindowMs: 5 * 60 * 1000,
   totpWindow: 1,
   allowedOrigins: [],
-  forgotMinDurationMs: 300,
+  forgotMinDurationMs: 500,
   bcryptCost: BCRYPT_COST,
   forgotMaxDurationMs: 2_000,
   refreshReuseGraceSeconds: 10,

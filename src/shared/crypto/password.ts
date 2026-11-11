@@ -1,6 +1,8 @@
 import { randomBytes } from "node:crypto";
 import bcrypt from "bcryptjs";
-import { Semaphore } from "./semaphore.js";
+import type { ErrorCode } from "@smartprop/shared";
+import { AppError } from "../errors/AppError.js";
+import { Semaphore, SemaphoreFullError, type SemaphoreStats } from "./semaphore.js";
 
 /** Costo de bcrypt (SEC-07 / T7: >= 12). */
 export const BCRYPT_COST = 12;
@@ -26,21 +28,63 @@ export class PasswordTooLongError extends Error {
 /** Tareas de bcrypt simultaneas por proceso (configurable con `configurePasswordHashing`). */
 export const DEFAULT_PASSWORD_HASH_CONCURRENCY = 4;
 
-let gate = new Semaphore(DEFAULT_PASSWORD_HASH_CONCURRENCY);
+/** Pedidos de bcrypt que pueden esperar turno por proceso; el siguiente se rechaza (429). */
+export const DEFAULT_PASSWORD_HASH_MAX_QUEUE = 64;
 
-/** Fija el maximo de hashes/comparaciones bcrypt simultaneas (M4). Lo llama el arranque con la configuracion. */
-export function configurePasswordHashing(options: { maxConcurrency: number }): void {
-  gate = new Semaphore(options.maxConcurrency);
+/** Estimacion gruesa de lo que tarda un hash a costo 12 (ms), para sugerir el `Retry-After`. */
+const APPROX_HASH_MS = 300;
+const MAX_RETRY_AFTER_SECONDS = 10;
+
+/**
+ * El proceso esta saturado de trabajo de bcrypt: la cola de espera esta llena. 429 `RATE_LIMITED` con
+ * `Retry-After`; no depende de la cuenta consultada, asi que no revela nada. Los pedidos que ya estaban
+ * en cola siguen su curso.
+ */
+export class PasswordHashingBusyError extends AppError {
+  readonly code: ErrorCode = "RATE_LIMITED";
+  readonly retryAfterSeconds: number;
+
+  constructor(retryAfterSeconds: number) {
+    super("El servidor esta ocupado. Intente de nuevo en unos segundos.", 429);
+    this.name = "PasswordHashingBusyError";
+    this.retryAfterSeconds = retryAfterSeconds;
+  }
+}
+
+let gate = new Semaphore(DEFAULT_PASSWORD_HASH_CONCURRENCY, DEFAULT_PASSWORD_HASH_MAX_QUEUE);
+
+/**
+ * Fija el maximo de hashes/comparaciones bcrypt simultaneas (M4) y el tope de la cola de espera. Lo llama
+ * el arranque con la configuracion. Reemplaza el semaforo (y reinicia sus contadores).
+ */
+export function configurePasswordHashing(options: {
+  maxConcurrency: number;
+  maxQueue?: number;
+}): void {
+  gate = new Semaphore(options.maxConcurrency, options.maxQueue ?? DEFAULT_PASSWORD_HASH_MAX_QUEUE);
+}
+
+/** Pasa la tarea por el semaforo; cola llena -> `PasswordHashingBusyError`. */
+async function throughGate<T>(task: () => Promise<T>): Promise<T> {
+  try {
+    return await gate.run(task);
+  } catch (error) {
+    if (error instanceof SemaphoreFullError) {
+      const waves = Math.ceil((gate.stats.queued * APPROX_HASH_MS) / gate.limit / 1000);
+      throw new PasswordHashingBusyError(Math.min(MAX_RETRY_AFTER_SECONDS, Math.max(1, waves)));
+    }
+    throw error;
+  }
 }
 
 /** Estado del semaforo de bcrypt (para pruebas y metricas). */
-export function getPasswordHashingStats(): Semaphore["stats"] {
+export function getPasswordHashingStats(): SemaphoreStats {
   return gate.stats;
 }
 
 export function hashPassword(password: string, cost = BCRYPT_COST): Promise<string> {
   if (exceedsPasswordBytes(password)) return Promise.reject(new PasswordTooLongError());
-  return gate.run(() => bcrypt.hash(password, cost));
+  return throughGate(() => bcrypt.hash(password, cost));
 }
 
 /**
@@ -51,8 +95,10 @@ export function hashPassword(password: string, cost = BCRYPT_COST): Promise<stri
 export async function verifyPassword(password: string, hash: string): Promise<boolean> {
   if (exceedsPasswordBytes(password)) return false;
   try {
-    return await gate.run(() => bcrypt.compare(password, hash));
-  } catch {
+    return await throughGate(() => bcrypt.compare(password, hash));
+  } catch (error) {
+    // La saturacion NO es "contrasena incorrecta": se propaga para responder 429 y que reintente.
+    if (error instanceof PasswordHashingBusyError) throw error;
     return false;
   }
 }
@@ -66,8 +112,20 @@ let dummyHash: Promise<string> | undefined;
  * que el primer login de una cuenta inexistente no pague el calculo.
  */
 export function getDummyPasswordHash(cost = BCRYPT_COST): Promise<string> {
-  dummyHash ??= hashPassword(randomBytes(24).toString("base64url"), cost);
+  if (!dummyHash) {
+    const pending = hashPassword(randomBytes(24).toString("base64url"), cost);
+    dummyHash = pending;
+    // Si fallo (p. ej. cola llena), no se recuerda el rechazo: el proximo intento lo vuelve a calcular.
+    pending.catch(() => {
+      if (dummyHash === pending) dummyHash = undefined;
+    });
+  }
   return dummyHash;
+}
+
+/** Solo pruebas: olvida el hash ficticio calculado para que el siguiente se vuelva a calcular. */
+export function resetDummyPasswordHash(): void {
+  dummyHash = undefined;
 }
 
 /** Calcula el hash ficticio ahora. Llamar una vez al arrancar, antes de escuchar. */

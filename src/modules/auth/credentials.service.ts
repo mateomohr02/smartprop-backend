@@ -20,7 +20,7 @@ import { enqueue } from "../../shared/outbox/index.js";
 import { withTenantContext } from "../../shared/tenancy/index.js";
 import { writeAudit } from "./audit.js";
 import type { AuthConfig } from "./auth.config.js";
-import { createDurationPadding } from "./duration-padding.js";
+import { createDurationPadding, type DurationPadding } from "./duration-padding.js";
 import { revokeAllSessions } from "./session.repository.js";
 
 const FIVE_MINUTES_MS = 5 * 60 * 1000;
@@ -51,6 +51,8 @@ export interface CredentialsServiceDeps {
   logger?: Pick<Logger, "error">;
   /** Solo pruebas. */
   lookups?: Lookups;
+  /** Solo pruebas: relleno de tiempo de `forgot` inyectado (para observar que muestras registra). */
+  forgotPadding?: DurationPadding;
 }
 
 export interface IssuedToken {
@@ -83,10 +85,12 @@ export interface CredentialsService {
 export function createCredentialsService(deps: CredentialsServiceDeps): CredentialsService {
   const { sequelize, clock, config } = deps;
   const lookups = deps.lookups ?? createLookups(sequelize);
-  const forgotDurations = createDurationPadding({
-    floorMs: config.forgotMinDurationMs,
-    ceilingMs: config.forgotMaxDurationMs,
-  });
+  const forgotDurations =
+    deps.forgotPadding ??
+    createDurationPadding({
+      floorMs: config.forgotMinDurationMs,
+      ceilingMs: config.forgotMaxDurationMs,
+    });
 
   return {
     // ------------------------------------------------------------ aceptar invitacion
@@ -142,6 +146,10 @@ export function createCredentialsService(deps: CredentialsServiceDeps): Credenti
     // ------------------------------------------------------------ recuperar contrasena (T8)
     async requestPasswordReset({ email }) {
       const started = performance.now();
+      // Solo el trabajo del camino REAL (cuenta existente, sin error) alimenta el p99 del relleno. Si lo
+      // alimentaran tambien los pedidos con cuenta inexistente, quien manda una inundacion de emails
+      // inventados (rapidos) bajaria el objetivo hasta el piso y volveria medible la diferencia.
+      let realPathElapsed: number | undefined;
       try {
         const found = await lookups.userByEmail(email);
         // Solo usuarios de un tenant (el token lleva `tenantId`); el superadmin no se recupera por aca.
@@ -159,6 +167,7 @@ export function createCredentialsService(deps: CredentialsServiceDeps): Credenti
               clock,
             );
           });
+          realPathElapsed = performance.now() - started;
         } else {
           // B7 · cuenta inexistente (o sin recuperacion): trabajo EQUIVALENTE en vez de solo esperar. Misma
           // busqueda, misma transaccion con contexto de tenant y una consulta; sin filas ni efectos.
@@ -178,10 +187,10 @@ export function createCredentialsService(deps: CredentialsServiceDeps): Credenti
           "password reset request failed",
         );
       }
-      // Tiempo parejo: el trabajo real y el equivalente se miden juntos y la respuesta se rellena hasta el
-      // p99 observado (con piso `forgotMinDurationMs` y techo `forgotMaxDurationMs`), exista o no la cuenta.
+      // Tiempo parejo: la respuesta se rellena hasta el p99 del camino real (con piso `forgotMinDurationMs`
+      // y techo `forgotMaxDurationMs`), exista o no la cuenta. El trabajo ficticio NO entra en la muestra.
       const elapsed = performance.now() - started;
-      forgotDurations.record(elapsed);
+      if (realPathElapsed !== undefined) forgotDurations.record(realPathElapsed);
       const remaining = forgotDurations.target() - elapsed;
       if (remaining > 0) await delay(remaining);
     },

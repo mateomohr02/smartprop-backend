@@ -34,6 +34,7 @@ import {
 } from "../../shared/tenancy/index.js";
 import { writeAudit } from "./audit.js";
 import { SCOPES, type AuthConfig } from "./auth.config.js";
+import type { AuthObservability } from "./observability.js";
 import { toSessionDto } from "./session.mapper.js";
 import {
   insertRefreshToken,
@@ -84,6 +85,8 @@ export interface AuthServiceDeps {
   /** Misma sal del rate limiter: se usa para marcar los codigos TOTP ya usados. */
   rateLimitSalt: string;
   config: AuthConfig;
+  /** Conteos tecnicos sin datos personales (carreras de refresh). Opcional. */
+  observability?: Pick<AuthObservability, "recordRefreshRace">;
   /** Solo pruebas. */
   lookups?: Lookups;
 }
@@ -337,7 +340,7 @@ export function createAuthService(deps: AuthServiceDeps): AuthService {
               expiresAt: new Date(now.getTime() + config.refreshTtlDays * DAY_MS),
             });
             // B3 · la sesion nace con la marca de 2FA; la rotacion la hereda y `authenticate` la exige.
-            await markSessionMfa(sequelize, refresh.id, now);
+            await markSessionMfa(sequelize, refresh.id, user.id, now);
             await writeAudit({
               userId: user.id,
               entity: "User",
@@ -352,6 +355,9 @@ export function createAuthService(deps: AuthServiceDeps): AuthService {
               after: { mfa: true },
             });
             await limiter.reset(SCOPES.loginEmail, normalizeEmailKey(user.emailNorm));
+            // Un 2FA exitoso reinicia el contador de fallos acumulados: el bloqueo es por fallos SEGUIDOS
+            // sin un acierto en medio, no por los de toda la historia de la cuenta (ver README, "2FA").
+            await limiter.reset(SCOPES.twoFactorFailures, user.id);
             return { kind: "ok", issued: buildIssued(user, null, refresh) };
           }
 
@@ -372,6 +378,9 @@ export function createAuthService(deps: AuthServiceDeps): AuthService {
           const locked = !failures.allowed || failures.remaining === 0;
           if (locked) {
             await placeTwoFactorLock(user.id);
+            // El contador arranca de cero: durante el bloqueo no se cuentan fallos (se corta antes), asi que
+            // al vencer la hora el usuario tiene otra tanda completa y no vuelve a bloquearse al primer fallo.
+            await limiter.reset(SCOPES.twoFactorFailures, user.id);
             await writeAudit({
               userId: user.id,
               entity: "User",
@@ -458,7 +467,7 @@ export function createAuthService(deps: AuthServiceDeps): AuthService {
         // tras validar el codigo, y cada rotacion la hereda. Una sesion de superadmin sin ella (fila
         // anomala) no se renueva.
         const mfaVerifiedAt =
-          principal.tenantId === null ? await readSessionMfa(sequelize, row.id) : null;
+          principal.tenantId === null ? await readSessionMfa(sequelize, row.id, row.userId) : null;
         if (principal.tenantId === null && !mfaVerifiedAt) return { kind: "rejected" };
 
         // Rotacion: el nuevo conserva la familia y el vencimiento ABSOLUTO de la sesion (no se alarga
@@ -470,11 +479,14 @@ export function createAuthService(deps: AuthServiceDeps): AuthService {
         row.revokedAt = now;
         row.replacedBy = next.id;
         await row.save();
-        if (mfaVerifiedAt) await markSessionMfa(sequelize, next.id, mfaVerifiedAt);
+        if (mfaVerifiedAt) await markSessionMfa(sequelize, next.id, user.id, mfaVerifiedAt);
         return { kind: "ok", issued: buildIssued(user, tenant, next) };
       });
 
-      if (outcome.kind === "race") throw new RefreshRaceError();
+      if (outcome.kind === "race") {
+        deps.observability?.recordRefreshRace(found.userId);
+        throw new RefreshRaceError();
+      }
       if (outcome.kind === "rejected") throw unauthorized();
       return outcome.issued;
     },

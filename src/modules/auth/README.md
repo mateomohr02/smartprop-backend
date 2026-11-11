@@ -91,7 +91,12 @@ una contraseña de mas de 72 bytes da el `401` generico.
      (`User.totpLastStep`): un codigo anterior al ultimo usado tampoco sirve, aunque este en la ventana de ±1 paso.
    - Limites: 5 intentos por usuario y ventana de 5 min (`429`), y **10 fallos acumulados en 24 h** bloquean el
      2FA del usuario **1 h** (`429` + `Retry-After`, aunque el codigo sea correcto). El 10.o fallo invalida el
-     desafio sin entregar otro: hay que volver a escribir la contraseña. Los exitos no reinician ese contador.
+     desafio sin entregar otro: hay que volver a escribir la contraseña.
+   - **Reinicio del contador de fallos (decision M1-04c):** el contador vuelve a cero (a) al colocarse el bloqueo
+     de 1 h (durante el bloqueo no se cuentan fallos, asi que al vencer empieza una tanda completa y el primer
+     fallo no vuelve a bloquear) y (b) tras un 2FA **exitoso**. El bloqueo mide, entonces, fallos acumulados
+     **desde el ultimo acierto o desbloqueo**, no la historia de 24 h de la cuenta; la ventana de 24 h sigue
+     acotando cada tanda. Antes (M1-04b) un acierto no reiniciaba el contador.
    - Queda `AuditLog` (sin tenant, solo IDs y una razon tecnica, nunca el codigo ni la contraseña):
      `auth.2fa_failed`, `auth.2fa_locked`, `auth.2fa_succeeded`, `auth.superadmin_login` y, antes del 2FA,
      `auth.superadmin_login_failed` (contraseña incorrecta de la cuenta de superadmin).
@@ -143,9 +148,21 @@ el handler no envia nada.
   (carrera de dos pedidos simultaneos del mismo navegador).
 - Los limites por IP usan la IP firmada por el servidor de SmartProp (`X-SP-Client-*`) cuando es valida; si no,
   la de la conexion. `TRUST_PROXY_HOPS` >= 1 es obligatorio en produccion.
-- Hashing: como mucho `PASSWORD_HASH_CONCURRENCY` (4) operaciones bcrypt a la vez por proceso; el hash ficticio del
-  login se calcula al arrancar (antes de escuchar). `forgot` hace trabajo equivalente para cuentas inexistentes y
-  rellena la respuesta hasta el p99 observado (piso 300 ms, techo 2 s).
+- Hashing: como mucho `PASSWORD_HASH_CONCURRENCY` (4) operaciones bcrypt a la vez por proceso y, en espera, como
+  mucho `PASSWORD_HASH_MAX_QUEUE` (64). Un pedido que llega con la cola llena **no espera**: recibe `429 RATE_LIMITED`
+  - `Retry-After` (login, aceptar invitacion, restablecer y transferir titularidad); no es "credenciales invalidas"
+    y no consume el enlace de invitacion ni de recuperacion. Los ya encolados completan. El hash ficticio del
+    login se calcula al arrancar (antes de escuchar). `forgot` hace trabajo equivalente para cuentas inexistentes y
+    rellena la respuesta hasta el p99 del **camino real** (solo las cuentas existentes alimentan la muestra; una
+    inundacion de emails inexistentes no la mueve), con piso 500 ms (`forgotMinDurationMs`; mantenerlo >= 300 ms) y techo 2 s.
+- Secretos: `JWT_ACCESS_SECRET`, `DATA_ENCRYPTION_KEY`, `RATE_LIMIT_HASH_SALT`, `SMARTPROP_SERVER_SECRET` y sus
+  `_PREVIOUS` deben ser **todos distintos entre si** (en cualquier entorno donde esten definidos); si dos coinciden la
+  API no arranca y el error nombra las variables, nunca los valores. El desafio de 2FA se firma con el secreto del
+  JWT derivando una clave por dominio (`DOMAIN` en `shared/jwt/challenge.ts`), no con una variable propia.
+- Observabilidad sin datos personales (`observability.ts`): conteos en memoria por proceso y una linea de log `info`
+  (solo `event` y `total`; la primera vez y cada 100) para `refresh.race` (por usuario, hasta 1000 usuarios) y para
+  pedidos con cabeceras `X-SP-Client-*` presentes pero invalidas (`observeClientIp` envuelve al resolvedor). Se leen
+  con `AuthModule.observability.snapshot()`. Nunca IP, email, tokens ni cabeceras.
 - **Riesgo aceptado (M6, bloqueo dirigido):** el bloqueo por email del login (10 intentos / 15 min) permite que un
   tercero mantenga bloqueada una cuenta ajena enviando intentos con su email. Se acepta en el MVP-A a cambio de
   frenar la fuerza bruta; la mitigacion (bloqueo por par IP+email o desafio CAPTCHA tras N fallos) queda fuera de esta tarea.
@@ -153,3 +170,18 @@ el handler no envia nada.
   contraseña invalida los access tokens ya emitidos en el siguiente request.
 - Contraseñas con bcrypt (costo 12). TOTP RFC 6238 (SHA-1, 6 digitos, 30 s, ±1 paso). El secreto TOTP se
   cifra con AES-GCM y el `userId` en minusculas como AAD.
+
+## Despliegue (notas para quien instala)
+
+- **Contraseñas de mas de 72 bytes creadas antes del endurecimiento (M1-04b):** bcrypt solo mira los primeros 72
+  bytes; desde ese cambio las contraseñas mas largas se rechazan al fijarlas y un login con una de mas de 72 bytes
+  da el `401` generico. Un usuario que ya tenia una contraseña mas larga **ya no puede entrar con ella**: debe usar
+  "olvide mi contraseña" (`/auth/password/forgot` → `reset`) y elegir una de hasta 72 bytes.
+- **IP firmada (`X-SP-Client-*`):** la API confia en la IP que firma el servidor de SmartProp; la firma prueba que
+  la mando ese servidor, **no** que la IP sea la del visitante. Si el servidor de SmartProp toma la IP de una
+  cabecera que el visitante puede escribir (p. ej. el primer valor de un `X-Forwarded-For` que llego del cliente), el
+  visitante elige su propia IP y esquiva los limites por IP. En Vercel hay que usar la cabecera que **fija la
+  plataforma** (`x-vercel-forwarded-for`; `x-real-ip` es equivalente) y nunca una cabecera reenviada por el cliente.
+- **Variables nuevas:** `PASSWORD_HASH_MAX_QUEUE` (por defecto 64). Todos los secretos deben ser distintos entre si.
+- **Migracion 011:** antes de crear el indice unico de titular verifica que ningun tenant tenga mas de un `owner`; si
+  lo hay, falla listando **solo ids de tenant** (corregir el dato a mano y repetir).

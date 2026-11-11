@@ -148,18 +148,43 @@ describe("2FA del superadmin endurecido (M2, B3, B4, B5)", () => {
       expect((await verify(await challengeOf(), h.totp())).status).toBe(200);
     });
 
-    it("9 fallos no bloquean; los fallos cuentan para el usuario aunque haya exitos entre medio", async () => {
+    it("9 fallos no bloquean; un 2FA exitoso reinicia el contador (hacen falta otros 10 seguidos)", async () => {
       await failTimes(5, await challengeOf());
       h.clock.advance(6 * 60_000);
       await failTimes(4, await challengeOf());
       expect(await audits("auth.2fa_locked")).toHaveLength(0);
       const ok = await verify(await challengeOf(), h.totp());
       expect(ok.status).toBe(200);
-      // El contador es ACUMULADO: un exito no lo reinicia, asi que el siguiente fallo (10.o) bloquea.
+      // El exito reinicia el contador: 9 fallos mas (total 18 en el dia) tampoco bloquean...
+      h.clock.advance(6 * 60_000);
+      await failTimes(5, await challengeOf());
+      h.clock.advance(6 * 60_000);
+      await failTimes(4, await challengeOf());
+      expect(await audits("auth.2fa_locked")).toHaveLength(0);
+      // ...y el 10.o fallo desde el exito si bloquea.
       h.clock.advance(6 * 60_000);
       const last = await failTimes(1, await challengeOf());
       expect(parseSetCookies(last).sp_2fa!.attrs).toContain("Max-Age=0");
       expect(await audits("auth.2fa_locked")).toHaveLength(1);
+    });
+
+    it("al vencer el bloqueo de 1 h el contador arranca de cero: otro fallo no vuelve a bloquear", async () => {
+      await tenFailures();
+      expect(await audits("auth.2fa_locked")).toHaveLength(1);
+      h.clock.advance(61 * 60_000);
+      // Primer fallo tras el bloqueo: es un 401 con desafio de reintento (no un nuevo bloqueo).
+      const after = await failTimes(1, await challengeOf());
+      expect(parseSetCookies(after).sp_2fa!.value).not.toBe("");
+      expect(await audits("auth.2fa_locked")).toHaveLength(1);
+      // Hacen falta 9 fallos mas (10 en total desde el desbloqueo) para el segundo bloqueo.
+      h.clock.advance(6 * 60_000);
+      await failTimes(5, await challengeOf());
+      h.clock.advance(6 * 60_000);
+      await failTimes(3, await challengeOf());
+      expect(await audits("auth.2fa_locked")).toHaveLength(1);
+      h.clock.advance(6 * 60_000);
+      await failTimes(1, await challengeOf());
+      expect(await audits("auth.2fa_locked")).toHaveLength(2);
     });
   });
 

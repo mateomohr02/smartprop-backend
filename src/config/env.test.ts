@@ -35,6 +35,7 @@ describe("loadEnv", () => {
       REFRESH_REUSE_GRACE_SECONDS: 10,
       TWO_FACTOR_CHALLENGE_TTL_SECONDS: 300,
       PASSWORD_HASH_CONCURRENCY: 4,
+      PASSWORD_HASH_MAX_QUEUE: 64,
       INVITE_RATE_LIMIT_TENANT_PER_HOUR: 30,
       INVITE_RATE_LIMIT_USER_PER_HOUR: 15,
       MAX_PENDING_INVITATIONS: 50,
@@ -82,7 +83,7 @@ describe("loadEnv", () => {
       { SMARTPROP_SERVER_SECRET: serverSecret, SMARTPROP_SERVER_SECRET_PREVIOUS: "j".repeat(32) },
       { SMARTPROP_SERVER_SECRET: serverSecret, JWT_ACCESS_SECRET_PREVIOUS: serverSecret },
     ]) {
-      expect(() => loadEnv({ ...prod, ...clash })).toThrow(/distinta de los secretos/);
+      expect(() => loadEnv({ ...prod, ...clash })).toThrow(/distintos entre si/);
     }
     const ok = loadEnv({
       ...prod,
@@ -93,6 +94,56 @@ describe("loadEnv", () => {
     // Fuera de produccion es opcional: sin ella los headers firmados se ignoran.
     const dev = requireSecurityEnv(loadEnv({ ...valid, ...secretsOnly }));
     expect(dev.smartpropServerSecrets).toEqual([]);
+  });
+
+  it("secretos distintos dos a dos, en cualquier entorno, sin imprimir los valores", () => {
+    const a = "a".repeat(32);
+    const b = "b".repeat(32);
+    const c = "c".repeat(32);
+    const d = "d".repeat(32);
+    const salt = "s".repeat(16);
+    const distinct = {
+      ...valid,
+      JWT_ACCESS_SECRET: a,
+      JWT_ACCESS_SECRET_PREVIOUS: b,
+      DATA_ENCRYPTION_KEY: c,
+      DATA_ENCRYPTION_KEY_PREVIOUS: d,
+      RATE_LIMIT_HASH_SALT: salt,
+      SMARTPROP_SERVER_SECRET: "e".repeat(32),
+      SMARTPROP_SERVER_SECRET_PREVIOUS: "f".repeat(32),
+    };
+    expect(() => loadEnv(distinct)).not.toThrow();
+    const clashes: Array<[Record<string, string>, RegExp]> = [
+      [{ DATA_ENCRYPTION_KEY: a }, /JWT_ACCESS_SECRET = DATA_ENCRYPTION_KEY/],
+      [{ JWT_ACCESS_SECRET_PREVIOUS: a }, /JWT_ACCESS_SECRET = JWT_ACCESS_SECRET_PREVIOUS/],
+      [{ DATA_ENCRYPTION_KEY_PREVIOUS: c }, /DATA_ENCRYPTION_KEY = DATA_ENCRYPTION_KEY_PREVIOUS/],
+      [{ SMARTPROP_SERVER_SECRET_PREVIOUS: "e".repeat(32) }, /SMARTPROP_SERVER_SECRET = /],
+      [{ SMARTPROP_SERVER_SECRET: d }, /DATA_ENCRYPTION_KEY_PREVIOUS = SMARTPROP_SERVER_SECRET/],
+    ];
+    for (const [override, pattern] of clashes) {
+      for (const nodeEnv of ["development", "test", "production"]) {
+        const attempt = (): unknown =>
+          loadEnv({ ...distinct, ...override, NODE_ENV: nodeEnv, TRUST_PROXY_HOPS: "1" });
+        expect(attempt).toThrow(EnvError);
+        expect(attempt).toThrow(pattern);
+        try {
+          attempt();
+        } catch (error) {
+          const message = (error as Error).message;
+          for (const secret of [a, b, c, d, salt, "e".repeat(32), "f".repeat(32)]) {
+            expect(message).not.toContain(secret);
+          }
+        }
+      }
+    }
+  });
+
+  it("PASSWORD_HASH_MAX_QUEUE: por defecto 64, validado", () => {
+    expect(loadEnv(valid).PASSWORD_HASH_MAX_QUEUE).toBe(64);
+    expect(loadEnv({ ...valid, PASSWORD_HASH_MAX_QUEUE: "0" }).PASSWORD_HASH_MAX_QUEUE).toBe(0);
+    expect(() => loadEnv({ ...valid, PASSWORD_HASH_MAX_QUEUE: "-1" })).toThrow(
+      /PASSWORD_HASH_MAX_QUEUE/,
+    );
   });
 
   it("limites nuevos (M1, M2, M4, M7): sobreescribibles y validados", () => {
