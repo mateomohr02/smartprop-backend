@@ -13,14 +13,14 @@ import {
   OUTBOX_JOB_CASES,
   REQUIRED_JOB_TYPES,
   type JobObservation,
-} from "./coverage/job-cases.js";
+} from "./cases/job-cases.js";
 import { readProductionSources, scanRegistrations } from "./engine/source-scan.js";
 
 /**
  * SEC-09 / SEC-12 GENERADOS POR JOB. Los jobs a cubrir salen de dos fuentes: los tipos declarados en
  * `packages/shared` (`OUTBOX_JOB_TYPES`) y lo que el codigo de `src/` registra (`registry.register(...)`,
  * `cronTask(...)`). Cada uno se corre para A con datos de B presentes y se verifica que B no cambio.
- * Uno registrado sin caso en `coverage/job-cases.ts` hace fallar la suite.
+ * Uno registrado sin caso en `cases/job-cases.ts` hace fallar la suite.
  */
 const world = await startIsolationWorld();
 const registrations = scanRegistrations(readProductionSources());
@@ -44,7 +44,7 @@ describe("aislamiento · cobertura de jobs y crons registrados", () => {
     expect(
       missing.map(
         (type) =>
-          `Job '${type}' SIN caso de aislamiento: agregue su entrada en test/isolation/coverage/job-cases.ts (OUTBOX_JOB_CASES).`,
+          `Job '${type}' SIN caso de aislamiento: agregue su entrada en test/isolation/cases/job-cases.ts (OUTBOX_JOB_CASES).`,
       ),
     ).toEqual([]);
   });
@@ -55,7 +55,7 @@ describe("aislamiento · cobertura de jobs y crons registrados", () => {
     expect([
       ...missing.map(
         (name) =>
-          `Cron '${name}' SIN caso de aislamiento: agregue su entrada en test/isolation/coverage/job-cases.ts (CRON_CASES).`,
+          `Cron '${name}' SIN caso de aislamiento: agregue su entrada en test/isolation/cases/job-cases.ts (CRON_CASES).`,
       ),
       ...orphans.map((name) => `Caso huerfano: el cron '${name}' ya no esta registrado.`),
     ]).toEqual([]);
@@ -155,7 +155,7 @@ for (const type of jobTypes) {
     it("tiene caso de aislamiento registrado", () => {
       expect(
         jobCase,
-        `Job '${type}' SIN caso: agregue su entrada en test/isolation/coverage/job-cases.ts`,
+        `Job '${type}' SIN caso: agregue su entrada en test/isolation/cases/job-cases.ts`,
       ).toBeDefined();
     });
 
@@ -251,7 +251,7 @@ describe("aislamiento · crons registrados (SEC-09)", () => {
       const cronCase = CRON_CASES[name];
       expect(
         cronCase,
-        `Cron '${name}' SIN caso: agregue su entrada en test/isolation/coverage/job-cases.ts (CRON_CASES).`,
+        `Cron '${name}' SIN caso: agregue su entrada en test/isolation/cases/job-cases.ts (CRON_CASES).`,
       ).toBeDefined();
       const beforeB = await snapshotTenant(world.migrator, world.seed.b.id);
       await cronCase!.run(world, new FakeClock(START), [world.seed.a.id]);
