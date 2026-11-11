@@ -6,7 +6,7 @@ import { z } from "zod";
  * - `<algo>Id`: UUID.            Ej.: `leadId`. NUNCA `tenantId`: lo fija el contexto.
  * - `<algo>Ids`: lista de UUID.  Ej.: `propertyIds`.
  * - `template` | `event` | `kind`: etiqueta tecnica (`lead_new`, `listing.published`), nunca texto libre.
- * `tenantId` y `tenantIds` estan prohibidos: el tenant del job sale SOLO del contexto (columna `tenantId`),
+ * Toda clave que contenga `tenant` (sin distinguir mayusculas) esta prohibida: el tenant del job sale SOLO del contexto (columna `tenantId`),
  * y un payload con otro tenant seria una via para actuar sobre datos ajenos.
  * Ademas, la clave no puede sugerir datos personales (email, telefono, nombre, cuerpo, ...): el nombre
  * de la clave delata el intento antes de que el dato llegue a la base.
@@ -20,8 +20,8 @@ const IDS_KEY = /^[a-z][A-Za-z0-9]*Ids$/;
 const PII_KEY =
   /(mail|phone|telefono|celular|mobile|name|nombre|apellido|body|message|mensaje|address|direccion|dni|cuit|cuil|password|clave|token|secret|content|text|subject|asunto|comment)/i;
 
-/** Claves que nunca se aceptan en el payload (el tenant lo da el contexto, no el dato). */
-const FORBIDDEN_KEYS = new Set(["tenantId", "tenantIds"]);
+/** Cualquier clave que mencione al tenant (`tenantId`, `tenant_id`, `targetTenantId`...): el tenant lo da el contexto. */
+const TENANT_KEY = /tenant/i;
 
 export const MAX_PAYLOAD_KEYS = 20;
 export const MAX_IDS_PER_KEY = 100;
@@ -33,7 +33,7 @@ export const OutboxPayloadSchema = z.record(z.string(), z.unknown()).superRefine
   }
   for (const key of keys) {
     const value = payload[key];
-    if (FORBIDDEN_KEYS.has(key)) {
+    if (TENANT_KEY.test(key)) {
       ctx.addIssue({
         code: "custom",
         path: [key],
