@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { EnvError, loadBootstrapEnv, loadEnv, loadMigratorEnv } from "./env.js";
+import { EnvError, loadBootstrapEnv, loadEnv, loadMigratorEnv, requireSecurityEnv } from "./env.js";
 
 const dbUrl = "postgresql://usuario:clave@localhost:5434/smartprop_test";
 const valid = { NODE_ENV: "development", PORT: "3001", DATABASE_URL: dbUrl };
@@ -16,6 +16,54 @@ describe("loadEnv", () => {
       LOGIN_RATE_LIMIT_MAX: 10,
       LOGIN_RATE_LIMIT_WINDOW_MS: 900_000,
       ERROR_ALERT_INTERVAL_MS: 3_600_000,
+      TRUST_PROXY_HOPS: 0,
+      JWT_ACCESS_TTL_SECONDS: 900,
+      JWT_ISSUER: "smartprop-api",
+      SITE_SIGNATURE_TOLERANCE_SECONDS: 60,
+    });
+  });
+
+  it("TRUST_PROXY_HOPS es un numero exacto de saltos: rechaza true, negativos y valores enormes", () => {
+    expect(loadEnv({ ...valid, TRUST_PROXY_HOPS: "2" }).TRUST_PROXY_HOPS).toBe(2);
+    for (const bad of ["true", "-1", "11", "1.5", "abc"]) {
+      expect(() => loadEnv({ ...valid, TRUST_PROXY_HOPS: bad })).toThrow(/TRUST_PROXY_HOPS/);
+    }
+  });
+
+  it("secretos de JWT y cifrado: validados; obligatorios en produccion", () => {
+    const base = { ...valid, RATE_LIMIT_HASH_SALT: "sal-de-prueba-0123456789" };
+    expect(() => loadEnv({ ...valid, JWT_ACCESS_SECRET: "corto" })).toThrow(/JWT_ACCESS_SECRET/);
+    expect(() => loadEnv({ ...valid, JWT_ACCESS_TTL_SECONDS: "901" })).toThrow(
+      /JWT_ACCESS_TTL_SECONDS/,
+    );
+    expect(() => loadEnv({ ...base, NODE_ENV: "production" })).toThrow(/JWT_ACCESS_SECRET/);
+    expect(() =>
+      loadEnv({ ...base, NODE_ENV: "production", JWT_ACCESS_SECRET: "x".repeat(32) }),
+    ).toThrow(/DATA_ENCRYPTION_KEY/);
+  });
+
+  it("requireSecurityEnv: solo con NODE_ENV=test genera secretos efimeros validos", () => {
+    const first = requireSecurityEnv(loadEnv({ ...valid, NODE_ENV: "test" }));
+    const second = requireSecurityEnv(loadEnv({ ...valid, NODE_ENV: "test" }));
+    expect(first.jwtAccessSecrets[0]!.length).toBeGreaterThanOrEqual(32);
+    expect(Buffer.from(first.encryptionKeys[0]!, "base64")).toHaveLength(32);
+    expect(first.jwtAccessSecrets).not.toEqual(second.jwtAccessSecrets);
+    expect(() => requireSecurityEnv(loadEnv(valid))).toThrow(/JWT_ACCESS_SECRET/); // development
+  });
+
+  it("requireSecurityEnv exige ambos secretos y ordena actual primero, anterior despues", () => {
+    expect(() => requireSecurityEnv(loadEnv(valid))).toThrow(
+      /JWT_ACCESS_SECRET, DATA_ENCRYPTION_KEY/,
+    );
+    const env = loadEnv({
+      ...valid,
+      JWT_ACCESS_SECRET: "a".repeat(32),
+      JWT_ACCESS_SECRET_PREVIOUS: "b".repeat(32),
+      DATA_ENCRYPTION_KEY: "clave-actual",
+    });
+    expect(requireSecurityEnv(env)).toEqual({
+      jwtAccessSecrets: ["a".repeat(32), "b".repeat(32)],
+      encryptionKeys: ["clave-actual"],
     });
   });
 
@@ -61,6 +109,8 @@ describe("loadEnv", () => {
       ...valid,
       NODE_ENV: "production",
       RATE_LIMIT_HASH_SALT: "x".repeat(16),
+      JWT_ACCESS_SECRET: "j".repeat(32),
+      DATA_ENCRYPTION_KEY: "clave",
     });
     expect(prod.RATE_LIMIT_HASH_SALT).toHaveLength(16);
   });

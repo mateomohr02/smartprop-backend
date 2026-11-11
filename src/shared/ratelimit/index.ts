@@ -12,6 +12,7 @@ export {
 export {
   ipKey,
   rateLimit,
+  rateLimitIp,
   RateLimitedError,
   type RateLimitKey,
   type RateLimitOptions,

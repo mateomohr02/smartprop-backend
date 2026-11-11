@@ -5,6 +5,7 @@ import { z } from "zod";
 import { createApp } from "./app.js";
 import type { Env } from "./config/env.js";
 import { AppError } from "./shared/errors/AppError.js";
+import { createRouteRegistry, listRoutes } from "./shared/http/route-registry.js";
 import { catchAsync } from "./shared/utils/catchAsync.js";
 
 const logger = pino({ level: "silent" });
@@ -59,6 +60,60 @@ describe("GET /health", () => {
     const denied = await request(app).get("/health").set("Origin", "http://evil.test");
     expect(allowed.headers["access-control-allow-origin"]).toBe("http://allowed.test");
     expect(denied.headers["access-control-allow-origin"]).toBeUndefined();
+  });
+});
+
+describe("cableado de createApp (M1-05)", () => {
+  const ipApp = (hops?: number) =>
+    createApp({
+      env: { NODE_ENV: "test", CORS_ORIGINS: [], TRUST_PROXY_HOPS: hops },
+      logger,
+      extraRoutes: (registry) => {
+        registry.defineRoute({
+          method: "get",
+          path: "/whoami-ip",
+          surface: "internal",
+          handler: (req, res) => {
+            res.json({ ip: req.ip });
+          },
+        });
+      },
+    });
+
+  it("trust proxy: por defecto ignora X-Forwarded-For; con 1 salto toma la IP del proxy de confianza", async () => {
+    const header = "6.6.6.6, 198.51.100.9";
+    const none = await request(ipApp()).get("/whoami-ip").set("X-Forwarded-For", header);
+    expect(none.body.ip).not.toBe("198.51.100.9");
+    expect(none.body.ip).not.toBe("6.6.6.6");
+    const one = await request(ipApp(1)).get("/whoami-ip").set("X-Forwarded-For", header);
+    expect(one.body.ip).toBe("198.51.100.9");
+  });
+
+  it("una ruta de panel sin dependencias de seguridad no arranca (falla cerrado)", () => {
+    expect(() =>
+      createApp({
+        env: { NODE_ENV: "test", CORS_ORIGINS: [] },
+        logger,
+        extraRoutes: (registry) => {
+          registry.defineRoute({
+            method: "get",
+            path: "/api/v1/leads",
+            surface: "panel",
+            handler: (_req, res) => {
+              res.json({});
+            },
+          });
+        },
+      }),
+    ).toThrow(/authenticate/);
+  });
+
+  it("el registro de la app incluye /health y lo expone a la suite de aislamiento", () => {
+    const registry = createRouteRegistry();
+    createApp({ env: { NODE_ENV: "test", CORS_ORIGINS: [] }, logger, registry });
+    expect(listRoutes(registry)).toEqual([
+      expect.objectContaining({ method: "get", path: "/health", surface: "internal" }),
+    ]);
   });
 });
 
