@@ -18,7 +18,7 @@ const req = (cookie?: string): Request => ({ headers: { cookie } }) as unknown a
 describe("cookies de sesion", () => {
   it("todas son HttpOnly, Secure y SameSite=Lax, con ambito y vida acotados", () => {
     const { res, headers } = fakeResponse();
-    setCookie(res, "access", "abc.def_ghi-123", 900);
+    setCookie(res, "access", "abc.def_ghi.j", 900);
     setCookie(res, "refresh", "tok_en-1", 2_592_000);
     setCookie(res, "challenge", "uid.123.sig", 300);
     expect(headers).toHaveLength(3);
@@ -29,7 +29,7 @@ describe("cookies de sesion", () => {
       expect(header).not.toMatch(/Domain=/);
     }
     expect(headers[0]).toBe(
-      "sp_access=abc.def_ghi-123; Max-Age=900; Path=/; HttpOnly; Secure; SameSite=Lax",
+      "sp_access=abc.def_ghi.j; Max-Age=900; Path=/; HttpOnly; Secure; SameSite=Lax",
     );
     expect(headers[1]).toContain("Path=/api/v1/auth;");
     expect(headers[2]).toContain("Path=/api/v1/auth/login/2fa;");
