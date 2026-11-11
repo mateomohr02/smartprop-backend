@@ -11,7 +11,8 @@
     "start": "node dist/server.js",
     "lint": "eslint .",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run"
+    "test": "vitest run",
+    "test:integration": "vitest run --config vitest.integration.config.ts"
   },
   "dependencies": {
     "cors": "^2.8.5",
@@ -23,12 +24,16 @@
   },
   "devDependencies": {
     "@smartprop/config": "workspace:*",
+    "@testcontainers/postgresql": "11.14.0",
     "@types/cors": "^2.8.19",
     "@types/express": "^5.0.3",
     "@types/node": "^22.20.5",
+    "@types/pg": "^8.23.1",
     "@types/supertest": "^6.0.3",
     "eslint": "^9.39.5",
+    "pg": "^8.23.1",
     "supertest": "^7.1.4",
+    "testcontainers": "11.14.0",
     "tsx": "^4.20.5",
     "typescript": "~6.0.3",
     "vitest": "^5.1.0"
