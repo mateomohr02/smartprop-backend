@@ -9,7 +9,11 @@ import {
   stackWithoutMessage,
 } from "../errorlog/db-error.js";
 import type { ErrorRecorder } from "../errorlog/errorlog.service.js";
-import { computeFingerprint, normalizeRoute } from "../errorlog/fingerprint.js";
+import {
+  clipStackForFingerprint,
+  computeFingerprint,
+  normalizeRoute,
+} from "../errorlog/fingerprint.js";
 import { getContext } from "../tenancy/context.js";
 
 export const notFoundHandler: RequestHandler = (_req, _res, next) => {
@@ -237,7 +241,12 @@ export function createErrorHandler(options: ErrorHandlerOptions = {}): ErrorRequ
     const dbInfo = databaseErrorInfo(error);
     let stack: string | null = null;
     if (error instanceof Error) stack = dbInfo ? stackWithoutMessage(error) : (error.stack ?? null);
-    const fingerprint = computeFingerprint({ errorType: errorName, stack, route });
+    // El stack se recorta ANTES del fingerprint: el costo no depende del tamano que mande un atacante.
+    const fingerprint = computeFingerprint({
+      errorType: errorName,
+      stack: clipStackForFingerprint(stack),
+      route,
+    });
     if (!gate.allow(tenantId, fingerprint, clock.now().getTime())) return;
 
     // Los errores de base de datos ni siquiera llevan su mensaje (puede repetir el valor rechazado).

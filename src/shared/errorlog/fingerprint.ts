@@ -28,11 +28,49 @@ export function normalizeRoute(rawPath: string): string {
 
 const FRAME_LINE = /^\s*at\s+(.*)$/;
 
+/** Largo maximo del stack que se analiza para el fingerprint (el resto no cambia el primer frame propio). */
+export const MAX_FINGERPRINT_STACK = 8_000;
+/** Largo maximo de cada linea del stack que se analiza. */
+export const MAX_FRAME_LINE = 300;
+
+/**
+ * Recorta el stack ANTES de analizarlo: primeros 8.000 caracteres y lineas de a lo sumo 300. Acota el costo
+ * del fingerprint aunque el stack sea hostil (una sola linea de 200.000 caracteres).
+ */
+export function clipStackForFingerprint(stack: string | null | undefined): string {
+  if (!stack) return "";
+  return stack
+    .slice(0, MAX_FINGERPRINT_STACK)
+    .split("\n")
+    .map((line) => (line.length > MAX_FRAME_LINE ? line.slice(0, MAX_FRAME_LINE) : line))
+    .join("\n");
+}
+
 function baseName(location: string): string {
   const withoutPosition = location.replace(/:\d+(?::\d+)?\)?$/, "").replace(/\)$/, "");
   const name = withoutPosition.split(/[\\/]/).pop() ?? "";
   // Quita el hash de contenido de los bundles (chunk-1a2b3c4d.js).
   return name.replace(/[-._][A-Za-z0-9]{8,}(?=\.\w+$)/, "");
+}
+
+/**
+ * Separa `funcion (ubicacion)` de un frame de V8 con busqueda lineal (sin regex con retroceso): la funcion
+ * llega hasta el primer espacio seguido de `(` y la ubicacion es lo que sigue, sin el `)` final.
+ */
+function splitV8Body(body: string): { fn: string; location: string } {
+  const open = body.search(/\s\(/);
+  if (open <= 0 || !body.endsWith(")")) return { fn: "", location: body };
+  const fn = body
+    .slice(0, open)
+    .replace(/^async\s+/, "")
+    .replace(/^new\s+/, "");
+  return {
+    fn,
+    location: body
+      .slice(open)
+      .replace(/^\s+\(/, "")
+      .slice(0, -1),
+  };
 }
 
 /**
@@ -42,14 +80,12 @@ function baseName(location: string): string {
  */
 export function cleanFrame(stack: string | null | undefined): string {
   if (!stack) return "";
-  for (const line of stack.split("\n").slice(1)) {
+  for (const line of clipStackForFingerprint(stack).split("\n").slice(1)) {
     const v8 = FRAME_LINE.exec(line);
     if (v8) {
       const body = (v8[1] ?? "").trim();
       if (body.includes("node:internal") || body.includes("node_modules")) continue;
-      const withFn = /^(?:async\s+)?(.+?)\s+\((.*)\)$/.exec(body);
-      const fn = withFn ? (withFn[1] ?? "").replace(/^new\s+/, "") : "";
-      const location = withFn ? (withFn[2] ?? "") : body;
+      const { fn, location } = splitV8Body(body);
       return `${fn}@${baseName(location)}`;
     }
     const browser = /^\s*([^@\s]*)@(.+)$/.exec(line);
@@ -72,7 +108,7 @@ export function computeFingerprint(input: {
 }): string {
   const parts = [
     input.errorType,
-    cleanFrame(input.stack),
+    cleanFrame(clipStackForFingerprint(input.stack)),
     input.route ? normalizeRoute(input.route) : "",
   ];
   return createHash("sha256").update(parts.join("\u0000")).digest("hex");

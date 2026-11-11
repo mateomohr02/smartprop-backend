@@ -79,6 +79,24 @@ describe("OutboxPayloadSchema (solo IDs, sin PII)", () => {
     },
   );
 
+  it.each([
+    "TenantId",
+    "TENANTID",
+    "tenant_id",
+    "tenant",
+    "tenants",
+    "targetTenantId",
+    "ownerTenantIds",
+    "otherTENANTId",
+    "tenantSlug",
+  ])("rechaza cualquier clave que contenga `tenant` (insensible a mayusculas): %s", (key) => {
+    expect(ok({ [key]: ID })).toBe(false);
+    expect(ok({ [key]: [ID] })).toBe(false);
+    expect(ok({ leadId: ID, [key]: ID })).toBe(false);
+    const parsed = OutboxPayloadSchema.safeParse({ [key]: ID });
+    expect(parsed.success ? "" : parsed.error.issues[0]?.message).toMatch(/contexto/);
+  });
+
   it("rechaza claves fuera de la lista blanca y valores con forma incorrecta", () => {
     expect(ok({ foo: "bar" })).toBe(false);
     expect(ok({ leadId: "no-es-uuid" })).toBe(false);
@@ -189,6 +207,81 @@ describe("sanitizeError", () => {
       expect(performance.now() - started).toBeLessThan(50);
       expect(text.length).toBeLessThanOrEqual(300);
     }
+  });
+});
+
+describe("sanitizeError · errores de base de datos (MEDIO-2)", () => {
+  const pgError = (message: string, code: string, extra: Record<string, unknown> = {}): Error =>
+    Object.assign(new Error(message), { name: "error", code, ...extra });
+
+  it.each([
+    ['malformed array literal: "{Juan}"', "22P02", "Juan"],
+    ['time zone "Juan/Perez" not recognized', "22023", "Juan"],
+    ['invalid hexadecimal digit: "J"', "22P02", '"J"'],
+    ['duplicate key value violates unique constraint "x"', "23505", "duplicate key"],
+  ])("un error SQLSTATE 22/23 no guarda el mensaje: %s", (message, code, leak) => {
+    const text = sanitizeError(pgError(message, code, { table: "Lead", column: "email" }));
+    expect(text).not.toContain(leak);
+    expect(text).not.toContain(message);
+    expect(text).toContain(`SQLSTATE ${code}`);
+    expect(text).toContain("table=Lead");
+    expect(text).toContain("column=email");
+  });
+
+  it("un SequelizeDatabaseError guarda solo SQLSTATE, constraint, tabla y columna", () => {
+    const error = Object.assign(new Error('invalid input syntax for type uuid: "juan.perez"'), {
+      name: "SequelizeUniqueConstraintError",
+      parent: {
+        code: "23505",
+        constraint: "User_emailNorm_key",
+        table: "User",
+        column: "emailNorm",
+        detail: "Key (emailNorm)=(juan.perez@example.com) already exists.",
+      },
+    });
+    const text = sanitizeError(error);
+    expect(text).toBe(
+      "SequelizeUniqueConstraintError: database error SQLSTATE 23505 constraint=User_emailNorm_key table=User column=emailNorm",
+    );
+  });
+
+  it("un Sequelize*Error sin SQLSTATE tampoco guarda el mensaje", () => {
+    const error = Object.assign(new Error("Validation error: ana@example.com ya existe"), {
+      name: "SequelizeValidationError",
+    });
+    const text = sanitizeError(error);
+    expect(text).toBe("SequelizeValidationError: database error");
+    expect(text).not.toContain("ana");
+  });
+
+  it("identificadores con forma sospechosa no se guardan", () => {
+    const text = sanitizeError(pgError("x", "22P02", { table: "Lead; DROP", column: "a b" }));
+    expect(text).not.toMatch(/DROP|a b/);
+  });
+
+  it("un error de otra clase SQLSTATE o sin SQLSTATE conserva el flujo normal (mensaje depurado)", () => {
+    const connection = pgError("connect ECONNREFUSED", "08006");
+    expect(sanitizeError(connection)).toContain("connect ECONNREFUSED");
+    expect(sanitizeError(new Error("fallo comun"))).toBe("Error: fallo comun");
+  });
+});
+
+describe("sanitizeError · JSON.parse y secretos con espacios", () => {
+  it("lastError no repite el dato de un JSON.parse fallido", () => {
+    for (const data of ["Juan Perez", "Calle Falsa 123"]) {
+      let message = "";
+      try {
+        JSON.parse(data);
+      } catch (error) {
+        message = (error as Error).message;
+      }
+      const text = sanitizeError(new SyntaxError(message));
+      expect(text).not.toMatch(/Juan|Perez|Calle|Falsa/);
+    }
+  });
+
+  it("password=a b c no deja `b c`", () => {
+    expect(sanitizeError(new Error("falla password=a b c"))).not.toContain("b c");
   });
 });
 
