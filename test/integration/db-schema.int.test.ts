@@ -27,6 +27,7 @@ import {
   migrateDownAll,
   migrateUp,
 } from "../../test-utils/migrations.js";
+import { withSuperadminContext, withTenantContext } from "../../src/shared/tenancy/index.js";
 import { startPostgres, type TestPostgres } from "../../test-utils/postgres.js";
 
 const EXPECTED_TABLES = [
@@ -42,8 +43,8 @@ const EXPECTED_TABLES = [
 ];
 
 /**
- * Tablas con columna `tenantId` y si la columna admite nulo. M1-03 y M1-09 enganchan aca el catalogo
- * de RLS: toda tabla de esta lista debe tener RLS habilitado y forzado (hoy todavia no se exige).
+ * Tablas con columna `tenantId` y si la columna admite nulo. La suite de aislamiento
+ * (`test/isolation`) exige que toda tabla con esta columna tenga RLS habilitado y forzado.
  */
 const EXPECTED_TENANT_ID_TABLES: Record<string, "NOT NULL" | "NULLABLE"> = {
   AuditLog: "NULLABLE",
@@ -57,8 +58,12 @@ const EXPECTED_TENANT_ID_TABLES: Record<string, "NOT NULL" | "NULLABLE"> = {
 
 describe("esquema base · migraciones, CHECKs y modelos (Postgres real)", () => {
   let pg: TestPostgres;
+  /** Cliente `migrator` (dueño de las tablas, BYPASSRLS): para probar los CHECK de la DB. */
   let client: Client;
+  /** Conexion `migrator`: solo migraciones. */
   let sequelize: Sequelize;
+  /** Conexion `app` (RLS activo): los modelos corren siempre dentro de un contexto de tenant. */
+  let appSequelize: Sequelize;
 
   async function tableNames(): Promise<string[]> {
     const { rows } = await client.query<{ table_name: string }>(
@@ -104,13 +109,15 @@ describe("esquema base · migraciones, CHECKs y modelos (Postgres real)", () => 
   }
 
   beforeAll(async () => {
-    pg = await startPostgres();
-    client = await pg.connect();
-    sequelize = connectSequelize(pg.connectionUri);
-    initModels(sequelize);
+    pg = await startPostgres({ migrate: false });
+    client = await pg.connect("migrator");
+    sequelize = connectSequelize(pg.migratorUri);
+    appSequelize = connectSequelize(pg.appUri);
+    initModels(appSequelize);
   });
 
   afterAll(async () => {
+    await appSequelize?.close();
     await sequelize?.close();
     await client?.end();
     await pg?.stop();
@@ -128,7 +135,7 @@ describe("esquema base · migraciones, CHECKs y modelos (Postgres real)", () => 
     });
   });
 
-  describe("catalogo de tablas con tenantId (gancho para RLS en M1-03/M1-09)", () => {
+  describe("catalogo de tablas con tenantId", () => {
     it("lista exactamente las tablas con columna tenantId y su nulabilidad", async () => {
       const { rows } = await client.query<{ table_name: string; is_nullable: string }>(
         `SELECT c.table_name, c.is_nullable
@@ -628,141 +635,152 @@ describe("esquema base · migraciones, CHECKs y modelos (Postgres real)", () => 
     });
   });
 
-  describe("modelos de Sequelize", () => {
-    it("Tenant: inserta con defaults y lee", async () => {
-      const tenant = await TenantModel.create({
-        slug: "modelo-tenant",
-        timezone: "America/Argentina/Cordoba",
-        domain: null,
-        siteUrl: null,
-        legalName: "Inmobiliaria de Prueba SA",
-        cuit: null,
-        brokerLicense: null,
-        revalidateSecretEnc: "enc:rev",
-        siteApiKeyEnc: "enc:key",
-        vercelProjectId: null,
-        wave: null,
-      });
-      const found = await TenantModel.findByPk(tenant.id);
+  describe("modelos de Sequelize (rol app, dentro de un contexto de tenant)", () => {
+    const tenantAttrs = (slug: string, timezone = "America/Argentina/Cordoba") => ({
+      slug,
+      timezone,
+      domain: null,
+      siteUrl: null,
+      legalName: null,
+      cuit: null,
+      brokerLicense: null,
+      revalidateSecretEnc: "enc:rev",
+      siteApiKeyEnc: "enc:key",
+      vercelProjectId: null,
+      wave: null,
+    });
+
+    it("Tenant: el superadmin lo crea con defaults y lo lee; el tenant lee solo el suyo", async () => {
+      const tenant = await withSuperadminContext(appSequelize, () =>
+        TenantModel.create(tenantAttrs("modelo-tenant")),
+      );
+      const found = await withTenantContext(appSequelize, tenant.id, () =>
+        TenantModel.findOne({ where: { id: tenant.id } }),
+      );
       expect(found?.slug).toBe("modelo-tenant");
       expect(found?.status).toBe("provisioning");
       expect(found?.siteApiKeyEnc).toBe("enc:key");
       expect(found?.createdAt).toBeInstanceOf(Date);
     });
 
-    it("User: crea usuario de tenant y superadmin; el CHECK de la DB rechaza la combinacion invalida", async () => {
-      const tenant = await TenantModel.create({
-        slug: "modelo-user",
-        timezone: "America/Sao_Paulo",
-        domain: null,
-        siteUrl: null,
-        legalName: null,
-        cuit: null,
-        brokerLicense: null,
-        revalidateSecretEnc: null,
-        siteApiKeyEnc: null,
-        vercelProjectId: null,
-        wave: null,
-      });
-      const agent = await UserModel.create({
-        tenantId: tenant.id,
-        role: "agent",
-        email: "Modelo@Example.com",
-        emailNorm: "modelo@example.com",
-        passwordHash: "h",
-        totpSecretEnc: null,
-      });
-      expect(agent.isActive).toBe(true);
-      const root = await UserModel.create({
-        tenantId: null,
-        role: "superadmin",
-        email: "modelo-root@example.com",
-        emailNorm: "modelo-root@example.com",
-        passwordHash: "h",
-        totpSecretEnc: "enc",
-      });
-      expect((await UserModel.findByPk(root.id))?.tenantId).toBeNull();
+    it("el CHECK de la DB rechaza un usuario de tenant sin tenantId (el guard lo rechaza antes)", async () => {
+      const tenant = await withSuperadminContext(appSequelize, () =>
+        TenantModel.create(tenantAttrs("modelo-check", "America/Sao_Paulo")),
+      );
       await expect(
-        UserModel.create({
-          tenantId: null,
-          role: "agent",
-          email: "malo@example.com",
-          emailNorm: "malo@example.com",
-          passwordHash: "h",
-          totpSecretEnc: null,
-        }),
+        withTenantContext(appSequelize, tenant.id, () =>
+          UserModel.create({
+            tenantId: null,
+            role: "agent",
+            email: "malo@example.com",
+            emailNorm: "malo@example.com",
+            passwordHash: "h",
+            totpSecretEnc: null,
+          }),
+        ),
       ).rejects.toThrow();
-
-      const token = await RefreshTokenModel.create({
-        userId: agent.id,
-        tenantId: tenant.id,
-        tokenHash: "modelo-rt",
-        familyId: "22222222-2222-4222-8222-222222222222",
-        expiresAt: new Date("2026-12-10T00:00:00Z"),
-      });
-      expect((await RefreshTokenModel.findByPk(token.id))?.revokedAt).toBeNull();
-
-      const invite = await InvitationModel.create({
-        tenantId: tenant.id,
-        emailNorm: "nuevo@example.com",
-        role: "agent",
-        tokenHash: "modelo-inv",
-        expiresAt: new Date("2026-11-17T00:00:00Z"),
-      });
-      expect((await InvitationModel.findByPk(invite.id))?.acceptedAt).toBeNull();
-
-      const reset = await PasswordResetTokenModel.create({
-        tenantId: tenant.id,
-        userId: agent.id,
-        tokenHash: "modelo-pr",
-        expiresAt: new Date("2026-11-10T12:30:00Z"),
-      });
-      expect((await PasswordResetTokenModel.findByPk(reset.id))?.usedAt).toBeNull();
     });
 
-    it("LoginRateLimit, AuditLog, ErrorLog y OutboxJob insertan y leen", async () => {
+    it("User, RefreshToken, Invitation y PasswordResetToken crean y leen", async () => {
+      const tenant = await withSuperadminContext(appSequelize, () =>
+        TenantModel.create(tenantAttrs("modelo-user", "America/Sao_Paulo")),
+      );
+      await withTenantContext(appSequelize, tenant.id, async () => {
+        const where = { tenantId: tenant.id };
+        const agent = await UserModel.create({
+          tenantId: tenant.id,
+          role: "agent",
+          email: "Modelo@Example.com",
+          emailNorm: "modelo@example.com",
+          passwordHash: "h",
+          totpSecretEnc: null,
+        });
+        expect(agent.isActive).toBe(true);
+
+        const token = await RefreshTokenModel.create({
+          userId: agent.id,
+          tenantId: tenant.id,
+          tokenHash: "modelo-rt",
+          familyId: "22222222-2222-4222-8222-222222222222",
+          expiresAt: new Date("2026-12-10T00:00:00Z"),
+        });
+        expect(
+          (await RefreshTokenModel.findOne({ where: { ...where, id: token.id } }))?.revokedAt,
+        ).toBeNull();
+
+        const invite = await InvitationModel.create({
+          tenantId: tenant.id,
+          emailNorm: "nuevo@example.com",
+          role: "agent",
+          tokenHash: "modelo-inv",
+          expiresAt: new Date("2026-11-17T00:00:00Z"),
+        });
+        expect(
+          (await InvitationModel.findOne({ where: { ...where, id: invite.id } }))?.acceptedAt,
+        ).toBeNull();
+
+        const reset = await PasswordResetTokenModel.create({
+          tenantId: tenant.id,
+          userId: agent.id,
+          tokenHash: "modelo-pr",
+          expiresAt: new Date("2026-11-10T12:30:00Z"),
+        });
+        expect(
+          (await PasswordResetTokenModel.findOne({ where: { ...where, id: reset.id } }))?.usedAt,
+        ).toBeNull();
+      });
+    });
+
+    it("LoginRateLimit (global), AuditLog, ErrorLog y OutboxJob insertan y leen", async () => {
       const limit = await LoginRateLimitModel.create({
         keyHash: "modelo-key",
         windowStart: new Date("2026-11-10T12:00:00Z"),
       });
       expect((await LoginRateLimitModel.findByPk(limit.id))?.attempts).toBe(0);
 
-      const audit = await AuditLogModel.create({
-        tenantId: null,
-        userId: null,
-        entity: "Tenant",
-        entityId: "33333333-3333-4333-8333-333333333333",
-        action: "create",
-        after: { slug: "x" },
-      });
-      expect((await AuditLogModel.findByPk(audit.id))?.after).toEqual({ slug: "x" });
+      const tenant = await withSuperadminContext(appSequelize, () =>
+        TenantModel.create(tenantAttrs("modelo-logs")),
+      );
+      await withTenantContext(appSequelize, tenant.id, async () => {
+        const where = { tenantId: tenant.id };
+        const audit = await AuditLogModel.create({
+          tenantId: tenant.id,
+          userId: null,
+          entity: "Tenant",
+          entityId: "33333333-3333-4333-8333-333333333333",
+          action: "create",
+          after: { slug: "x" },
+        });
+        const foundAudit = await AuditLogModel.findOne({ where: { ...where, id: audit.id } });
+        expect(foundAudit?.after).toEqual({ slug: "x" });
 
-      const error = await ErrorLogModel.create({
-        fingerprint: "modelo-fp",
-        source: "api",
-        errorType: "Error",
-        message: "mensaje filtrado",
-        stack: null,
-        route: "/x",
-        method: "GET",
-        tenantId: null,
-        userId: null,
-        browser: null,
-        release: null,
-      });
-      const foundError = await ErrorLogModel.findByPk(error.id);
-      expect(foundError?.count).toBe(1);
-      expect(foundError?.status).toBe("open");
+        const error = await ErrorLogModel.create({
+          fingerprint: "modelo-fp",
+          source: "api",
+          errorType: "Error",
+          message: "mensaje filtrado",
+          stack: null,
+          route: "/x",
+          method: "GET",
+          tenantId: tenant.id,
+          userId: null,
+          browser: null,
+          release: null,
+        });
+        const foundError = await ErrorLogModel.findOne({ where: { ...where, id: error.id } });
+        expect(foundError?.count).toBe(1);
+        expect(foundError?.status).toBe("open");
 
-      const job = await OutboxJobModel.create({
-        tenantId: null,
-        type: "admin_alert",
-        idempotencyKey: "modelo-job",
-        payload: { errorLogId: error.id },
+        const job = await OutboxJobModel.create({
+          tenantId: tenant.id,
+          type: "admin_alert",
+          idempotencyKey: "modelo-job",
+          payload: { errorLogId: error.id },
+        });
+        const foundJob = await OutboxJobModel.findOne({ where: { ...where, id: job.id } });
+        expect(foundJob?.status).toBe("pending");
+        expect(foundJob?.payload).toEqual({ errorLogId: error.id });
       });
-      const foundJob = await OutboxJobModel.findByPk(job.id);
-      expect(foundJob?.status).toBe("pending");
-      expect(foundJob?.payload).toEqual({ errorLogId: error.id });
     });
   });
 
