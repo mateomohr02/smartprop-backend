@@ -23,6 +23,10 @@ const MARKERS = {
   jwt: "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJzZWMwOCJ9.c2VjMDhmaXJtYWRlcHJ1ZWJh",
   hex: "5d41402abc4b2a76b9719d911017c5925d41402abc4b2a76b9719d911017c592",
   cuit: "20-12345678-9",
+  // Datos que los errores de JSON.parse y de Postgres repiten en su mensaje.
+  name: "Sec08 Marcador Perez",
+  street: "Sec08CalleFalsa",
+  secretWords: "sec08 palabra suelta",
 };
 const FORBIDDEN = [
   MARKERS.emailLocal,
@@ -34,6 +38,10 @@ const FORBIDDEN = [
   "eyJhbGciOi",
   MARKERS.hex,
   MARKERS.cuit,
+  MARKERS.name,
+  "Marcador Perez",
+  MARKERS.street,
+  "palabra suelta",
 ];
 
 function leaks(output: string): string[] {
@@ -102,6 +110,16 @@ describe("SEC-08 · ningun log, ErrorLog ni respuesta contiene datos personales 
             { bind: [seed.a.id, MARKERS.email] },
           );
         });
+        // Errores de JSON.parse de V8 (repiten el dato) y contrasena con espacios.
+        tenant.get("/json", () => {
+          JSON.parse(MARKERS.name);
+        });
+        tenant.get("/json-quoted", () => {
+          JSON.parse(`{"calle": "${MARKERS.street}" x}`);
+        });
+        tenant.get("/secret-words", () => {
+          throw new Error(`login fallo password=${MARKERS.secretWords}`);
+        });
         server.use("/t", tenant);
         // Sin contexto de tenant: queda como evento global.
         server.get("/global", () => {
@@ -130,7 +148,14 @@ describe("SEC-08 · ningun log, ErrorLog ni respuesta contiene datos personales 
         .send({ email: MARKERS.email, password: MARKERS.password, phone: MARKERS.phone }),
     );
     expect(echo.status).toBe(500);
-    for (const path of ["/t/token", "/t/app5xx", "/t/db"]) {
+    for (const path of [
+      "/t/token",
+      "/t/app5xx",
+      "/t/db",
+      "/t/json",
+      "/t/json-quoted",
+      "/t/secret-words",
+    ]) {
       expect(
         (await send(request(app).get(`${path}?${query}`).set(headers))).status,
       ).toBeGreaterThanOrEqual(500);
@@ -141,17 +166,25 @@ describe("SEC-08 · ningun log, ErrorLog ni respuesta contiene datos personales 
     expect(leaks(responses.join("\n"))).toEqual([]);
 
     // 2. ErrorLog completo (todas las columnas, de todos los tenants y las filas globales)
-    // El registro se escribe en segundo plano (la respuesta no lo espera): se espera a las 5 filas.
+    // El registro se escribe en segundo plano (la respuesta no lo espera): se espera a las 8 filas.
     await vi.waitFor(async () => {
       const { rows } = await migrator.query(`SELECT * FROM "ErrorLog" WHERE "route" IS NOT NULL`);
-      expect(rows.length).toBeGreaterThanOrEqual(5);
+      expect(rows.length).toBeGreaterThanOrEqual(8);
     });
     const { rows } = await migrator.query(`SELECT * FROM "ErrorLog"`);
     const recorded = rows.filter((r) => r.errorType !== "Error" || r.route !== null);
     expect(leaks(JSON.stringify(rows))).toEqual([]);
     // Sigue habiendo informacion util: tipo y ruta con patron.
     const routes = recorded.map((r) => r.route);
-    expect(routes).toEqual(expect.arrayContaining(["/t/echo/:value", "/t/token", "/global"]));
+    expect(routes).toEqual(
+      expect.arrayContaining([
+        "/t/echo/:value",
+        "/t/token",
+        "/t/json",
+        "/t/secret-words",
+        "/global",
+      ]),
+    );
 
     // 3. Logs de pino (acceso y errores)
     expect(logLines.length).toBeGreaterThan(0);
