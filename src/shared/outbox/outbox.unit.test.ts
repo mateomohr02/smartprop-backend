@@ -115,10 +115,10 @@ describe("sanitizeError", () => {
   it("no deja emails, telefonos, URLs ni cadenas opacas", () => {
     const text = sanitizeError(
       new Error(
-        "fallo al enviar a ana.perez@example.com (+54 9 351 555-0101) via https://api.resend.com/emails?key=abc con sk_live_AbCdEfGhIjKlMnOpQrStUvWx",
+        "fallo al enviar a ana.perez@example.com (+54 9 351 555-0101) via https://api.resend.com/emails?key=abc con AbCdEfGhIjKlMnOpQrStUvWxYz012345",
       ),
     );
-    expect(text).not.toMatch(/ana\.perez|@example|555|resend\.com|sk_live/);
+    expect(text).not.toMatch(/ana\.perez|@example|555|resend\.com|AbCdEfGhIjKl/);
     expect(text).toContain("[email]");
     expect(text.startsWith("Error: ")).toBe(true);
   });
