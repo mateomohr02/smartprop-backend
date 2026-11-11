@@ -100,9 +100,10 @@ describe("migracion 009 · User.name, Invitation.name y unicidad de ErrorLog (Po
     it("`down` de 009 quita name y restaura el unico global; `up` rellena name desde el email", async () => {
       await migrator.query(`DELETE FROM "ErrorLog"`);
       const migratorApi = createMigrator(sequelize);
-      // La 010 (politicas de system) se revierte primero; esta prueba solo ejercita la 009.
-      const reverted = await migratorApi.down({ step: 2 });
+      // La 011 y la 010 se revierten primero; esta prueba solo ejercita la 009.
+      const reverted = await migratorApi.down({ step: 3 });
       expect(reverted.map((m) => m.name)).toEqual([
+        "011-auth-hardening",
         "010-system-worker-policies",
         "009-user-name-and-error-fingerprint",
       ]);

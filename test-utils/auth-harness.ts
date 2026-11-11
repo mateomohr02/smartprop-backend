@@ -75,7 +75,10 @@ export interface AuthHarness {
   sequelize: Sequelize;
   app: ReturnType<typeof createApp>;
   /** Otra instancia de la app sobre la misma base (p. ej. con otro TRUST_PROXY_HOPS). */
-  build(env?: { TRUST_PROXY_HOPS?: number }): {
+  build(
+    env?: { TRUST_PROXY_HOPS?: number },
+    moreRoutes?: (registry: RouteRegistry) => void,
+  ): {
     app: ReturnType<typeof createApp>;
     registry: RouteRegistry;
   };
@@ -107,7 +110,12 @@ export interface AuthHarness {
 const TRUNCATE = `TRUNCATE "Tenant", "LoginRateLimit", "ErrorLog", "OutboxJob", "AuditLog" CASCADE`;
 
 export async function startAuthHarness(
-  options: { config?: Partial<AuthConfig>; rateLimitSalt?: string } = {},
+  options: {
+    config?: Partial<AuthConfig>;
+    rateLimitSalt?: string;
+    /** Vida del desafio de 2FA (por defecto 300 s, como en produccion). */
+    challengeTtlSeconds?: number;
+  } = {},
 ): Promise<AuthHarness> {
   const pg = await startPostgres();
   const migrator = await pg.connect("migrator");
@@ -131,8 +139,15 @@ export async function startAuthHarness(
     allowedOrigins: [PANEL_ORIGIN],
     ...options.config,
   };
-  const challenge = createChallengeService({ secrets: [jwtSecret], ttlSeconds: 300, clock });
-  const build = (envExtra: { TRUST_PROXY_HOPS?: number } = {}) => {
+  const challenge = createChallengeService({
+    secrets: [jwtSecret],
+    ttlSeconds: options.challengeTtlSeconds ?? 300,
+    clock,
+  });
+  const build = (
+    envExtra: { TRUST_PROXY_HOPS?: number } = {},
+    moreRoutes?: (registry: RouteRegistry) => void,
+  ) => {
     const registry = createRouteRegistry();
     const app = createApp({
       env: { NODE_ENV: "test", CORS_ORIGINS: [PANEL_ORIGIN], ...envExtra },
@@ -161,6 +176,7 @@ export async function startAuthHarness(
           surface: "admin",
           handler: who,
         });
+        moreRoutes?.(r);
       },
     });
     return { app, registry };

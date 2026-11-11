@@ -446,15 +446,20 @@ describe("modulo user: GET/POST /users, PUT /users/:id, deactivate y transfer-ow
       expect(audit).toHaveLength(1);
       expect(audit[0]).toMatchObject({ tenantId: h.seed.a.id, entityId: h.seed.a.agentId });
       expect(JSON.stringify(audit[0])).not.toContain(h.passwords.ownerA.password);
-      // El antiguo titular ya no puede transferir (el rol de la DB manda sobre su token).
+      // El antiguo titular pierde TODAS sus sesiones (M3/B11): su access token ya no sirve.
       fail(
         await transfer(owner.access, {
           userId: h.seed.a.ownerId,
           password: h.passwords.ownerA.password,
         }),
-        403,
-        "FORBIDDEN",
+        401,
+        "UNAUTHORIZED",
       );
+      expect(
+        await q(`SELECT 1 FROM "RefreshToken" WHERE "userId" = $1 AND "revokedAt" IS NULL`, [
+          h.seed.a.ownerId,
+        ]),
+      ).toHaveLength(0);
       // B no cambio.
       expect(await roleOf(h.seed.b.ownerId)).toBe("owner");
     });

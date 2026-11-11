@@ -345,10 +345,16 @@ describe("POST /auth/login y /auth/login/2fa (L12, T7, SEC-07, SEC-14)", () => {
       const wrong = h.totp() === "000000" ? "000001" : "000000";
       const bad = await verify(challenge, wrong);
       fail(bad, 401, "UNAUTHORIZED");
-      expect(bad.headers["set-cookie"]).toBeUndefined();
-      fail(await verify(challenge, "12345"), 422, "VALIDATION_ERROR");
-      fail(await verify(challenge, "abcdef"), 422, "VALIDATION_ERROR");
+      // M2: el desafio usado ya no sirve; la respuesta trae UNO NUEVO para reintentar (mismo cuerpo 401).
+      const retry = parseSetCookies(bad).sp_2fa!;
+      expect(Object.keys(parseSetCookies(bad))).toEqual(["sp_2fa"]);
+      expect(retry.value).not.toBe(challenge);
+      expect(retry.attrs).toEqual(expect.arrayContaining(["HttpOnly", "Max-Age=300"]));
+      fail(await verify(retry.value, "12345"), 422, "VALIDATION_ERROR");
+      fail(await verify(retry.value, "abcdef"), 422, "VALIDATION_ERROR");
       expect(await refreshRows()).toHaveLength(0);
+      // La validacion de formato no consume el desafio: el nuevo sigue sirviendo.
+      expect((await verify(retry.value, h.totp())).status).toBe(200);
     });
 
     it("el mismo codigo no sirve dos veces, ni con un desafio nuevo", async () => {
@@ -356,9 +362,11 @@ describe("POST /auth/login y /auth/login/2fa (L12, T7, SEC-07, SEC-14)", () => {
       const challenge = parseSetCookies(await first()).sp_2fa!.value;
       expect((await verify(challenge, code)).status).toBe(200);
       const again = parseSetCookies(await first()).sp_2fa!.value;
-      fail(await verify(again, code), 401, "UNAUTHORIZED");
-      // El de otro paso valido si sirve.
-      expect((await verify(again, h.totp(1))).status).toBe(200);
+      const reused = await verify(again, code);
+      fail(reused, 401, "UNAUTHORIZED");
+      // El de otro paso valido (mayor) si sirve, con el desafio de reintento.
+      const retry = parseSetCookies(reused).sp_2fa!.value;
+      expect((await verify(retry, h.totp(1))).status).toBe(200);
     });
 
     it("el mismo codigo en dos pedidos simultaneos: solo uno entra", async () => {
@@ -386,9 +394,13 @@ describe("POST /auth/login y /auth/login/2fa (L12, T7, SEC-07, SEC-14)", () => {
     });
 
     it("intentos de codigo limitados por usuario: 5 fallos y luego 429 aunque el codigo sea correcto", async () => {
-      const challenge = parseSetCookies(await first()).sp_2fa!.value;
+      let challenge = parseSetCookies(await first()).sp_2fa!.value;
       const wrong = h.totp() === "000000" ? "000001" : "000000";
-      for (let i = 0; i < 5; i += 1) fail(await verify(challenge, wrong), 401, "UNAUTHORIZED");
+      for (let i = 0; i < 5; i += 1) {
+        const res = await verify(challenge, wrong);
+        fail(res, 401, "UNAUTHORIZED");
+        challenge = parseSetCookies(res).sp_2fa!.value; // cada fallo entrega un desafio nuevo
+      }
       const blocked = await verify(challenge, h.totp());
       fail(blocked, 429, "RATE_LIMITED");
       expect(blocked.headers["retry-after"]).toBeDefined();

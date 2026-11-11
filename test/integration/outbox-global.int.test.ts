@@ -240,8 +240,12 @@ describe("outbox · alertas globales (tenantId nulo) bajo contexto system (Postg
         "Tenant.system_read",
         "Tenant.system_update",
       ]);
-      const reverted = await api.down({ step: 1 });
-      expect(reverted.map((m) => m.name)).toEqual(["010-system-worker-policies"]);
+      // La 011 (endurecimiento de auth) va encima de la 010: se revierte primero.
+      const reverted = await api.down({ step: 2 });
+      expect(reverted.map((m) => m.name)).toEqual([
+        "011-auth-hardening",
+        "010-system-worker-policies",
+      ]);
       expect(await policies()).toEqual(["Tenant.system_read"]);
 
       // Sin la 010, system no ve las filas globales ni puede cambiar status.
