@@ -1,6 +1,8 @@
-/** Reloj inyectable: toda logica temporal (avisos por hora, ventanas de rate limit) lo usa. */
-export interface Clock {
-  now(): Date;
-}
+import { SystemClock, type Clock } from "../clock/index.js";
 
-export const systemClock: Clock = { now: () => new Date() };
+/**
+ * Un solo `Clock` en todo el proyecto: la interfaz vive en `shared/clock`. Este modulo la reexporta y
+ * conserva `systemClock` (instancia de produccion) para los consumidores existentes.
+ */
+export type { Clock };
+export const systemClock: Clock = new SystemClock();

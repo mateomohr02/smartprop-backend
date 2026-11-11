@@ -155,7 +155,15 @@ describe("aislamiento · outbox y worker (SEC-09 / SEC-12, Postgres real, rol ap
     };
 
     const summary = await runner(registry(handler)).runOnce(clock);
-    expect(summary).toMatchObject({ tenants: 2, claimed: 7, done: 7, tenantErrors: 0 });
+    // La alerta global (sin tenant) tambien se reclama; sin handler de admin_alert queda reintentando.
+    expect(summary).toMatchObject({
+      tenants: 2,
+      claimed: 8,
+      done: 7,
+      retried: 1,
+      tenantErrors: 0,
+      globalErrors: 0,
+    });
     expect(leaks).toEqual([]);
     expect([...executions.keys()].sort()).toEqual([...aIds, ...bIds].sort());
     expect([...executions.values()].every((n) => n === 1)).toBe(true);
@@ -164,23 +172,32 @@ describe("aislamiento · outbox y worker (SEC-09 / SEC-12, Postgres real, rol ap
     expect(rows.every((row) => row.status === "done" && row.attempts === 1)).toBe(true);
   });
 
-  it("las filas globales (tenantId nulo) no las lee ni las toca el worker", async () => {
+  it("una pasada limitada a un tenant no toca las filas globales salvo que se pida (includeGlobal)", async () => {
     const before = await snapshot([globalId]);
     let calls = 0;
-    await runner(
-      new HandlerRegistry().register("admin_alert", async () => {
-        calls += 1;
-      }),
-    ).runOnce(clock);
+    const reg = new HandlerRegistry().register("admin_alert", async () => {
+      calls += 1;
+    });
+    await runner(reg).runOnce(clock, { tenantIds: [seed.a.id] });
     expect(calls).toBe(0);
     expect(await snapshot([globalId])).toEqual(before);
+
+    const summary = await runner(reg).runOnce(clock, { tenantIds: [], includeGlobal: true });
+    expect(summary).toMatchObject({ tenants: 0, claimed: 1, done: 1 });
+    expect(calls).toBe(1);
+    // Los jobs de A y B siguen intactos.
+    expect((await snapshot([...aIds, ...bIds])).every((row) => row.status === "pending")).toBe(
+      true,
+    );
   });
 
-  it("system no lee OutboxJob: ni por SQL ni por el ORM", async () => {
+  it("system solo ve las filas sin tenant: no lee ninguna de A ni B, y el ORM sigue vedado", async () => {
     await inContext(app, { role: "system" }, async (client) => {
-      const { rows } = await client.query(`SELECT * FROM "OutboxJob"`);
-      expect(rows).toHaveLength(0);
-      const updated = await client.query(`UPDATE "OutboxJob" SET "status" = 'failed'`);
+      const { rows } = await client.query<{ id: string }>(`SELECT "id" FROM "OutboxJob"`);
+      expect(rows.map((row) => row.id)).toEqual([globalId]);
+      const updated = await client.query(
+        `UPDATE "OutboxJob" SET "status" = 'failed' WHERE "tenantId" IS NOT NULL`,
+      );
       expect(updated.rowCount).toBe(0);
       const deleted = await client.query(`DELETE FROM "OutboxJob"`);
       expect(deleted.rowCount).toBe(0);

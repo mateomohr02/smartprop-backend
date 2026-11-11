@@ -51,7 +51,8 @@ async function main(): Promise<void> {
       everyMs: env.WORKER_POLL_INTERVAL_MS,
       async run() {
         const summary = await runner.runOnce(clock);
-        if (summary.claimed > 0 || summary.tenantErrors > 0) logger.info(summary, "outbox pass");
+        if (summary.claimed > 0 || summary.tenantErrors + summary.globalErrors > 0)
+          logger.info(summary, "outbox pass");
       },
     },
     // Crons del cron nocturno (resumenes, retencion, conciliacion...): `cronTask(name, everyMs, clock, fn, { locker, logger })`.

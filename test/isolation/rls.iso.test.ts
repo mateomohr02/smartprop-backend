@@ -732,16 +732,29 @@ describe("aislamiento · roles, RLS y privilegios (Postgres real, rol app)", () 
         // Un tenant no inserta filas sin tenant, ni sin contexto.
         await inContext(app, { tenantId: seed.a.id }, (c) => expectSqlState(c.query(sql), "42501"));
         await inContext(app, null, (c) => expectSqlState(c.query(sql), "42501"));
-        // Con RETURNING, `system` no puede leer lo insertado: la API usa returning:false.
-        await inContext(app, { role: "system" }, (c) =>
-          expectSqlState(c.query(`${sql} RETURNING "id"`), "42501"),
-        );
-        // `system` no lee, modifica ni borra ninguna fila (sin tenant o de un tenant).
+        // Con RETURNING, `system` solo lee lo insertado si la tabla le da SELECT sobre filas nulas (OutboxJob, 010).
         await inContext(app, { role: "system" }, async (c) => {
-          expect(await countRows(c, table), table).toBe(0);
+          if (table === "OutboxJob") {
+            expect((await c.query(`${sql} RETURNING "id"`)).rowCount).toBe(1);
+          } else {
+            await expectSqlState(c.query(`${sql} RETURNING "id"`), "42501");
+          }
+        });
+        // `system` no borra nada; solo lee/modifica las filas SIN tenant de OutboxJob (010) y nunca las de un tenant.
+        await inContext(app, { role: "system" }, async (c) => {
+          if (table === "OutboxJob") {
+            const nulls = await countRows(migrator, table, `"tenantId" IS NULL`);
+            expect(await countRows(c, table), table).toBe(nulls);
+            const updated = await c.query(`UPDATE "${table}" SET "attempts" = "attempts"`);
+            expect(updated.rowCount, table).toBe(nulls);
+          } else {
+            expect(await countRows(c, table), table).toBe(0);
+          }
           if (table !== "AuditLog") {
-            const updated = await c.query(`UPDATE "${table}" SET "createdAt" = now()`);
-            expect(updated.rowCount, table).toBe(0);
+            if (table !== "OutboxJob") {
+              const updated = await c.query(`UPDATE "${table}" SET "createdAt" = now()`);
+              expect(updated.rowCount, table).toBe(0);
+            }
             const deleted = await c.query(`DELETE FROM "${table}"`);
             expect(deleted.rowCount, table).toBe(0);
           }
@@ -808,7 +821,7 @@ describe("aislamiento · roles, RLS y privilegios (Postgres real, rol app)", () 
       );
     });
 
-    it("el superadmin si puede modificarlas; system no tiene UPDATE sobre Tenant", async () => {
+    it("el superadmin si puede modificarlas; system solo puede cambiar status (010)", async () => {
       await inContext(app, { role: "superadmin" }, async (c) => {
         const updated = await c.query(
           `UPDATE "Tenant" SET "status" = 'past_due', "wave" = 'w1', "domain" = 'a.example.com' WHERE "id" = $1`,
@@ -818,16 +831,22 @@ describe("aislamiento · roles, RLS y privilegios (Postgres real, rol app)", () 
       });
       await inContext(app, { role: "system" }, async (c) => {
         const updated = await c.query(`UPDATE "Tenant" SET "status" = 'blocked'`);
-        expect(updated.rowCount).toBe(0);
+        expect(updated.rowCount).toBe(2);
       });
+      await inContext(app, { role: "system" }, (c) =>
+        expectSqlState(c.query(`UPDATE "Tenant" SET "wave" = 'w9'`), "42501"),
+      );
     });
   });
 
   describe("D20 · el rol system solo lista Tenant", () => {
-    it("system lee todos los Tenant y ninguna otra tabla; no escribe", async () => {
+    it("system lee todos los Tenant, solo las filas nulas de OutboxJob y ninguna otra tabla", async () => {
       await inContext(app, { role: "system" }, async (c) => {
         expect(await countRows(c, "Tenant")).toBe(await countRows(migrator, "Tenant"));
-        for (const table of rlsTables.filter((t) => t !== "Tenant")) {
+        expect(await countRows(c, "OutboxJob")).toBe(
+          await countRows(migrator, "OutboxJob", `"tenantId" IS NULL`),
+        );
+        for (const table of rlsTables.filter((t) => !["Tenant", "OutboxJob"].includes(t))) {
           expect(await countRows(c, table), table).toBe(0);
         }
       });
@@ -837,10 +856,9 @@ describe("aislamiento · roles, RLS y privilegios (Postgres real, rol app)", () 
           "42501",
         ),
       );
-      await inContext(app, { role: "system" }, async (c) => {
-        const updated = await c.query(`UPDATE "Tenant" SET "wave" = 'x'`);
-        expect(updated.rowCount).toBe(0);
-      });
+      await inContext(app, { role: "system" }, (c) =>
+        expectSqlState(c.query(`UPDATE "Tenant" SET "wave" = 'x'`), "42501"),
+      );
     });
 
     it("un valor de app.role inventado no concede nada", async () => {
