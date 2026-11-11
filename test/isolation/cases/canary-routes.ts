@@ -18,6 +18,9 @@ import type { RouteCase } from "../engine/cases.js";
  * guard), de modo que un cambio que rompa la regla "otro tenant = 404" las rompe a ellas tambien.
  */
 
+/** Las rutas publicas exigen rate limit; el de las canario es holgado para no interferir con la suite. */
+const CANARY_RATE_LIMIT = { scope: "canary:ip", limit: 100_000, windowMs: 60_000 };
+
 const RenameSchema = z.object({ name: z.string().min(1).max(120) });
 
 export function defineCanaryRoutes(registry: RouteRegistry): void {
@@ -81,7 +84,7 @@ export function defineCanaryRoutes(registry: RouteRegistry): void {
     method: "get",
     path: "/api/v1/public/canary/invitations/:id",
     surface: "public",
-    rateLimit: { scope: "canary-public", limit: 10_000, windowMs: 60_000 },
+    rateLimit: CANARY_RATE_LIMIT,
     handler: catchAsync(async (req, res) => {
       const row = await InvitationModel.findOne({
         where: { id: String(req.params.id), tenantId: requireTenantId() },
@@ -95,7 +98,7 @@ export function defineCanaryRoutes(registry: RouteRegistry): void {
     method: "get",
     path: "/api/v1/public/canary/ping",
     surface: "public",
-    rateLimit: { scope: "canary-public", limit: 10_000, windowMs: 60_000 },
+    rateLimit: CANARY_RATE_LIMIT,
     handler: (_req, res) => {
       sendResponse(res, 200, { ok: true });
     },
@@ -218,6 +221,7 @@ export function defineVulnerableRoutes(registry: RouteRegistry, world: Isolation
     method: "get",
     path: "/api/v1/public/vuln/echo/:id",
     surface: "public",
+    rateLimit: CANARY_RATE_LIMIT,
     handler: (req, res) => {
       sendResponse(res, 200, { id: String(req.params.id) });
     },

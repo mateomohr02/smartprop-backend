@@ -2,7 +2,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ESLint } from "eslint";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 const API_ROOT = fileURLToPath(new URL("../../../", import.meta.url));
 const SRC_ROOT = join(API_ROOT, "src");
@@ -24,6 +24,9 @@ const FORMS: Record<string, string> = {
   "re-export": `export { createLookups } from "../../db/lookups/index.js";\n`,
   "export *": `export * from "../../db/lookups/index.js";\n`,
 };
+
+// La primera carga de ESLint puede tardar varios segundos cuando turbo corre todo en paralelo.
+vi.setConfig({ testTimeout: 30_000 });
 
 describe("regla de lint: las funciones de busqueda previa al tenant (D20 ampliada)", () => {
   describe.each(Object.entries(FORMS))("%s", (_name, code) => {

@@ -1,4 +1,6 @@
+import type { IsolationWorld } from "../../../test-utils/isolation-world.js";
 import type { RouteCase } from "../engine/cases.js";
+import { AUTH_CASES } from "./auth-cases.js";
 
 /**
  * REGISTRO DE COBERTURA DE RUTAS (SEC-01, SEC-02, SEC-11, SEC-14, SEC-15).
@@ -9,19 +11,44 @@ import type { RouteCase } from "../engine/cases.js";
  *
  * Que caso usar segun la superficie de la ruta:
  *  - `panel` con `resource`: `{ kind: "panel", params: (w) => ({ id: { own, foreign } }), body? }` donde
- *    `own` es un recurso de A (`w.seed.a...`) y `foreign` uno de B. Hay que sembrar el recurso en la
- *    fixture (`test-utils/seed.ts` o un `beforeAll` del caso) y agregar su tabla a `MODEL_REGISTRY`.
+ *    `own` es un recurso de A y `foreign` uno de B (`world.createUser(...)` crea usuarios nuevos cuando
+ *    la ruta modifica o desactiva el recurso). Hay que agregar su tabla a `MODEL_REGISTRY`.
  *  - `panel` con `lists`: `expectOwnMarkers` con un valor de A que el listado debe devolver.
+ *  - `panel` con un id de recurso en el BODY (no en la ruta): caso `custom`.
  *  - `admin`: `{ kind: "admin", mayChange? }` (el backoffice nunca devuelve ni modifica datos de usuarios).
  *  - `public`: `{ kind: "public", params?, body? }` (SEC-02 se prueba solo).
  *  - `webhook`: `{ kind: "webhook" }`.
- *  - Rutas previas a la sesion del modulo `auth` (login, refresh, aceptar invitacion, recuperar
- *    contrasena; SEC-14/SEC-15): `{ kind: "custom", covers: ["SEC-14"], run }` con las verificaciones
- *    propias (token de A no toca B; email inexistente responde igual que contrasena incorrecta; el
- *    superadmin no lee ni escribe User/RefreshToken/Invitation/PasswordResetToken de un tenant), o una
- *    exencion con motivo si de verdad no tocan datos de tenant.
+ *  - `auth` (previas a la sesion): `{ kind: "custom", covers, run }`; ver `auth-cases.ts`.
  *
- * Hoy la API solo tiene `GET /health` (exento). Las rutas canario de `canary-routes.ts` mantienen el
- * motor probado mientras tanto. M1-04 (auth) debe agregar aca sus rutas.
+ * Los casos `custom` usan `world.reset()`: ids y contrasenas nuevos en cada uno; lealos del mundo en cada uso.
  */
-export const ROUTE_CASES: Record<string, RouteCase> = {};
+const newUser = (world: IsolationWorld, tenant: "a" | "b") => world.createUser(tenant, "agent");
+
+/** Ids de un usuario propio (de A) y uno ajeno (de B), recien creados: la ruta puede modificarlos. */
+const userParams = async (world: IsolationWorld) => ({
+  id: { own: await newUser(world, "a"), foreign: await newUser(world, "b") },
+});
+
+export const ROUTE_CASES: Record<string, RouteCase> = {
+  ...AUTH_CASES,
+  "GET /api/v1/users": {
+    kind: "panel",
+    expectOwnMarkers: (world) => [world.seed.a.ownerEmail],
+  },
+  "POST /api/v1/users": {
+    kind: "panel",
+    body: { email: "nuevo-usuario-a@example.com", name: "Nuevo Usuario", role: "agent" },
+    ownStatus: [201],
+  },
+  "PUT /api/v1/users/:id": {
+    kind: "panel",
+    params: userParams,
+    body: { name: "Nombre editado" },
+    ownStatus: [200],
+  },
+  "POST /api/v1/users/:id/deactivate": {
+    kind: "panel",
+    params: userParams,
+    ownStatus: [200],
+  },
+};

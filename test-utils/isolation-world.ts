@@ -6,19 +6,24 @@ import { pino } from "pino";
 import type { Sequelize } from "sequelize";
 import { createApp } from "../src/app.js";
 import { MODEL_REGISTRY, tenantColumnTables } from "../src/db/tenant-models.js";
-import { initModels } from "../src/db/models/index.js";
-import { FakeClock } from "../src/shared/clock/index.js";
-import { createAesGcmCipher, type Cipher } from "../src/shared/crypto/index.js";
+import type { FakeClock } from "../src/shared/clock/index.js";
+import type { Cipher } from "../src/shared/crypto/index.js";
 import { createRouteRegistry, type RouteRegistry } from "../src/shared/http/route-registry.js";
-import { createJwtService, type JwtService } from "../src/shared/jwt/index.js";
+import type { JwtService } from "../src/shared/jwt/index.js";
 import {
   SITE_HEADERS,
   signSiteRequest,
   type FeatureGate,
 } from "../src/shared/middlewares/index.js";
-import { connectSequelize } from "./migrations.js";
-import { startPostgres, type TestPostgres } from "./postgres.js";
-import { seedTwoTenants, type SeedResult } from "./seed.js";
+import {
+  PANEL_ORIGIN,
+  startAuthHarness,
+  TEST_BCRYPT_COST,
+  type AuthHarness,
+} from "./auth-harness.js";
+import type { TestPostgres } from "./postgres.js";
+import type { SeedResult } from "./seed.js";
+import { ensureSessions } from "./sessions.js";
 
 export type TenantKey = "a" | "b";
 export type PanelRole = Extract<UserRole, "owner" | "admin" | "agent">;
@@ -41,10 +46,15 @@ export interface SignOptions {
 
 /**
  * El mundo de la suite de aislamiento: un Postgres real con RLS, dos tenants sembrados (A y B, cada uno
- * con owner, admin y agent), claves de sitio, tokens y la app de Express armada con el cableado real
- * (`createApp`). Todo lo aleatorio (claves, secretos) se genera en cada corrida: no hay secretos en el repo.
+ * con owner, admin y agent, con contrasenas y sesiones vivas), claves de sitio, tokens y la app de
+ * Express armada con el cableado REAL de produccion (`createApp` con auth, usuarios, rate limiter y
+ * desafio de 2FA). Todo lo aleatorio se genera en cada corrida: no hay secretos en el repo.
+ *
+ * `seed`, `passwords`, los ids de admin y las claves de sitio se REEMPLAZAN en `reset()`: los casos
+ * deben leerlos del mundo en cada uso, no guardarlos.
  */
 export interface IsolationWorld {
+  readonly harness: AuthHarness;
   readonly pg: TestPostgres;
   /** Rol `migrator` (BYPASSRLS): SOLO para sembrar y para leer el estado de B antes/despues. */
   readonly migrator: Client;
@@ -58,118 +68,148 @@ export interface IsolationWorld {
   readonly adminIds: Record<TenantKey, string>;
   readonly adminEmails: Record<TenantKey, string>;
   readonly siteKeys: Record<TenantKey, string>;
+  /** Contrasenas en claro de los usuarios sembrados (owner y agent de A y B, y el superadmin). */
+  readonly passwords: AuthHarness["passwords"];
+  /** La app de produccion (sin rutas extra). */
+  readonly app: Express;
   /** Arma una app nueva (y su registro) con el cableado de produccion mas rutas extra opcionales. */
   buildApp(extraRoutes?: (registry: RouteRegistry) => void): {
     app: Express;
     registry: RouteRegistry;
   };
   panelToken(tenant: TenantKey, role: PanelRole): string;
-  /** Token de un usuario de `tenant` pero con el claim `tid` de OTRO tenant (token manipulado). */
+  /** Token de un usuario de `userOf` pero con el claim `tid` de OTRO tenant (token manipulado). */
   forgedTenantToken(userOf: TenantKey, claimTenant: TenantKey): string;
   superadminToken(): string;
   signedHeaders(options: SignOptions): Record<string, string>;
+  /** Deja la base como recien sembrada (otros ids), contadores en cero, admins, claves y sesiones. */
+  reset(): Promise<void>;
+  /** Crea un usuario nuevo del tenant (con sesion viva) para casos que lo modifican o desactivan. */
+  createUser(tenant: TenantKey, role: "admin" | "agent"): Promise<string>;
   stop(): Promise<void>;
 }
 
-export function tenantOf(world: Pick<IsolationWorld, "seed">, key: TenantKey) {
-  return world.seed[key];
-}
-
 export async function startIsolationWorld(): Promise<IsolationWorld> {
-  const pg = await startPostgres();
-  const migrator = await pg.connect("migrator");
+  const rateLimitSalt = randomBytes(24).toString("hex");
+  const harness = await startAuthHarness({ rateLimitSalt });
+  const { pg, migrator, sequelize, clock, cipher, jwt } = harness;
   const appClient = await pg.connect("app");
-  const sequelize = connectSequelize(pg.appUri);
-  initModels(sequelize);
-  const seed = await seedTwoTenants(migrator);
-  const clock = new FakeClock("2026-11-11T12:00:00Z");
-  const cipher = createAesGcmCipher([randomBytes(32).toString("base64")]);
-  const jwt = createJwtService({
-    secrets: [randomBytes(32).toString("hex")],
-    issuer: "smartprop-api",
-    ttlSeconds: 900,
-    clock,
-  });
-  const siteKeys: Record<TenantKey, string> = {
-    a: randomBytes(24).toString("hex"),
-    b: randomBytes(24).toString("hex"),
-  };
-
-  // Clave de sitio real (cifrada con el tenant como AAD). El trigger de Tenant solo deja tocar la clave
-  // al superadmin: se siembra con ese rol, como lo haria el backoffice.
-  for (const key of ["a", "b"] as const) {
-    await migrator.query("BEGIN");
-    try {
-      await migrator.query(`SELECT set_config('app.role', 'superadmin', true)`);
-      await migrator.query(`UPDATE "Tenant" SET "siteApiKeyEnc" = $1 WHERE "id" = $2`, [
-        cipher.encrypt(siteKeys[key], seed[key].id),
-        seed[key].id,
-      ]);
-      await migrator.query("COMMIT");
-    } catch (error) {
-      await migrator.query("ROLLBACK");
-      throw error;
-    }
-  }
-
-  // El seed trae owner y agent; el rol admin tambien existe en el panel.
+  const siteKeys: Record<TenantKey, string> = { a: "", b: "" };
   const adminIds = {} as Record<TenantKey, string>;
   const adminEmails = {} as Record<TenantKey, string>;
-  for (const key of ["a", "b"] as const) {
-    const email = `admin-${key}@example.com`;
-    const { rows } = await migrator.query<{ id: string }>(
-      `INSERT INTO "User" ("tenantId","role","email","emailNorm","name","passwordHash")
-       VALUES ($1,'admin',$2,$2,$3,$4) RETURNING "id"`,
-      [seed[key].id, email, `Usuario admin ${key}`, `hash-de-prueba-admin-${key}`],
-    );
-    adminIds[key] = rows[0]!.id;
-    adminEmails[key] = email;
-  }
+  let sessions = new Map<string, string>();
+  let userCounter = 0;
 
+  const authConfig = {
+    bcryptCost: TEST_BCRYPT_COST,
+    forgotMinDurationMs: 0,
+    allowedOrigins: [PANEL_ORIGIN],
+  };
+
+  // No se usa `harness.build()`: agrega rutas de sondeo y el registro dejaria de ser el de produccion.
+  const buildApp = (extraRoutes?: (registry: RouteRegistry) => void) => {
+    const registry = createRouteRegistry();
+    const app = createApp({
+      env: { NODE_ENV: "test", CORS_ORIGINS: [PANEL_ORIGIN] },
+      logger: pino({ level: "silent" }),
+      clock,
+      registry,
+      rateLimiter: harness.limiter,
+      security: {
+        sequelize,
+        jwt,
+        challenge: harness.challenge,
+        cipher,
+        rateLimitSalt,
+        auth: authConfig,
+        siteSignatureToleranceSeconds: 60,
+        featureGate: ALLOW_ALL_FEATURES,
+      },
+      ...(extraRoutes ? { extraRoutes } : {}),
+    });
+    return { app, registry };
+  };
+
+  /** Claves de sitio, usuarios admin y sesiones vivas sobre la base recien sembrada. */
+  const prepare = async (): Promise<void> => {
+    const { seed } = harness;
+    for (const key of ["a", "b"] as const) {
+      siteKeys[key] = randomBytes(24).toString("hex");
+      // El trigger de Tenant solo deja tocar la clave al superadmin: se siembra con ese rol.
+      await migrator.query("BEGIN");
+      try {
+        await migrator.query(`SELECT set_config('app.role', 'superadmin', true)`);
+        await migrator.query(`UPDATE "Tenant" SET "siteApiKeyEnc" = $1 WHERE "id" = $2`, [
+          cipher.encrypt(siteKeys[key], seed[key].id),
+          seed[key].id,
+        ]);
+        await migrator.query("COMMIT");
+      } catch (error) {
+        await migrator.query("ROLLBACK");
+        throw error;
+      }
+      const email = `admin-${key}@example.com`;
+      const { rows } = await migrator.query<{ id: string }>(
+        `INSERT INTO "User" ("tenantId","role","email","emailNorm","name","passwordHash")
+         VALUES ($1,'admin',$2,$2,$3,$4) RETURNING "id"`,
+        [seed[key].id, email, `Usuario admin ${key}`, `hash-de-prueba-admin-${key}`],
+      );
+      adminIds[key] = rows[0]!.id;
+      adminEmails[key] = email;
+    }
+    sessions = await ensureSessions(migrator);
+  };
+  await prepare();
+
+  const sid = (userId: string): string => {
+    const family = sessions.get(userId);
+    if (!family) throw new Error(`el usuario ${userId} no tiene sesion viva en el mundo de prueba`);
+    return family;
+  };
+  const userIdOf = (tenant: TenantKey, role: PanelRole): string =>
+    role === "owner"
+      ? harness.seed[tenant].ownerId
+      : role === "agent"
+        ? harness.seed[tenant].agentId
+        : adminIds[tenant];
+
+  const { app } = buildApp();
   const world: IsolationWorld = {
+    harness,
     pg,
     migrator,
     appClient,
     sequelize,
-    seed,
+    get seed() {
+      return harness.seed;
+    },
     clock,
     cipher,
     jwt,
     adminIds,
     adminEmails,
     siteKeys,
-    buildApp(extraRoutes) {
-      const registry = createRouteRegistry();
-      const app = createApp({
-        env: { NODE_ENV: "test", CORS_ORIGINS: [] },
-        logger: pino({ level: "silent" }),
-        clock,
-        registry,
-        security: {
-          sequelize,
-          jwt,
-          cipher,
-          siteSignatureToleranceSeconds: 60,
-          featureGate: ALLOW_ALL_FEATURES,
-        },
-        ...(extraRoutes ? { extraRoutes } : {}),
-      });
-      return { app, registry };
+    get passwords() {
+      return harness.passwords;
     },
+    app,
+    buildApp,
     panelToken(tenant, role) {
-      const userId =
-        role === "owner"
-          ? seed[tenant].ownerId
-          : role === "agent"
-            ? seed[tenant].agentId
-            : adminIds[tenant];
-      return jwt.sign({ sub: userId, tid: seed[tenant].id, role });
+      const userId = userIdOf(tenant, role);
+      return jwt.sign({ sub: userId, sid: sid(userId), tid: harness.seed[tenant].id, role });
     },
     forgedTenantToken(userOf, claimTenant) {
-      return jwt.sign({ sub: seed[userOf].ownerId, tid: seed[claimTenant].id, role: "owner" });
+      const userId = harness.seed[userOf].ownerId;
+      return jwt.sign({
+        sub: userId,
+        sid: sid(userId),
+        tid: harness.seed[claimTenant].id,
+        role: "owner",
+      });
     },
     superadminToken() {
-      return jwt.sign({ sub: seed.superadminId, tid: null, role: "superadmin", mfa: true });
+      const userId = harness.seed.superadminId;
+      return jwt.sign({ sub: userId, sid: sid(userId), tid: null, role: "superadmin", mfa: true });
     },
     signedHeaders(options) {
       const key =
@@ -191,11 +231,30 @@ export async function startIsolationWorld(): Promise<IsolationWorld> {
         [SITE_HEADERS.signature]: signature,
       };
     },
+    async reset() {
+      await harness.reset();
+      await prepare();
+    },
+    async createUser(tenant, role) {
+      userCounter += 1;
+      const email = `extra-${tenant}-${userCounter}@example.com`;
+      const { rows } = await migrator.query<{ id: string }>(
+        `INSERT INTO "User" ("tenantId","role","email","emailNorm","name","passwordHash")
+         VALUES ($1,$2,$3,$3,$4,$5) RETURNING "id"`,
+        [
+          harness.seed[tenant].id,
+          role,
+          email,
+          `Usuario extra ${tenant}${userCounter}`,
+          `hash-de-prueba-extra-${userCounter}`,
+        ],
+      );
+      sessions = await ensureSessions(migrator);
+      return rows[0]!.id;
+    },
     async stop() {
-      await sequelize.close().catch(() => undefined);
       await appClient.end().catch(() => undefined);
-      await migrator.end().catch(() => undefined);
-      await pg.stop();
+      await harness.close();
     },
   };
   return world;

@@ -33,6 +33,7 @@ const KINDS_BY_SURFACE: Record<RouteMeta["surface"], readonly RouteCase["kind"][
   panel: ["panel", "custom"],
   admin: ["admin", "custom"],
   public: ["public", "custom"],
+  auth: ["custom"],
   webhook: ["webhook", "custom"],
   internal: ["custom"],
 };
@@ -293,7 +294,10 @@ export async function runPanelCase(
   const ownValues = Object.fromEntries(
     Object.entries(fixtures).map(([name, ids]) => [name, ids.own]),
   );
-  const markersB = tenantMarkers(world, "b");
+  const markersB = [
+    ...tenantMarkers(world, "b"),
+    ...Object.values(fixtures).map((ids) => ids.foreign),
+  ];
   const bodyText = entry.body === undefined ? undefined : JSON.stringify(entry.body);
   const sendBody = BODY_METHODS.includes(route.method) ? (bodyText ?? "{}") : undefined;
   const bodyOption = sendBody === undefined ? {} : { body: sendBody };
