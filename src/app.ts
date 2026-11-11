@@ -5,6 +5,8 @@ import { pinoHttp } from "pino-http";
 import type { Logger } from "pino";
 import type { Sequelize } from "sequelize";
 import type { Env } from "./config/env.js";
+import { registerAuthRoutes, type AuthModuleDeps } from "./modules/auth/auth.routes.js";
+import { registerUserRoutes } from "./modules/user/user.routes.js";
 import { createHealthService, type HealthCheck } from "./modules/health/health.service.js";
 import { registerHealthRoutes } from "./modules/health/health.routes.js";
 import { SystemClock, type Clock } from "./shared/clock/index.js";
@@ -13,7 +15,7 @@ import { normalizeRoute } from "./shared/errorlog/fingerprint.js";
 import type { ErrorRecorder } from "./shared/errorlog/errorlog.service.js";
 import { captureRawBody } from "./shared/http/raw-body.js";
 import { createRouteRegistry, type RouteRegistry } from "./shared/http/route-registry.js";
-import type { JwtService } from "./shared/jwt/index.js";
+import type { ChallengeService, JwtService } from "./shared/jwt/index.js";
 import { authenticate } from "./shared/middlewares/authenticate.js";
 import { createErrorHandler, notFoundHandler } from "./shared/middlewares/errorHandler.js";
 import { validateSiteSignature } from "./shared/middlewares/validateSiteSignature.js";
@@ -26,12 +28,20 @@ export interface SecurityDeps {
   /** Conexion del rol `app`. Abre la transaccion con `SET LOCAL app.tenant_id` por request. */
   sequelize: Sequelize;
   jwt: JwtService;
+  /** Desafio de 2FA del superadmin (cookie de vida corta entre la contrasena y el codigo). */
+  challenge: ChallengeService;
   cipher: Cipher;
+  /** Sal del rate limiter (tambien marca los codigos TOTP ya usados). */
+  rateLimitSalt: string;
+  /** Ajustes del modulo `auth` (limites de login, vida de la sesion, etc.). */
+  auth?: AuthModuleDeps["config"];
+  /** Vida de las invitaciones (dias). */
+  invitationTtlDays?: number;
   /** Tolerancia de reloj de la firma del sitio (segundos). */
   siteSignatureToleranceSeconds?: number;
   /** Planes por tenant. Por defecto cerrado (ver `denyAllFeatureGate`, TODO M8). */
   featureGate?: FeatureGate;
-  /** Solo pruebas: reemplaza la busqueda de la clave del sitio. */
+  /** SOLO PRUEBAS: reemplaza la busqueda de la clave del sitio. `createApp` lo rechaza en produccion. */
   siteKeyLookup?: Parameters<typeof validateSiteSignature>[0]["lookups"];
 }
 
@@ -54,7 +64,7 @@ export interface AppDeps {
   extraRoutes?: (registry: RouteRegistry) => void;
   /**
    * SOLO PRUEBAS: monta rutas de Express sin pasar por el registro. Esas rutas NO aparecen en
-   * `listRoutes()` ni llevan la cadena de L01: el codigo de produccion no debe usar este gancho.
+   * `listRoutes()` ni llevan la cadena de L01: `createApp` lo rechaza en produccion.
    */
   registerRoutes?: (app: Express) => void;
 }
@@ -65,9 +75,35 @@ export interface AppDeps {
  */
 export function registerModuleRoutes(
   registry: RouteRegistry,
-  deps: { healthChecks?: HealthCheck[] } = {},
+  deps: {
+    healthChecks?: HealthCheck[];
+    /** Sin seguridad (JWT, base, limitador) solo hay rutas `internal`: auth y usuarios no se registran. */
+    security?: SecurityDeps;
+    rateLimiter?: RateLimiter;
+    clock: Clock;
+    corsOrigins: readonly string[];
+    logger: Logger;
+  },
 ): void {
   registerHealthRoutes(registry, createHealthService({ checks: deps.healthChecks ?? [] }));
+  const { security, rateLimiter } = deps;
+  if (!security || !rateLimiter) return;
+  const auth = registerAuthRoutes(registry, {
+    sequelize: security.sequelize,
+    jwt: security.jwt,
+    challenge: security.challenge,
+    cipher: security.cipher,
+    clock: deps.clock,
+    limiter: rateLimiter,
+    rateLimitSalt: security.rateLimitSalt,
+    config: { allowedOrigins: deps.corsOrigins, ...security.auth },
+    logger: deps.logger,
+  });
+  registerUserRoutes(registry, {
+    clock: deps.clock,
+    invitationTtlDays: security.invitationTtlDays ?? auth.config.invitationTtlDays,
+    limiter: rateLimiter,
+  });
 }
 
 /** Construye la app sin escuchar en un puerto (para Supertest). */
@@ -83,13 +119,22 @@ export function createApp({
   extraRoutes,
   registerRoutes,
 }: AppDeps): Express {
+  // Ganchos de prueba: en produccion un `siteKeyLookup` reemplazaria la clave del sitio de la DB y
+  // `registerRoutes` montaria rutas sin la cadena de L01. No hay uso legitimo: se rechaza al arrancar.
+  if (env.NODE_ENV === "production" && (security?.siteKeyLookup || registerRoutes)) {
+    throw new Error(
+      "createApp: siteKeyLookup y registerRoutes son solo de pruebas y no se admiten en produccion",
+    );
+  }
   const app = express();
   app.disable("x-powered-by");
   // Numero EXACTO de saltos de proxy (nunca `true`): de ahi sale `req.ip`, la clave del rate limit.
   app.set("trust proxy", env.TRUST_PROXY_HOPS ?? 0);
 
   app.use(helmet());
-  app.use(cors({ origin: env.CORS_ORIGINS, credentials: true }));
+  // Sin `credentials`: las cookies las lee el servidor de SmartProp (servidor a servidor), no el navegador
+  // contra esta API; ningun origen necesita enviar cookies cross-site.
+  app.use(cors({ origin: env.CORS_ORIGINS }));
   // Log de acceso sin datos personales: sin headers, body, query ni IP.
   app.use(
     pinoHttp({
@@ -107,7 +152,14 @@ export function createApp({
   // Se conserva el cuerpo crudo: la firma HMAC del sitio cubre el hash de esos bytes.
   app.use(express.json({ limit: "100kb", verify: captureRawBody }));
 
-  registerModuleRoutes(registry, { healthChecks });
+  registerModuleRoutes(registry, {
+    healthChecks,
+    security,
+    rateLimiter,
+    clock,
+    corsOrigins: env.CORS_ORIGINS,
+    logger,
+  });
   extraRoutes?.(registry);
   registry.mount(app, {
     rateLimiter,
@@ -129,11 +181,13 @@ export function createApp({
           authenticatePanel: authenticate({
             jwt: security.jwt,
             sequelize: security.sequelize,
+            clock,
             audience: "panel",
           }),
           authenticateAdmin: authenticate({
             jwt: security.jwt,
             sequelize: security.sequelize,
+            clock,
             audience: "admin",
           }),
         }

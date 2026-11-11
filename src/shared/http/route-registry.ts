@@ -1,9 +1,10 @@
 import type { UserRole } from "@smartprop/shared";
-import { Router, type Express, type RequestHandler } from "express";
+import { Router, type Express, type Request, type RequestHandler } from "express";
 import type { z } from "zod";
 import { MODEL_REGISTRY } from "../../db/tenant-models.js";
 import type { RateLimiter } from "../ratelimit/rate-limiter.js";
-import { ipKey, rateLimit } from "../ratelimit/rateLimit.middleware.js";
+import { normalizeEmailKey } from "../ratelimit/rate-limiter.js";
+import { ipKey, rateLimit, type RateLimitKey } from "../ratelimit/rateLimit.middleware.js";
 import { requireUuidParam } from "../middlewares/requireUuidParam.js";
 import { restrictTo } from "../middlewares/restrictTo.js";
 import { validateBody } from "../middlewares/validateBody.js";
@@ -22,12 +23,15 @@ import { validateTenant } from "../middlewares/validateTenant.js";
  *
  * Superficies y prefijos (arquitectura.md, "Contratos de la API"):
  * - `public`:  `/api/v1/public/**`   firma HMAC del sitio -> tenant operativo -> transaccion de tenant.
+ * - `auth`:    `/api/v1/auth/**`     previo a la sesion (login, refresh, invitacion, recuperacion): sin
+ *                                    `authenticate`; la identidad la prueban credenciales o tokens de un
+ *                                    solo uso. Rate limit obligatorio.
  * - `panel`:   `/api/v1/**`          JWT -> rol -> suscripcion -> feature -> body.
  * - `admin`:   `/api/v1/admin/**`    JWT de superadmin (2FA); sin suscripcion.
  * - `webhook`: `/api/v1/webhooks/**` verificacion propia del origen (obligatoria); sin tenant.
  * - `internal`: el resto (`/health`): infraestructura sin tenant ni sesion.
  */
-export const SURFACES = ["public", "panel", "admin", "webhook", "internal"] as const;
+export const SURFACES = ["public", "auth", "panel", "admin", "webhook", "internal"] as const;
 export type Surface = (typeof SURFACES)[number];
 
 export type HttpMethod = "get" | "post" | "put" | "patch" | "delete";
@@ -36,6 +40,7 @@ export const PANEL_ROLES: readonly UserRole[] = ["owner", "admin", "agent"];
 
 const PREFIX = {
   public: "/api/v1/public/",
+  auth: "/api/v1/auth/",
   admin: "/api/v1/admin/",
   webhook: "/api/v1/webhooks/",
   panel: "/api/v1/",
@@ -54,7 +59,21 @@ export interface RouteRateLimit {
   windowMs: number;
   /** Ver `RateLimitOptions.failOpen`. Por defecto falla cerrado. */
   failOpen?: boolean;
+  /**
+   * Clave del contador: `ip` (por defecto) o `body-email` (email normalizado del cuerpo; solo en la
+   * superficie `auth`). Se evalua ANTES de cualquier busqueda de usuario, exista o no la cuenta.
+   */
+  by?: "ip" | "body-email";
 }
+
+/** Limite por tenant de las rutas publicas, aplicado DESPUES de verificar la firma del sitio. */
+export interface TenantRateLimit {
+  limit: number;
+  windowMs: number;
+}
+
+/** Por defecto: generoso (un sitio con trafico legitimo no lo alcanza), pero acotado por tenant. */
+export const DEFAULT_TENANT_RATE_LIMIT: TenantRateLimit = { limit: 1200, windowMs: 60_000 };
 
 export interface RouteSpec {
   method: HttpMethod;
@@ -73,7 +92,14 @@ export interface RouteSpec {
   feature?: string;
   /** Schema Zod de `packages/shared` del body (`validateBody`). */
   body?: z.ZodType;
-  rateLimit?: RouteRateLimit;
+  /**
+   * OBLIGATORIO en `public`, `auth` y `webhook` (el registro lo rechaza al declarar la ruta). En `public`
+   * es la capa generosa por IP, previa a la firma; la capa por tenant va en `tenantRateLimit`. Admite
+   * varias claves (p. ej. IP y email en el login).
+   */
+  rateLimit?: RouteRateLimit | readonly RouteRateLimit[];
+  /** Solo `public`: limite por tenant tras la firma. Por defecto `DEFAULT_TENANT_RATE_LIMIT`. */
+  tenantRateLimit?: TenantRateLimit;
   /** Webhook: verificacion de la firma/origen. Obligatoria. */
   verify?: RequestHandler;
   /** Middlewares propios de la ruta; corren DESPUES de los de L01 y antes del handler. */
@@ -93,6 +119,8 @@ export interface RouteMeta {
   feature: string | null;
   hasBody: boolean;
   rateLimited: boolean;
+  /** Solo `public`: tiene la capa de rate limit por tenant (siempre, tras la firma). */
+  tenantRateLimited: boolean;
 }
 
 export class RouteDefinitionError extends Error {
@@ -104,6 +132,13 @@ export class RouteDefinitionError extends Error {
 
 function pathParams(path: string): string[] {
   return [...path.matchAll(/:([A-Za-z_][A-Za-z0-9_]*)/g)].map((match) => match[1]!);
+}
+
+function normalizeLimits(spec: RouteSpec): RouteRateLimit[] {
+  if (!spec.rateLimit) return [];
+  return Array.isArray(spec.rateLimit)
+    ? [...(spec.rateLimit as readonly RouteRateLimit[])]
+    : [spec.rateLimit as RouteRateLimit];
 }
 
 function normalizeResources(spec: RouteSpec): RouteResource[] {
@@ -120,15 +155,36 @@ function describeRoute(spec: RouteSpec): RouteMeta {
     throw new RouteDefinitionError(`${where}: ${message}`);
   };
   if (!spec.path.startsWith("/")) fail("la ruta debe empezar con /");
+  // Solo segmentos literales (`a-z0-9-`) o `:parametro`. El PRIMER segmento es siempre literal: una ruta
+  // como `/:x/...` o `/*` capturaria rutas ajenas antes que ellas. Comodines, grupos, opcionales y
+  // expresiones regulares quedan fuera.
+  spec.path
+    .split("/")
+    .slice(1)
+    .forEach((segment, index) => {
+      const isLiteral = /^[a-z0-9][a-z0-9-]*$/.test(segment);
+      const isParam = /^:[A-Za-z_][A-Za-z0-9_]*$/.test(segment);
+      if (!isLiteral && !(isParam && index > 0)) {
+        fail(
+          index === 0
+            ? "el primer segmento de la ruta debe ser un literal (sin comodines ni parametros)"
+            : `segmento de ruta no permitido: "${segment}" (solo literales a-z0-9- o :parametro)`,
+        );
+      }
+    });
 
   // El prefijo debe coincidir con la superficie: una ruta de panel no puede quedar bajo /public.
   const isPublicPath = spec.path.startsWith(PREFIX.public);
+  const isAuthPath = spec.path.startsWith(PREFIX.auth);
   const isAdminPath = spec.path.startsWith(PREFIX.admin);
   const isWebhookPath = spec.path.startsWith(PREFIX.webhook);
   const isApiPath = spec.path.startsWith(PREFIX.panel);
   switch (spec.surface) {
     case "public":
       if (!isPublicPath) fail(`una ruta publica debe estar bajo ${PREFIX.public}`);
+      break;
+    case "auth":
+      if (!isAuthPath) fail(`una ruta de auth debe estar bajo ${PREFIX.auth}`);
       break;
     case "admin":
       if (!isAdminPath) fail(`una ruta de admin debe estar bajo ${PREFIX.admin}`);
@@ -137,9 +193,9 @@ function describeRoute(spec: RouteSpec): RouteMeta {
       if (!isWebhookPath) fail(`un webhook debe estar bajo ${PREFIX.webhook}`);
       break;
     case "panel":
-      if (!isApiPath || isPublicPath || isAdminPath || isWebhookPath) {
+      if (!isApiPath || isPublicPath || isAuthPath || isAdminPath || isWebhookPath) {
         fail(
-          `una ruta de panel debe estar bajo ${PREFIX.panel} (y fuera de public, admin y webhooks)`,
+          `una ruta de panel debe estar bajo ${PREFIX.panel} (y fuera de public, auth, admin y webhooks)`,
         );
       }
       break;
@@ -157,6 +213,31 @@ function describeRoute(spec: RouteSpec): RouteMeta {
   if (spec.surface === "webhook" && !spec.verify)
     fail("un webhook exige `verify` (firma del origen)");
   if (spec.surface !== "webhook" && spec.verify) fail("verify es solo de webhooks");
+  // Las superficies expuestas sin sesion NO pueden quedar sin rate limit: se rechaza al declararlas
+  // (es decir, al arrancar), no al primer abuso.
+  const limits = normalizeLimits(spec);
+  if (
+    (spec.surface === "public" || spec.surface === "auth" || spec.surface === "webhook") &&
+    limits.length === 0
+  ) {
+    fail(`una ruta ${spec.surface} exige rateLimit`);
+  }
+  if (spec.surface !== "public" && spec.tenantRateLimit) {
+    fail("tenantRateLimit es solo de rutas public");
+  }
+  for (const limit of limits) {
+    if (
+      !Number.isInteger(limit.limit) ||
+      limit.limit < 1 ||
+      !Number.isInteger(limit.windowMs) ||
+      limit.windowMs < 1
+    ) {
+      fail("rateLimit: limit y windowMs deben ser enteros positivos");
+    }
+    if (limit.by === "body-email" && spec.surface !== "auth") {
+      fail("rateLimit por body-email es solo de auth");
+    }
+  }
 
   let roles: readonly UserRole[] = [];
   if (spec.surface === "panel") {
@@ -201,7 +282,8 @@ function describeRoute(spec: RouteSpec): RouteMeta {
     subscription: spec.surface === "panel" ? (spec.subscription ?? "required") : "none",
     feature: spec.feature ?? null,
     hasBody: spec.body !== undefined,
-    rateLimited: spec.rateLimit !== undefined,
+    rateLimited: limits.length > 0,
+    tenantRateLimited: spec.surface === "public",
   };
 }
 
@@ -219,9 +301,29 @@ export interface MountContext {
 
 const noStore: RequestHandler = (_req, res, next) => {
   // Respuestas con datos de sesion o de tenant: nunca en cache compartida ni del navegador.
-  res.setHeader("Cache-Control", "no-store");
+  res.setHeader("Cache-Control", "private, no-store");
   next();
 };
+
+const MAX_EMAIL_KEY_LENGTH = 320;
+
+/** Email del cuerpo para el contador por cuenta; el cuerpo aun no esta validado, asi que se acota. */
+function bodyEmailKey(scope: string): (req: Request) => RateLimitKey[] {
+  return (req) => {
+    const body: unknown = req.body;
+    const email =
+      typeof body === "object" && body !== null ? (body as { email?: unknown }).email : undefined;
+    return [
+      {
+        scope,
+        value:
+          typeof email === "string" && email.length > 0 && email.length <= MAX_EMAIL_KEY_LENGTH
+            ? normalizeEmailKey(email)
+            : undefined,
+      },
+    ];
+  };
+}
 
 function need<T>(value: T | undefined, what: string, where: string): T {
   if (value === undefined) {
@@ -233,7 +335,8 @@ function need<T>(value: T | undefined, what: string, where: string): T {
 /**
  * Cadena de middlewares de L01 para una ruta. Es el UNICO lugar donde se fija el orden:
  *  - rate limit (antes de cualquier busqueda y de la transaccion, T7)
- *  - public:  validateSiteSignature -> validateTenant -> transaccion de tenant
+ *  - public:  validateSiteSignature -> rate limit por tenant -> validateTenant -> transaccion de tenant
+ *  - auth:    (sin sesion) solo rate limit, noStore y validacion del cuerpo
  *  - panel:   authenticate (JWT + transaccion + revalidacion) -> restrictTo -> validateSubscription -> requireFeature
  *  - admin:   authenticate (superadmin) -> restrictTo
  *  - webhook: verify
@@ -243,26 +346,48 @@ function buildChain(spec: RouteSpec, meta: RouteMeta, context: MountContext): Re
   const where = `${spec.method.toUpperCase()} ${spec.path}`;
   const chain: RequestHandler[] = [];
 
-  if (spec.rateLimit) {
+  const limits = normalizeLimits(spec);
+  if (limits.length > 0) {
     const limiter = need(context.rateLimiter, "el rate limiter", where);
-    chain.push(
-      rateLimit({
-        limiter,
-        limit: spec.rateLimit.limit,
-        windowMs: spec.rateLimit.windowMs,
-        keys: ipKey(spec.rateLimit.scope),
-        failOpen: spec.rateLimit.failOpen ?? false,
-      }),
-    );
+    for (const limit of limits) {
+      chain.push(
+        rateLimit({
+          limiter,
+          limit: limit.limit,
+          windowMs: limit.windowMs,
+          keys: limit.by === "body-email" ? bodyEmailKey(limit.scope) : ipKey(limit.scope),
+          failOpen: limit.failOpen ?? false,
+        }),
+      );
+    }
   }
 
   switch (spec.surface) {
-    case "public":
+    case "public": {
+      // Dos capas: la de arriba (por IP, generosa) corre ANTES de la firma para frenar el barrido; esta,
+      // por tenant, corre DESPUES de verificarla (el tenant ya es el del sitio autentico) para que un
+      // sitio comprometido o desbocado no agote la capacidad de los demas.
+      const limiter = need(context.rateLimiter, "el rate limiter", where);
+      const tenantLimit = spec.tenantRateLimit ?? DEFAULT_TENANT_RATE_LIMIT;
+      const tenantScope = `${limits[0]?.scope ?? "public"}:tenant`;
       chain.push(
+        noStore,
         need(context.validateSiteSignature, "validateSiteSignature", where),
+        rateLimit({
+          limiter,
+          limit: tenantLimit.limit,
+          windowMs: tenantLimit.windowMs,
+          keys: (req) => [{ scope: tenantScope, value: req.res?.locals.site?.tenantId }],
+          failOpen: limits[0]?.failOpen ?? false,
+        }),
         validateTenant(),
         need(context.tenantTransaction, "la transaccion de tenant", where),
       );
+      break;
+    }
+    case "auth":
+      // Sin sesion: ningun middleware de tenant. El modulo abre su propio contexto cuando conoce el tenant.
+      chain.push(noStore);
       break;
     case "panel":
       chain.push(

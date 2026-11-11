@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { EnvError, loadBootstrapEnv, loadEnv, loadMigratorEnv, requireSecurityEnv } from "./env.js";
+import {
+  EnvError,
+  isLoopbackDatabaseUrl,
+  loadBootstrapEnv,
+  loadEnv,
+  loadMigratorEnv,
+  requireSecurityEnv,
+} from "./env.js";
 
 const dbUrl = "postgresql://usuario:clave@localhost:5434/smartprop_test";
 const valid = { NODE_ENV: "development", PORT: "3001", DATABASE_URL: dbUrl };
@@ -20,7 +27,26 @@ describe("loadEnv", () => {
       JWT_ACCESS_TTL_SECONDS: 900,
       JWT_ISSUER: "smartprop-api",
       SITE_SIGNATURE_TOLERANCE_SECONDS: 60,
+      REFRESH_TTL_DAYS: 30,
+      INVITATION_TTL_DAYS: 7,
     });
+  });
+
+  it("produccion: TRUST_PROXY_HOPS es obligatoria y explicita (0 incluido, vacio no)", () => {
+    const prod = {
+      ...valid,
+      NODE_ENV: "production",
+      RATE_LIMIT_HASH_SALT: "x".repeat(16),
+      JWT_ACCESS_SECRET: "j".repeat(32),
+      DATA_ENCRYPTION_KEY: "clave",
+    };
+    expect(() => loadEnv(prod)).toThrow(/TRUST_PROXY_HOPS.*obligatoria en produccion/);
+    expect(() => loadEnv({ ...prod, TRUST_PROXY_HOPS: "" })).toThrow(/TRUST_PROXY_HOPS/);
+    expect(() => loadEnv({ ...prod, TRUST_PROXY_HOPS: "  " })).toThrow(/TRUST_PROXY_HOPS/);
+    expect(loadEnv({ ...prod, TRUST_PROXY_HOPS: "0" }).TRUST_PROXY_HOPS).toBe(0);
+    expect(loadEnv({ ...prod, TRUST_PROXY_HOPS: "2" }).TRUST_PROXY_HOPS).toBe(2);
+    // Fuera de produccion sigue siendo opcional (default 0).
+    expect(loadEnv(valid).TRUST_PROXY_HOPS).toBe(0);
   });
 
   it("TRUST_PROXY_HOPS es un numero exacto de saltos: rechaza true, negativos y valores enormes", () => {
@@ -31,7 +57,11 @@ describe("loadEnv", () => {
   });
 
   it("secretos de JWT y cifrado: validados; obligatorios en produccion", () => {
-    const base = { ...valid, RATE_LIMIT_HASH_SALT: "sal-de-prueba-0123456789" };
+    const base = {
+      ...valid,
+      RATE_LIMIT_HASH_SALT: "sal-de-prueba-0123456789",
+      TRUST_PROXY_HOPS: "1",
+    };
     expect(() => loadEnv({ ...valid, JWT_ACCESS_SECRET: "corto" })).toThrow(/JWT_ACCESS_SECRET/);
     expect(() => loadEnv({ ...valid, JWT_ACCESS_TTL_SECONDS: "901" })).toThrow(
       /JWT_ACCESS_TTL_SECONDS/,
@@ -42,13 +72,71 @@ describe("loadEnv", () => {
     ).toThrow(/DATA_ENCRYPTION_KEY/);
   });
 
-  it("requireSecurityEnv: solo con NODE_ENV=test genera secretos efimeros validos", () => {
-    const first = requireSecurityEnv(loadEnv({ ...valid, NODE_ENV: "test" }));
-    const second = requireSecurityEnv(loadEnv({ ...valid, NODE_ENV: "test" }));
-    expect(first.jwtAccessSecrets[0]!.length).toBeGreaterThanOrEqual(32);
-    expect(Buffer.from(first.encryptionKeys[0]!, "base64")).toHaveLength(32);
-    expect(first.jwtAccessSecrets).not.toEqual(second.jwtAccessSecrets);
-    expect(() => requireSecurityEnv(loadEnv(valid))).toThrow(/JWT_ACCESS_SECRET/); // development
+  describe("secretos efimeros (solo pruebas)", () => {
+    const ephemeral = { ...valid, NODE_ENV: "test", ALLOW_EPHEMERAL_SECRETS: "1" };
+
+    it("con NODE_ENV=test + ALLOW_EPHEMERAL_SECRETS=1 + base de loopback genera secretos validos", () => {
+      const first = requireSecurityEnv(loadEnv(ephemeral));
+      const second = requireSecurityEnv(loadEnv(ephemeral));
+      expect(first.jwtAccessSecrets[0]!.length).toBeGreaterThanOrEqual(32);
+      expect(Buffer.from(first.encryptionKeys[0]!, "base64")).toHaveLength(32);
+      expect(first.jwtAccessSecrets).not.toEqual(second.jwtAccessSecrets);
+    });
+
+    it("NODE_ENV=test solo NO alcanza: hace falta la variable explicita", () => {
+      expect(() => requireSecurityEnv(loadEnv({ ...valid, NODE_ENV: "test" }))).toThrow(
+        /JWT_ACCESS_SECRET/,
+      );
+      expect(() =>
+        requireSecurityEnv(loadEnv({ ...ephemeral, ALLOW_EPHEMERAL_SECRETS: "0" })),
+      ).toThrow(/JWT_ACCESS_SECRET/);
+      expect(() => loadEnv({ ...ephemeral, ALLOW_EPHEMERAL_SECRETS: "si" })).toThrow(
+        /ALLOW_EPHEMERAL_SECRETS/,
+      );
+    });
+
+    it("la variable sola tampoco alcanza fuera de NODE_ENV=test", () => {
+      for (const nodeEnv of ["development", "production"]) {
+        const env = loadEnv({
+          ...ephemeral,
+          NODE_ENV: nodeEnv,
+          TRUST_PROXY_HOPS: "1",
+          RATE_LIMIT_HASH_SALT: "x".repeat(16),
+          JWT_ACCESS_SECRET: nodeEnv === "production" ? "j".repeat(32) : undefined,
+          DATA_ENCRYPTION_KEY: nodeEnv === "production" ? "clave" : undefined,
+        });
+        if (nodeEnv === "development") {
+          expect(() => requireSecurityEnv(env)).toThrow(/JWT_ACCESS_SECRET/);
+        } else {
+          // Con secretos reales explicitos se usan esos, nunca efimeros.
+          expect(requireSecurityEnv(env).jwtAccessSecrets).toEqual(["j".repeat(32)]);
+        }
+      }
+    });
+
+    it("se niega si la base no es de loopback", () => {
+      for (const host of ["db.railway.internal", "10.0.0.5", "203.0.113.7", "example.com"]) {
+        const url = `postgresql://u:p@${host}:5432/x`;
+        expect(
+          () => requireSecurityEnv(loadEnv({ ...ephemeral, DATABASE_URL: url })),
+          host,
+        ).toThrow(/JWT_ACCESS_SECRET/);
+      }
+      for (const host of ["localhost", "127.0.0.1", "127.1.2.3", "[::1]"]) {
+        const url = `postgresql://u:p@${host}:5432/x`;
+        expect(
+          () => requireSecurityEnv(loadEnv({ ...ephemeral, DATABASE_URL: url })),
+          host,
+        ).not.toThrow();
+      }
+    });
+
+    it("isLoopbackDatabaseUrl: trampas de host", () => {
+      expect(isLoopbackDatabaseUrl("postgresql://u:p@localhost.evil.com:5432/x")).toBe(false);
+      expect(isLoopbackDatabaseUrl("postgresql://localhost@evil.com:5432/x")).toBe(false);
+      expect(isLoopbackDatabaseUrl("postgresql://u:p@127.0.0.1.evil.com/x")).toBe(false);
+      expect(isLoopbackDatabaseUrl("no es una url")).toBe(false);
+    });
   });
 
   it("requireSecurityEnv exige ambos secretos y ordena actual primero, anterior despues", () => {
@@ -104,10 +192,13 @@ describe("loadEnv", () => {
     expect(() => loadEnv({ ...valid, RATE_LIMIT_HASH_SALT: "corta" })).toThrow(
       /RATE_LIMIT_HASH_SALT/,
     );
-    expect(() => loadEnv({ ...valid, NODE_ENV: "production" })).toThrow(/RATE_LIMIT_HASH_SALT/);
+    expect(() => loadEnv({ ...valid, NODE_ENV: "production", TRUST_PROXY_HOPS: "1" })).toThrow(
+      /RATE_LIMIT_HASH_SALT/,
+    );
     const prod = loadEnv({
       ...valid,
       NODE_ENV: "production",
+      TRUST_PROXY_HOPS: "2",
       RATE_LIMIT_HASH_SALT: "x".repeat(16),
       JWT_ACCESS_SECRET: "j".repeat(32),
       DATA_ENCRYPTION_KEY: "clave",

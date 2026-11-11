@@ -15,25 +15,41 @@ function build(nodeEnv: Env["NODE_ENV"], healthChecks: Array<() => boolean> = []
     env: { NODE_ENV: nodeEnv, CORS_ORIGINS: ["http://allowed.test"] },
     logger,
     healthChecks,
-    registerRoutes: (app) => {
-      app.get(
-        "/boom",
-        catchAsync(async () => {
-          throw new Error("secreto interno: password=123");
-        }),
-      );
-      app.get("/forbidden", () => {
-        throw new AppError("Prohibido", 403);
-      });
-      app.get(
-        "/zod",
-        catchAsync(async (req) => {
-          z.object({ n: z.number() }).parse(req.query);
-        }),
-      );
-      app.post("/echo", (_req, res) => {
-        res.json({ ok: true });
-      });
+    // Rutas de prueba declaradas en el registro (como cualquier ruta real): sirven tambien en "production".
+    extraRoutes: (registry) => {
+      registry
+        .defineRoute({
+          method: "get",
+          path: "/boom",
+          surface: "internal",
+          handler: catchAsync(async () => {
+            throw new Error("secreto interno: password=123");
+          }),
+        })
+        .defineRoute({
+          method: "get",
+          path: "/forbidden",
+          surface: "internal",
+          handler: () => {
+            throw new AppError("Prohibido", 403);
+          },
+        })
+        .defineRoute({
+          method: "get",
+          path: "/zod",
+          surface: "internal",
+          handler: catchAsync(async (req) => {
+            z.object({ n: z.number() }).parse(req.query);
+          }),
+        })
+        .defineRoute({
+          method: "post",
+          path: "/echo",
+          surface: "internal",
+          handler: (_req, res) => {
+            res.json({ ok: true });
+          },
+        });
     },
   });
 }
@@ -59,6 +75,8 @@ describe("GET /health", () => {
     const allowed = await request(app).get("/health").set("Origin", "http://allowed.test");
     const denied = await request(app).get("/health").set("Origin", "http://evil.test");
     expect(allowed.headers["access-control-allow-origin"]).toBe("http://allowed.test");
+    // Sin `credentials`: ningun origen recibe permiso para mandar cookies cross-site a la API.
+    expect(allowed.headers["access-control-allow-credentials"]).toBeUndefined();
     expect(denied.headers["access-control-allow-origin"]).toBeUndefined();
   });
 });
@@ -121,7 +139,11 @@ describe("rutas inexistentes", () => {
   it("responde 404 en el formato estandar", async () => {
     const res = await request(build("test")).get("/no-existe");
     expect(res.status).toBe(404);
-    expect(res.body).toEqual({ status: "fail", message: "Recurso no encontrado" });
+    expect(res.body).toEqual({
+      status: "fail",
+      message: "Recurso no encontrado",
+      code: "NOT_FOUND",
+    });
   });
 });
 

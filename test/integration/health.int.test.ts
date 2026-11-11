@@ -18,6 +18,10 @@ describe("arnes de integracion · Supertest sobre createApp", () => {
   it("una ruta inexistente responde 404 en el formato estandar", async () => {
     const res = await request(app).get("/no-existe");
     expect(res.status).toBe(404);
-    expect(res.body).toEqual({ status: "fail", message: "Recurso no encontrado" });
+    expect(res.body).toEqual({
+      status: "fail",
+      message: "Recurso no encontrado",
+      code: "NOT_FOUND",
+    });
   });
 });

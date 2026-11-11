@@ -165,7 +165,7 @@ describe("createErrorHandler · 5xx", () => {
     const logs: string[] = [];
     const logger = pino({ level: "info" }, { write: (line: string) => void logs.push(line) });
     const app = createApp({
-      env: { NODE_ENV: "production", CORS_ORIGINS: [] },
+      env: { NODE_ENV: "test", CORS_ORIGINS: [] },
       logger,
       registerRoutes: (server) => {
         server.get("/boom/:id", () => {
