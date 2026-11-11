@@ -28,7 +28,7 @@ async function main(): Promise<void> {
   const clock: Clock = new SystemClock();
   const sequelize = createSequelize(env.DATABASE_URL, { poolMax: 5 });
   initModels(sequelize);
-  const locker = new PgAdvisoryLocker(env.DATABASE_URL);
+  const locker = new PgAdvisoryLocker(env.DATABASE_URL, logger);
 
   // Los handlers reales (email, revalidate, admin_alert) se registran en los hitos que los implementan.
   const registry = new HandlerRegistry();

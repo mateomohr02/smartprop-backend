@@ -68,6 +68,17 @@ describe("OutboxPayloadSchema (solo IDs, sin PII)", () => {
     expect(ok(payload)).toBe(false);
   });
 
+  it.each(["tenantId", "tenantIds"])(
+    "prohibe %s en el payload aunque tenga forma de ID: el tenant sale del contexto",
+    (key) => {
+      const value = key === "tenantId" ? ID : [ID];
+      expect(ok({ [key]: value })).toBe(false);
+      expect(ok({ leadId: ID, [key]: value })).toBe(false);
+      const parsed = OutboxPayloadSchema.safeParse({ [key]: value });
+      expect(parsed.success ? "" : parsed.error.issues[0]?.message).toMatch(/contexto/);
+    },
+  );
+
   it("rechaza claves fuera de la lista blanca y valores con forma incorrecta", () => {
     expect(ok({ foo: "bar" })).toBe(false);
     expect(ok({ leadId: "no-es-uuid" })).toBe(false);
@@ -119,7 +130,7 @@ describe("sanitizeError", () => {
       ),
     );
     expect(text).not.toMatch(/ana\.perez|@example|555|resend\.com|AbCdEfGhIjKl/);
-    expect(text).toContain("[email]");
+    expect(text).toContain("[redacted:email]");
     expect(text.startsWith("Error: ")).toBe(true);
   });
 
@@ -133,6 +144,51 @@ describe("sanitizeError", () => {
   it("tolera valores que no son Error", () => {
     expect(sanitizeError("ana@example.com")).toBe("NonError");
     expect(sanitizeError(null)).toBe("NonError");
+  });
+
+  // Se arman por partes para no disparar el escaner de secretos del repositorio.
+  const join = (...p: string[]): string => p.join("");
+
+  it.each([
+    [
+      "URL con credenciales",
+      join("postgres://", "app", ":", "s3cret", "@localhost:5432/x"),
+      "s3cret",
+    ],
+    ["clave con arroba", join("postgres://", "app", ":", "p@ss", "@host/x"), "p@ss"],
+    ["clave de proveedor", join("sk_", "live_", "abcDEF1234567890abcdefGH"), "abcDEF"],
+    [
+      "token de Mercado Pago",
+      join("APP_", "USR-", "1234567890123456-111111-abcdef0123456789abcdef0123456789-98765432"),
+      "98765432",
+    ],
+    ["email codificado", "juan%40x.com", "juan"],
+    ["contrasena en prosa", "password is hunter2", "hunter2"],
+    ["uuid invalido de Postgres", 'invalid input syntax for type uuid: "juan.perez"', "juan.perez"],
+  ])("lastError no conserva: %s", (_label, secret, leak) => {
+    const text = sanitizeError(new Error(`fallo ${secret} al procesar`));
+    expect(text).not.toContain(leak);
+  });
+
+  it("solo conserva name y code sanitizados", () => {
+    const error = Object.assign(new Error("x"), {
+      name: "Mal Nombre <ana@example.com>",
+      code: "E 123\n; DROP",
+    });
+    const text = sanitizeError(error);
+    expect(text).not.toMatch(/[<>@;\s]\w*@|DROP |\n/);
+    expect(text.startsWith("MalNombreanaexample.com [E123DROP]")).toBe(true);
+  });
+
+  it("una entrada de 1 MB sin espacios no congela y respeta el tope", () => {
+    for (const filler of ["a", "a-", "%", "1", "?"]) {
+      const error = new Error(filler.repeat(1_000_000 / filler.length));
+      sanitizeError(error); // calentamiento
+      const started = performance.now();
+      const text = sanitizeError(error);
+      expect(performance.now() - started).toBeLessThan(50);
+      expect(text.length).toBeLessThanOrEqual(300);
+    }
   });
 });
 

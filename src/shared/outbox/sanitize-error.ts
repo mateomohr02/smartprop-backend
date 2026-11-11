@@ -1,23 +1,27 @@
+import { scrubText } from "../errorlog/scrubber.js";
+
 const MAX_LENGTH = 300;
 
+function token(value: unknown, max: number): string {
+  return typeof value === "string" ? value.replace(/[^A-Za-z0-9_.$-]/g, "").slice(0, max) : "";
+}
+
 /**
- * Texto para `OutboxJob.lastError`: SIN datos personales ni secretos. Se guarda el tipo de error y su
- * mensaje depurado (emails, numeros largos, URLs y cadenas opacas largas se reemplazan) y truncado.
- * El detalle completo no se persiste: el handler que necesite diagnostico lo registra por su cuenta sin PII.
+ * Texto para `OutboxJob.lastError`: SIN datos personales ni secretos. Se guarda solo el `name` y el
+ * `code` del error (sanitizados) y su mensaje depurado con el MISMO filtro que `ErrorLog` (`scrubText`),
+ * que recorta la entrada a 300 caracteres antes de aplicar las expresiones (una entrada de 1 MB no
+ * congela el worker). El detalle completo no se persiste: el handler que necesite diagnostico lo
+ * registra por su cuenta sin PII.
  */
 export function sanitizeError(error: unknown): string {
-  const name = error instanceof Error ? error.name : "NonError";
-  const code =
-    typeof (error as { code?: unknown } | null)?.code === "string"
-      ? ` [${(error as { code: string }).code}]`
-      : "";
+  const name = token(error instanceof Error ? error.name : "NonError", 64) || "Error";
+  const rawCode = (error as { code?: unknown } | null)?.code;
+  const code = token(rawCode, 32);
   const raw = error instanceof Error ? error.message : "";
-  const clean = raw
-    .replace(/[^\s@]+@[^\s@]+\.[^\s@]+/g, "[email]")
-    .replace(/https?:\/\/\S+/gi, "[url]")
-    .replace(/\+?\d[\d\s().-]{6,}\d/g, "[numero]")
-    .replace(/[A-Za-z0-9_+/=-]{24,}/g, "[opaco]")
+  // Las URLs completas tampoco se guardan (el host y la ruta pueden llevar identificadores).
+  const clean = scrubText(raw, MAX_LENGTH)
+    .replace(/\b[a-z][a-z0-9+.-]{0,30}:\/\/\S{0,300}/gi, "[url]")
     .replace(/\s+/g, " ")
     .trim();
-  return `${name}${code}${clean ? `: ${clean}` : ""}`.slice(0, MAX_LENGTH);
+  return `${name}${code ? ` [${code}]` : ""}${clean ? `: ${clean}` : ""}`.slice(0, MAX_LENGTH);
 }

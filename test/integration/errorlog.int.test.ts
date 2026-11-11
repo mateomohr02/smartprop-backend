@@ -3,7 +3,7 @@ import type { Client } from "pg";
 import { pino } from "pino";
 import type { Sequelize } from "sequelize";
 import request from "supertest";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { initModels } from "../../src/db/models/index.js";
 import { AppError } from "../../src/shared/errors/AppError.js";
 import {
@@ -263,16 +263,82 @@ describe("ErrorLog · servicio de registro (Postgres real, rol app)", () => {
       expect(res.status).toBe(500);
       expect(res.body).toEqual({ status: "error", message: "Error interno del servidor" });
 
-      const logged = (await rows(`"tenantId" = $1`, [seed.a.id])).filter(
-        (r) => r.route === "/leads/:id/crash",
-      );
-      expect(logged).toHaveLength(1);
+      // La respuesta no espera a la escritura: se espera a que aparezca la fila.
+      const crashRows = async (tenantId: string) =>
+        (await rows(`"tenantId" = $1`, [tenantId])).filter((r) => r.route === "/leads/:id/crash");
+      await vi.waitFor(async () => expect(await crashRows(seed.a.id)).toHaveLength(1));
+      const logged = await crashRows(seed.a.id);
       expect(logged[0]?.message).not.toContain("marcador.dos");
 
       // Un 4xx no se registra.
       const before = (await rows()).length;
       await request(app).get("/denied").set("x-test-tenant", seed.a.id);
+      await new Promise((resolve) => setTimeout(resolve, 100));
       expect((await rows()).length).toBe(before);
+    });
+
+    it("un error real de Postgres (uuid invalido) guarda solo SQLSTATE, tabla y columna, nunca el valor", async () => {
+      const app = express();
+      app.use(
+        createTenantTransactionMiddleware({
+          sequelize,
+          resolveActor: (req) => {
+            const tenantId = req.header("x-test-tenant");
+            return tenantId ? { kind: "tenant", tenantId } : undefined;
+          },
+        }),
+      );
+      app.get("/db-crash", async (_req, _res, next) => {
+        try {
+          await sequelize.query("SELECT $1::uuid", { bind: ["juan.perez.marcador@example.com"] });
+        } catch (error) {
+          next(error);
+        }
+      });
+      app.use(createErrorHandler({ nodeEnv: "production", errorLog: service() }));
+
+      const res = await request(app).get("/db-crash").set("x-test-tenant", seed.a.id);
+      expect(res.status).toBe(500);
+      const crash = async () =>
+        (await rows(`"tenantId" = $1`, [seed.a.id])).filter((r) => r.route === "/db-crash");
+      await vi.waitFor(async () => expect(await crash()).toHaveLength(1));
+      const [row] = await crash();
+      expect(row?.message).toBe("database error SQLSTATE 22P02");
+      expect(JSON.stringify(row)).not.toMatch(/juan|marcador/);
+    });
+
+    it("atribuye cada 5xx a SU tenant: el mismo endpoint en A y en B deja una fila en cada uno", async () => {
+      const app = express();
+      app.use(
+        createTenantTransactionMiddleware({
+          sequelize,
+          resolveActor: (req) => {
+            const tenantId = req.header("x-test-tenant");
+            return tenantId ? { kind: "tenant", tenantId } : undefined;
+          },
+        }),
+      );
+      app.get("/props/:id/crash", () => {
+        throw new Error("fallo");
+      });
+      app.use(createErrorHandler({ nodeEnv: "production", errorLog: service() }));
+
+      for (const tenant of [seed.a, seed.b]) {
+        const res = await request(app)
+          .get("/props/9f86d081-884c-4d65-9a2f-eaa0c55ad015/crash")
+          .set("x-test-tenant", tenant.id);
+        expect(res.status).toBe(500);
+      }
+      const forTenant = async (tenantId: string) =>
+        (await rows(`"tenantId" = $1`, [tenantId])).filter((r) => r.route === "/props/:id/crash");
+      await vi.waitFor(async () => {
+        expect(await forTenant(seed.a.id)).toHaveLength(1);
+        expect(await forTenant(seed.b.id)).toHaveLength(1);
+      });
+      // Ninguna fila sin tenant: el contexto del request se uso para atribuir.
+      expect(
+        (await rows(`"tenantId" IS NULL`)).filter((r) => r.route === "/props/:id/crash"),
+      ).toHaveLength(0);
     });
   });
 });

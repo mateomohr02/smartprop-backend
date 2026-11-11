@@ -3,7 +3,7 @@ import type { Client } from "pg";
 import { pino } from "pino";
 import type { Sequelize } from "sequelize";
 import request from "supertest";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { initModels } from "../../src/db/models/index.js";
 import { createErrorLogService } from "../../src/shared/errorlog/index.js";
 import { createErrorHandler } from "../../src/shared/middlewares/errorHandler.js";
@@ -127,9 +127,12 @@ describe("aislamiento · ErrorLog (registro nativo, rol app)", () => {
       .send({ tenantId: seed.b.id });
     expect(res.status).toBe(500);
 
-    const { rows } = await migrator.query<Row>(
-      `SELECT "tenantId","count","errorType" FROM "ErrorLog" WHERE "errorType" = 'RangeError'`,
-    );
-    expect(rows).toEqual([{ tenantId: seed.a.id, count: 1, errorType: "RangeError" }]);
+    // El registro se escribe en segundo plano (la respuesta no lo espera).
+    await vi.waitFor(async () => {
+      const { rows } = await migrator.query<Row>(
+        `SELECT "tenantId","count","errorType" FROM "ErrorLog" WHERE "errorType" = 'RangeError'`,
+      );
+      expect(rows).toEqual([{ tenantId: seed.a.id, count: 1, errorType: "RangeError" }]);
+    });
   });
 });

@@ -58,11 +58,17 @@ export class PgAdvisoryLocker implements AdvisoryLocker {
   private client: Client | undefined;
   private readonly held = new Set<string>();
 
-  constructor(private readonly connectionString: string) {}
+  /** `logger` recibe solo nombres de candados (p. ej. de crons), nunca datos. */
+  constructor(
+    private readonly connectionString: string,
+    private readonly logger?: { warn(obj: Record<string, unknown>, msg: string): void },
+  ) {}
 
   private async connection(): Promise<Client> {
     if (this.client) return this.client;
-    const client = new Client({ connectionString: this.connectionString });
+    // keepAlive: la sesion lleva los candados; sin TCP keepalive una conexion muerta en silencio los
+    // dejaria "tomados" para este proceso sin que Postgres los siga sosteniendo.
+    const client = new Client({ connectionString: this.connectionString, keepAlive: true });
     // Si la sesion se cae se pierden los candados: se olvida el cliente y se reconecta en el proximo uso.
     client.on("error", () => this.drop(client));
     client.on("end", () => this.drop(client));
@@ -74,6 +80,11 @@ export class PgAdvisoryLocker implements AdvisoryLocker {
   private drop(client: Client): void {
     if (this.client === client) {
       this.client = undefined;
+      // Perder la sesion libera los candados en Postgres: otro proceso puede ejecutar el mismo cron
+      // mientras este termina el suyo. Se deja constancia.
+      if (this.held.size > 0) {
+        this.logger?.warn({ locks: [...this.held] }, "advisory lock session lost");
+      }
       this.held.clear();
     }
   }

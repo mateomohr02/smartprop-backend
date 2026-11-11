@@ -282,7 +282,7 @@ describe("outbox y worker (Postgres real, rol app)", () => {
       ).runOnce(clock);
       const row = (await outboxRows(migrator))[0]!;
       expect(row.lastError).not.toMatch(/ana\.perez|@example|555/);
-      expect(row.lastError).toContain("[email]");
+      expect(row.lastError).toContain("[redacted:email]");
     });
 
     it("un tipo sin handler registrado cuenta como fallo del intento", async () => {

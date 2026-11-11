@@ -3,7 +3,7 @@ import type { Client } from "pg";
 import { pino } from "pino";
 import type { Sequelize } from "sequelize";
 import request from "supertest";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createApp } from "../../src/app.js";
 import { initModels } from "../../src/db/models/index.js";
 import { AppError } from "../../src/shared/errors/AppError.js";
@@ -141,9 +141,13 @@ describe("SEC-08 · ningun log, ErrorLog ni respuesta contiene datos personales 
     expect(leaks(responses.join("\n"))).toEqual([]);
 
     // 2. ErrorLog completo (todas las columnas, de todos los tenants y las filas globales)
+    // El registro se escribe en segundo plano (la respuesta no lo espera): se espera a las 5 filas.
+    await vi.waitFor(async () => {
+      const { rows } = await migrator.query(`SELECT * FROM "ErrorLog" WHERE "route" IS NOT NULL`);
+      expect(rows.length).toBeGreaterThanOrEqual(5);
+    });
     const { rows } = await migrator.query(`SELECT * FROM "ErrorLog"`);
     const recorded = rows.filter((r) => r.errorType !== "Error" || r.route !== null);
-    expect(recorded.length).toBeGreaterThanOrEqual(4);
     expect(leaks(JSON.stringify(rows))).toEqual([]);
     // Sigue habiendo informacion util: tipo y ruta con patron.
     const routes = recorded.map((r) => r.route);
