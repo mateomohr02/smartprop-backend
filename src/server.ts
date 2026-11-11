@@ -1,11 +1,21 @@
+import { randomBytes } from "node:crypto";
 import { pino } from "pino";
 import { createApp } from "./app.js";
-import { EnvError, loadEnv } from "./config/env.js";
+import { EnvError, loadEnv, requireSecurityEnv, type Env, type SecurityEnv } from "./config/env.js";
+import { initModels } from "./db/models/index.js";
+import { createSequelize } from "./db/sequelize.js";
+import { SystemClock } from "./shared/clock/index.js";
+import { createAesGcmCipher } from "./shared/crypto/index.js";
+import { createErrorLogService } from "./shared/errorlog/index.js";
+import { createJwtService } from "./shared/jwt/index.js";
+import { createRateLimiter } from "./shared/ratelimit/index.js";
 
 function main(): void {
-  let env;
+  let env: Env;
+  let secrets: SecurityEnv;
   try {
     env = loadEnv();
+    secrets = requireSecurityEnv(env);
   } catch (error) {
     if (error instanceof EnvError) {
       console.error(error.message);
@@ -15,13 +25,53 @@ function main(): void {
   }
 
   const logger = pino({ level: env.LOG_LEVEL });
-  const app = createApp({ env, logger });
+  const clock = new SystemClock();
+
+  // Conexion del rol `app` (RLS activo). Los modelos instalan el guard del ORM.
+  const sequelize = createSequelize(env.DATABASE_URL);
+  initModels(sequelize);
+
+  // Sin sal configurada (solo desarrollo; en produccion `loadEnv` la exige) los contadores del rate
+  // limit usan una sal efimera: no sobreviven al reinicio, lo cual es aceptable fuera de produccion.
+  const salt = env.RATE_LIMIT_HASH_SALT ?? randomBytes(32).toString("hex");
+  const rateLimiter = createRateLimiter({ sequelize, salt, clock });
+  const errorLog = createErrorLogService({
+    sequelize,
+    logger,
+    clock,
+    alertIntervalMs: env.ERROR_ALERT_INTERVAL_MS,
+  });
+
+  const app = createApp({
+    env,
+    logger,
+    clock,
+    errorLog,
+    rateLimiter,
+    // Sin chequeo de DB en /health todavia: el arnes E2E arranca la API sin Postgres (ver reporte M1-05).
+    security: {
+      sequelize,
+      jwt: createJwtService({
+        secrets: secrets.jwtAccessSecrets,
+        issuer: env.JWT_ISSUER,
+        ttlSeconds: env.JWT_ACCESS_TTL_SECONDS,
+        clock,
+      }),
+      cipher: createAesGcmCipher(secrets.encryptionKeys),
+      siteSignatureToleranceSeconds: env.SITE_SIGNATURE_TOLERANCE_SECONDS,
+    },
+  });
   const server = app.listen(env.PORT, () => {
     logger.info({ port: env.PORT }, "api listening");
   });
 
   const shutdown = (): void => {
-    server.close(() => process.exit(0));
+    server.close(() => {
+      sequelize.close().then(
+        () => process.exit(0),
+        () => process.exit(1),
+      );
+    });
   };
   process.on("SIGTERM", shutdown);
   process.on("SIGINT", shutdown);

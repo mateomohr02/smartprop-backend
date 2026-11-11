@@ -1,0 +1,77 @@
+import type { TenantStatus } from "@smartprop/shared";
+import type { RequestHandler } from "express";
+import { featureNotAvailable, subscriptionBlocked } from "../http/errors.js";
+import { requireSession } from "../http/locals.js";
+
+/**
+ * TODO(M8): las tablas `Subscription` y `Plan` aun no existen. Mientras tanto, el estado de la
+ * suscripcion es `Tenant.status` (L11: lo mantiene el job del ciclo de suscripcion). En M8 esta
+ * decision pasa a leer `Subscription` bajo el mismo contexto de tenant, sin cambiar la interfaz.
+ *
+ * Panel bloqueado (L01 A6, L11): `blocked` (dia 7+), `site_suspended`, `canceled` y `purged` responden
+ * 403 `SUBSCRIPTION_BLOCKED`. `provisioning` (onboarding en curso) deja pasar: el dueño carga datos
+ * antes del primer pago de la suscripcion (supuesto: el diseño no lo define, ver reporte).
+ */
+const PANEL_BLOCKED: ReadonlySet<TenantStatus> = new Set([
+  "blocked",
+  "site_suspended",
+  "canceled",
+  "purged",
+]);
+
+/**
+ * Suscripcion del tenant (L01 A5-A6). El superadmin no pasa por aca (no tiene tenant). Las rutas de
+ * facturacion (`subscription: 'exempt'` en el registro) NO la montan: el panel bloqueado solo puede
+ * llegar a la pantalla de pago.
+ */
+export function validateSubscription(): RequestHandler {
+  return (_req, res, next) => {
+    const session = requireSession(res);
+    if (session.role === "superadmin") {
+      next();
+      return;
+    }
+    next(
+      session.tenantStatus && PANEL_BLOCKED.has(session.tenantStatus)
+        ? subscriptionBlocked()
+        : undefined,
+    );
+  };
+}
+
+/** Decide si el plan del tenant incluye una funcionalidad (clave de `packages/shared`). */
+export interface FeatureGate {
+  isEnabled(input: {
+    tenantId: string;
+    tenantStatus: TenantStatus | null;
+    feature: string;
+  }): Promise<boolean>;
+}
+
+/**
+ * TODO(M8): sin `Plan` ni `TenantFeature` no hay forma de saber que incluye cada plan. La
+ * implementacion por defecto FALLA CERRADO (ninguna feature habilitada): una ruta con `requireFeature`
+ * queda cerrada hasta que M8 conecte los planes, en vez de abrirse por omision.
+ */
+export const denyAllFeatureGate: FeatureGate = { isEnabled: () => Promise.resolve(false) };
+
+/** Feature del plan (L01 A7-A8): 403 `FEATURE_NOT_AVAILABLE` si el plan no la incluye. */
+export function requireFeature(feature: string, gate: FeatureGate): RequestHandler {
+  return (_req, res, next) => {
+    const session = requireSession(res);
+    if (!session.tenantId) {
+      next(featureNotAvailable());
+      return;
+    }
+    gate
+      .isEnabled({
+        tenantId: session.tenantId,
+        tenantStatus: session.tenantStatus,
+        feature,
+      })
+      .then(
+        (enabled) => next(enabled ? undefined : featureNotAvailable()),
+        (error: unknown) => next(error),
+      );
+  };
+}

@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { z } from "zod";
 
 const PostgresUrl = z
@@ -29,6 +30,25 @@ const EnvSchema = z.object({
   LOGIN_RATE_LIMIT_WINDOW_MS: z.coerce.number().int().min(1000).default(900_000),
   /** Maximo un aviso por fingerprint de ErrorLog en este intervalo. */
   ERROR_ALERT_INTERVAL_MS: z.coerce.number().int().min(1000).default(3_600_000),
+  /**
+   * Saltos de proxy delante de la API (Cloudflare, balanceador de Railway...). Numero EXACTO: define
+   * `trust proxy` y, con el, que IP cree `req.ip`. Nunca `true`: con `true` un cliente fija su IP con
+   * `X-Forwarded-For` y esquiva el rate limit. 0 = sin proxy (la IP es la del socket).
+   */
+  TRUST_PROXY_HOPS: z.coerce.number().int().min(0).max(10).default(0),
+  /** Secreto HS256 del JWT de sesion (>= 32 caracteres). Obligatorio en produccion. */
+  JWT_ACCESS_SECRET: z.string().min(32, "debe tener al menos 32 caracteres").optional(),
+  /** Secreto anterior: solo para verificar durante una rotacion (ver `shared/jwt`). */
+  JWT_ACCESS_SECRET_PREVIOUS: z.string().min(32, "debe tener al menos 32 caracteres").optional(),
+  /** Vida del access token en segundos (D18: <= 15 min). */
+  JWT_ACCESS_TTL_SECONDS: z.coerce.number().int().min(60).max(900).default(900),
+  JWT_ISSUER: z.string().min(1).default("smartprop-api"),
+  /** Clave maestra AES-256-GCM (32 bytes en base64) para cifrar secretos en la DB. Obligatoria en produccion. */
+  DATA_ENCRYPTION_KEY: z.string().min(1).optional(),
+  /** Clave maestra anterior: solo para descifrar durante una rotacion (ver `shared/crypto`). */
+  DATA_ENCRYPTION_KEY_PREVIOUS: z.string().min(1).optional(),
+  /** Tolerancia de reloj de la firma HMAC del sitio (segundos). Tambien es la ventana anti-repeticion. */
+  SITE_SIGNATURE_TOLERANCE_SECONDS: z.coerce.number().int().min(5).max(300).default(60),
 });
 
 export type Env = z.infer<typeof EnvSchema>;
@@ -62,7 +82,50 @@ export function loadEnv(source: Record<string, string | undefined> = process.env
       "Configuracion de entorno invalida: RATE_LIMIT_HASH_SALT: es obligatoria en produccion",
     );
   }
+  if (env.NODE_ENV === "production") {
+    for (const name of ["JWT_ACCESS_SECRET", "DATA_ENCRYPTION_KEY"] as const) {
+      if (!env[name]) {
+        throw new EnvError(
+          `Configuracion de entorno invalida: ${name}: es obligatoria en produccion`,
+        );
+      }
+    }
+  }
   return env;
+}
+
+/** Secretos que el servidor HTTP necesita siempre (en cualquier entorno): falla claro si faltan. */
+export interface SecurityEnv {
+  jwtAccessSecrets: string[];
+  encryptionKeys: string[];
+}
+
+export function requireSecurityEnv(env: Env): SecurityEnv {
+  // Solo con NODE_ENV=test (el arnes E2E arranca el servidor real sin secretos): valores efimeros
+  // aleatorios, validos solo para ese proceso. Desarrollo y produccion exigen los secretos explicitos.
+  const ephemeral = env.NODE_ENV === "test";
+  const jwtSecret = env.JWT_ACCESS_SECRET ?? (ephemeral ? randomBytes(48).toString("base64") : "");
+  const encryptionKey =
+    env.DATA_ENCRYPTION_KEY ?? (ephemeral ? randomBytes(32).toString("base64") : "");
+  const missing = (
+    [
+      ["JWT_ACCESS_SECRET", jwtSecret],
+      ["DATA_ENCRYPTION_KEY", encryptionKey],
+    ] as const
+  )
+    .filter(([, value]) => !value)
+    .map(([name]) => name);
+  if (missing.length > 0) {
+    throw new EnvError(
+      `Configuracion de entorno invalida: ${missing.join(", ")}: obligatoria para arrancar la API`,
+    );
+  }
+  const secrets = (current: string | undefined, previous: string | undefined): string[] =>
+    [current, previous].filter((value): value is string => !!value);
+  return {
+    jwtAccessSecrets: secrets(jwtSecret, env.JWT_ACCESS_SECRET_PREVIOUS),
+    encryptionKeys: secrets(encryptionKey, env.DATA_ENCRYPTION_KEY_PREVIOUS),
+  };
 }
 
 const PositiveInt = (fallback: number) => z.coerce.number().int().min(1).default(fallback);

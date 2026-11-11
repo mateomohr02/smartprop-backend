@@ -3,21 +3,71 @@ import express, { type Express } from "express";
 import helmet from "helmet";
 import { pinoHttp } from "pino-http";
 import type { Logger } from "pino";
+import type { Sequelize } from "sequelize";
 import type { Env } from "./config/env.js";
-import { createHealthRouter } from "./modules/health/health.router.js";
 import { createHealthService, type HealthCheck } from "./modules/health/health.service.js";
+import { registerHealthRoutes } from "./modules/health/health.routes.js";
+import { SystemClock, type Clock } from "./shared/clock/index.js";
+import type { Cipher } from "./shared/crypto/index.js";
 import { normalizeRoute } from "./shared/errorlog/fingerprint.js";
 import type { ErrorRecorder } from "./shared/errorlog/errorlog.service.js";
+import { captureRawBody } from "./shared/http/raw-body.js";
+import { createRouteRegistry, type RouteRegistry } from "./shared/http/route-registry.js";
+import type { JwtService } from "./shared/jwt/index.js";
+import { authenticate } from "./shared/middlewares/authenticate.js";
 import { createErrorHandler, notFoundHandler } from "./shared/middlewares/errorHandler.js";
+import { validateSiteSignature } from "./shared/middlewares/validateSiteSignature.js";
+import { denyAllFeatureGate, type FeatureGate } from "./shared/middlewares/validateSubscription.js";
+import type { RateLimiter } from "./shared/ratelimit/rate-limiter.js";
+import { createTenantTransactionMiddleware } from "./shared/tenancy/middleware.js";
+
+/** Dependencias de seguridad y tenancy: sin ellas la app solo sirve rutas `internal` (p. ej. /health). */
+export interface SecurityDeps {
+  /** Conexion del rol `app`. Abre la transaccion con `SET LOCAL app.tenant_id` por request. */
+  sequelize: Sequelize;
+  jwt: JwtService;
+  cipher: Cipher;
+  /** Tolerancia de reloj de la firma del sitio (segundos). */
+  siteSignatureToleranceSeconds?: number;
+  /** Planes por tenant. Por defecto cerrado (ver `denyAllFeatureGate`, TODO M8). */
+  featureGate?: FeatureGate;
+  /** Solo pruebas: reemplaza la busqueda de la clave del sitio. */
+  siteKeyLookup?: Parameters<typeof validateSiteSignature>[0]["lookups"];
+}
 
 export interface AppDeps {
-  env: Pick<Env, "NODE_ENV" | "CORS_ORIGINS">;
+  env: Pick<Env, "NODE_ENV" | "CORS_ORIGINS"> & Partial<Pick<Env, "TRUST_PROXY_HOPS">>;
   logger: Logger;
   healthChecks?: HealthCheck[];
   /** Registro nativo de errores 5xx (ErrorLog). Opcional: sin el, solo se loguea tipo y ruta. */
   errorLog?: ErrorRecorder;
-  /** Punto de extension para montar routers adicionales (y rutas de prueba) antes del 404. */
+  /** Limitador por IP para las rutas que declaran `rateLimit` (T7). */
+  rateLimiter?: RateLimiter;
+  security?: SecurityDeps;
+  clock?: Clock;
+  /**
+   * Registro de rutas. Si el llamador lo pasa, queda con todas las rutas registradas y puede
+   * enumerarlas (`listRoutes`), como hace la suite de aislamiento.
+   */
+  registry?: RouteRegistry;
+  /** Rutas adicionales declaradas con `defineRoute` (pruebas). */
+  extraRoutes?: (registry: RouteRegistry) => void;
+  /**
+   * SOLO PRUEBAS: monta rutas de Express sin pasar por el registro. Esas rutas NO aparecen en
+   * `listRoutes()` ni llevan la cadena de L01: el codigo de produccion no debe usar este gancho.
+   */
   registerRoutes?: (app: Express) => void;
+}
+
+/**
+ * Punto unico donde cada modulo registra sus rutas. Cada hito agrega aca una linea
+ * (`registerXRoutes(registry, ...)`); la suite de aislamiento (M1-09) enumera este mismo registro.
+ */
+export function registerModuleRoutes(
+  registry: RouteRegistry,
+  deps: { healthChecks?: HealthCheck[] } = {},
+): void {
+  registerHealthRoutes(registry, createHealthService({ checks: deps.healthChecks ?? [] }));
 }
 
 /** Construye la app sin escuchar en un puerto (para Supertest). */
@@ -26,10 +76,17 @@ export function createApp({
   logger,
   healthChecks = [],
   errorLog,
+  rateLimiter,
+  security,
+  clock = new SystemClock(),
+  registry = createRouteRegistry(),
+  extraRoutes,
   registerRoutes,
 }: AppDeps): Express {
   const app = express();
   app.disable("x-powered-by");
+  // Numero EXACTO de saltos de proxy (nunca `true`): de ahi sale `req.ip`, la clave del rate limit.
+  app.set("trust proxy", env.TRUST_PROXY_HOPS ?? 0);
 
   app.use(helmet());
   app.use(cors({ origin: env.CORS_ORIGINS, credentials: true }));
@@ -47,9 +104,41 @@ export function createApp({
       },
     }),
   );
-  app.use(express.json({ limit: "100kb" }));
+  // Se conserva el cuerpo crudo: la firma HMAC del sitio cubre el hash de esos bytes.
+  app.use(express.json({ limit: "100kb", verify: captureRawBody }));
 
-  app.use("/health", createHealthRouter(createHealthService({ checks: healthChecks })));
+  registerModuleRoutes(registry, { healthChecks });
+  extraRoutes?.(registry);
+  registry.mount(app, {
+    rateLimiter,
+    featureGate: security?.featureGate ?? denyAllFeatureGate,
+    ...(security
+      ? {
+          validateSiteSignature: validateSiteSignature({
+            sequelize: security.sequelize,
+            cipher: security.cipher,
+            clock,
+            toleranceSeconds: security.siteSignatureToleranceSeconds ?? 60,
+            lookups: security.siteKeyLookup,
+          }),
+          // El actor lo fijo la firma verificada (`res.locals.actor`), nunca el request.
+          tenantTransaction: createTenantTransactionMiddleware({
+            sequelize: security.sequelize,
+            resolveActor: (_req, res) => res.locals.actor,
+          }),
+          authenticatePanel: authenticate({
+            jwt: security.jwt,
+            sequelize: security.sequelize,
+            audience: "panel",
+          }),
+          authenticateAdmin: authenticate({
+            jwt: security.jwt,
+            sequelize: security.sequelize,
+            audience: "admin",
+          }),
+        }
+      : {}),
+  });
 
   registerRoutes?.(app);
 
