@@ -9,5 +9,10 @@ export {
   type RecordErrorInput,
   type RecordErrorResult,
 } from "./errorlog.service.js";
-export { cleanFrame, computeFingerprint, normalizeRoute } from "./fingerprint.js";
+export {
+  cleanFrame,
+  clipStackForFingerprint,
+  computeFingerprint,
+  normalizeRoute,
+} from "./fingerprint.js";
 export { scrubStack, scrubText } from "./scrubber.js";
