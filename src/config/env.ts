@@ -52,6 +52,38 @@ export function loadEnv(source: Record<string, string | undefined> = process.env
   return parseOrThrow(EnvSchema, source);
 }
 
+const PositiveInt = (fallback: number) => z.coerce.number().int().min(1).default(fallback);
+
+const WorkerEnvSchema = z
+  .object({
+    NODE_ENV: z.enum(["development", "production", "test"]),
+    /** Conexion del worker: rol `app`, igual que la API. */
+    DATABASE_URL: PostgresUrl,
+    LOG_LEVEL: z
+      .enum(["fatal", "error", "warn", "info", "debug", "trace", "silent"])
+      .default("info"),
+    /** Cada cuanto el worker recorre el outbox (ms). */
+    WORKER_POLL_INTERVAL_MS: PositiveInt(5_000),
+    /** Jobs que reclama por tenant en cada pasada. */
+    WORKER_BATCH_SIZE: PositiveInt(20),
+    /** Intentos totales antes de marcar un job como `failed`. */
+    WORKER_MAX_ATTEMPTS: PositiveInt(5),
+    /** Reserva de un job reclamado (ms): tope del handler y plazo para recuperarlo si el proceso cae. */
+    WORKER_LEASE_MS: PositiveInt(60_000),
+    WORKER_BACKOFF_BASE_MS: PositiveInt(30_000),
+    WORKER_BACKOFF_MAX_MS: PositiveInt(3_600_000),
+  })
+  .refine((env) => env.WORKER_BACKOFF_MAX_MS >= env.WORKER_BACKOFF_BASE_MS, {
+    message: "WORKER_BACKOFF_MAX_MS debe ser >= WORKER_BACKOFF_BASE_MS",
+    path: ["WORKER_BACKOFF_MAX_MS"],
+  });
+export type WorkerEnv = z.infer<typeof WorkerEnvSchema>;
+
+/** Entorno del proceso `worker` (no exige PORT: no abre puerto HTTP). */
+export function loadWorkerEnv(source: Record<string, string | undefined> = process.env): WorkerEnv {
+  return parseOrThrow(WorkerEnvSchema, source);
+}
+
 const RolePassword = z.string().min(16, "debe tener al menos 16 caracteres");
 const BootstrapEnvSchema = z.object({
   /** Superusuario: solo para crear los roles (una vez por base). */
