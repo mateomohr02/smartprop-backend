@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import request from "supertest";
 import {
   cookieHeader,
@@ -111,13 +112,14 @@ const login: CustomCase = {
     const beforeB = await bState(world);
 
     // Email inexistente indistinguible de contrasena incorrecta.
+    const wrongPassword = `${randomBytes(9).toString("base64url")}aA1`;
     const wrong = await post(world, PATHS.login, {
       email: world.seed.a.ownerEmail,
-      password: "contrasena-incorrecta-1A",
+      password: wrongPassword,
     });
     const unknown = await post(world, PATHS.login, {
       email: "nadie-existe@example.com",
-      password: "contrasena-incorrecta-1A",
+      password: wrongPassword,
     });
     if (wrong.status !== 401)
       out.push(`login incorrecto: respondio ${wrong.status}, se esperaba 401`);
@@ -321,7 +323,7 @@ const accept: CustomCase = {
     const again = await post(world, PATHS.accept, { token, password });
     if (again.status === 201) out.push("un token de invitacion se pudo usar dos veces");
     const garbage = await post(world, PATHS.accept, {
-      token: "token-que-no-existe-0123456789abcdef",
+      token: randomBytes(32).toString("base64url"),
       password,
     });
     if (garbage.status === 201) out.push("un token de invitacion inexistente fue aceptado");
