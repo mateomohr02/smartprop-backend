@@ -554,7 +554,13 @@ describe("outbox y worker (Postgres real, rol app)", () => {
         expect(await one.tryAcquire("cron:crash")).not.toBeNull();
         expect(await two.tryAcquire("cron:crash")).toBeNull();
         await one.close(); // equivale a que el proceso muera: Postgres cierra la sesion
-        const taken = await two.tryAcquire("cron:crash");
+        // Postgres libera el candado de forma asincrona al detectar el cierre de la sesion:
+        // se reintenta hasta un tope en vez de asumir que ya ocurrio (evita una prueba intermitente).
+        let taken = await two.tryAcquire("cron:crash");
+        for (let attempt = 0; taken === null && attempt < 50; attempt += 1) {
+          await new Promise((resolve) => setTimeout(resolve, 100));
+          taken = await two.tryAcquire("cron:crash");
+        }
         expect(taken).not.toBeNull();
         await taken?.release();
       } finally {
