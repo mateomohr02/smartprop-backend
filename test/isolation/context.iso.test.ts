@@ -848,7 +848,7 @@ describe("aislamiento · contexto de transaccion, guard del ORM y SEC-12 (Postgr
       server.get("/context", (_req, res) => {
         res.json({ kind: getContext()?.kind, tenantId: getContext()?.tenantId ?? null });
       });
-      server.use(createErrorHandler({ isProduction: true }));
+      server.use(createErrorHandler({ nodeEnv: "test" }));
     });
 
     it("sin actor autenticado responde 401 y no abre transaccion", async () => {

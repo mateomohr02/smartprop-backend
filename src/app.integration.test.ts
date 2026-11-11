@@ -78,11 +78,14 @@ describe("errores en handlers", () => {
     expect(JSON.stringify(res.body)).not.toContain("secreto");
   });
 
-  it("fuera de produccion incluye el stack para depurar", async () => {
-    const res = await request(build("development")).get("/boom");
-    expect(res.status).toBe(500);
-    expect(res.body.status).toBe("error");
-    expect(typeof res.body.stack).toBe("string");
+  it("solo en development incluye el stack para depurar; en test nunca", async () => {
+    const dev = await request(build("development")).get("/boom");
+    expect(dev.status).toBe(500);
+    expect(dev.body.status).toBe("error");
+    expect(typeof dev.body.stack).toBe("string");
+    const test = await request(build("test")).get("/boom");
+    expect(test.status).toBe(500);
+    expect(test.body).toEqual({ status: "error", message: "Error interno del servidor" });
   });
 
   it("un AppError conserva su codigo y mensaje", async () => {
@@ -91,9 +94,10 @@ describe("errores en handlers", () => {
     expect(res.body).toEqual({ status: "fail", message: "Prohibido" });
   });
 
-  it("un ZodError responde 400 con el detalle por campo", async () => {
+  // M1-07 (hallazgo M-3): la validacion fallida es 422 (L01), no 400; 400 queda para JSON malformado.
+  it("un ZodError responde 422 con el detalle por campo", async () => {
     const res = await request(build("production")).get("/zod");
-    expect(res.status).toBe(400);
+    expect(res.status).toBe(422);
     expect(res.body.status).toBe("fail");
     expect(res.body.errors).toEqual([expect.objectContaining({ field: "n" })]);
   });

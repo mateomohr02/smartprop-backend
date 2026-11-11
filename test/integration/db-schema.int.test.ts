@@ -8,7 +8,7 @@ import {
 import type { Client } from "pg";
 import type { Sequelize } from "sequelize";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { ERROR_LOG_SOURCES, ERROR_LOG_STATUSES } from "../../src/db/constants.js";
+import { ERROR_LOG_STATUSES, ERROR_SOURCES } from "@smartprop/shared";
 import {
   AuditLogModel,
   ErrorLogModel,
@@ -544,7 +544,7 @@ describe("esquema base · migraciones, CHECKs y modelos (Postgres real)", () => 
                     VALUES ($1,$2,'TypeError','mensaje filtrado')`;
 
     it("acepta cada source del enum y status por defecto open", async () => {
-      for (const [index, source] of ERROR_LOG_SOURCES.entries()) {
+      for (const [index, source] of ERROR_SOURCES.entries()) {
         await client.query(insert, [`fp-${index}`, source]);
       }
       const { rows } = await client.query<{ status: string; count: number }>(

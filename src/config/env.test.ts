@@ -13,6 +13,9 @@ describe("loadEnv", () => {
       DATABASE_URL: dbUrl,
       LOG_LEVEL: "info",
       CORS_ORIGINS: [],
+      LOGIN_RATE_LIMIT_MAX: 10,
+      LOGIN_RATE_LIMIT_WINDOW_MS: 900_000,
+      ERROR_ALERT_INTERVAL_MS: 3_600_000,
     });
   });
 
@@ -39,6 +42,27 @@ describe("loadEnv", () => {
   it("exige DATABASE_URL y que sea una URL de Postgres", () => {
     expect(() => loadEnv({ NODE_ENV: "test", PORT: "3001" })).toThrow(/DATABASE_URL/);
     expect(() => loadEnv({ ...valid, DATABASE_URL: "mysql://x/y" })).toThrow(/DATABASE_URL/);
+  });
+
+  it("limites de rate limit: sobreescribibles y validados; la sal es obligatoria solo en produccion", () => {
+    const env = loadEnv({
+      ...valid,
+      LOGIN_RATE_LIMIT_MAX: "5",
+      LOGIN_RATE_LIMIT_WINDOW_MS: "60000",
+    });
+    expect(env.LOGIN_RATE_LIMIT_MAX).toBe(5);
+    expect(env.LOGIN_RATE_LIMIT_WINDOW_MS).toBe(60_000);
+    expect(() => loadEnv({ ...valid, LOGIN_RATE_LIMIT_MAX: "0" })).toThrow(/LOGIN_RATE_LIMIT_MAX/);
+    expect(() => loadEnv({ ...valid, RATE_LIMIT_HASH_SALT: "corta" })).toThrow(
+      /RATE_LIMIT_HASH_SALT/,
+    );
+    expect(() => loadEnv({ ...valid, NODE_ENV: "production" })).toThrow(/RATE_LIMIT_HASH_SALT/);
+    const prod = loadEnv({
+      ...valid,
+      NODE_ENV: "production",
+      RATE_LIMIT_HASH_SALT: "x".repeat(16),
+    });
+    expect(prod.RATE_LIMIT_HASH_SALT).toHaveLength(16);
   });
 
   it("MIGRATOR_DATABASE_URL es opcional pero se valida si viene", () => {

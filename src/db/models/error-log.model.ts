@@ -6,7 +6,7 @@ import {
   Model,
   type Sequelize,
 } from "sequelize";
-import type { ErrorLogSource, ErrorLogStatus } from "../constants.js";
+import type { ErrorLogStatus, ErrorSource } from "@smartprop/shared";
 
 /** Registro nativo de errores. Nunca guardar datos personales: mensaje y stack llegan ya filtrados. */
 export class ErrorLogModel extends Model<
@@ -16,7 +16,7 @@ export class ErrorLogModel extends Model<
   declare id: CreationOptional<string>;
   /** Hash de tipo de error + ruta + primera linea del stack; agrupa errores iguales. */
   declare fingerprint: string;
-  declare source: ErrorLogSource;
+  declare source: ErrorSource;
   declare errorType: string;
   declare message: string;
   declare stack: string | null;

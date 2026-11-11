@@ -22,6 +22,13 @@ const EnvSchema = z.object({
         .filter((origin) => origin.length > 0),
     )
     .pipe(z.array(z.url())),
+  /** Sal del hash (HMAC) de las claves de rate limit: sin ella un email o IP seria recuperable del hash. */
+  RATE_LIMIT_HASH_SALT: z.string().min(16, "debe tener al menos 16 caracteres").optional(),
+  /** SEC-07: intentos de login permitidos por clave y ventana. */
+  LOGIN_RATE_LIMIT_MAX: z.coerce.number().int().min(1).default(10),
+  LOGIN_RATE_LIMIT_WINDOW_MS: z.coerce.number().int().min(1000).default(900_000),
+  /** Maximo un aviso por fingerprint de ErrorLog en este intervalo. */
+  ERROR_ALERT_INTERVAL_MS: z.coerce.number().int().min(1000).default(3_600_000),
 });
 
 export type Env = z.infer<typeof EnvSchema>;
@@ -49,7 +56,13 @@ function parseOrThrow<T extends z.ZodType>(
 
 /** Valida y tipa las variables de entorno. Lanza EnvError con un mensaje claro si son invalidas. */
 export function loadEnv(source: Record<string, string | undefined> = process.env): Env {
-  return parseOrThrow(EnvSchema, source);
+  const env = parseOrThrow(EnvSchema, source);
+  if (env.NODE_ENV === "production" && !env.RATE_LIMIT_HASH_SALT) {
+    throw new EnvError(
+      "Configuracion de entorno invalida: RATE_LIMIT_HASH_SALT: es obligatoria en produccion",
+    );
+  }
+  return env;
 }
 
 const RolePassword = z.string().min(16, "debe tener al menos 16 caracteres");

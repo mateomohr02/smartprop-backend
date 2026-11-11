@@ -1,4 +1,4 @@
-import { ERROR_LOG_SOURCES, ERROR_LOG_STATUSES } from "../constants.js";
+import { ERROR_LOG_STATUSES, ERROR_SOURCES } from "@smartprop/shared";
 import { type Migration, sqlList } from "../sql.js";
 
 export const migration: Migration = {
@@ -43,7 +43,7 @@ export const migration: Migration = {
         "createdAt" timestamptz NOT NULL DEFAULT now(),
         "updatedAt" timestamptz NOT NULL DEFAULT now(),
         CONSTRAINT "ErrorLog_fingerprint_key" UNIQUE ("fingerprint"),
-        CONSTRAINT "ErrorLog_source_check" CHECK ("source" IN (${sqlList(ERROR_LOG_SOURCES)})),
+        CONSTRAINT "ErrorLog_source_check" CHECK ("source" IN (${sqlList(ERROR_SOURCES)})),
         CONSTRAINT "ErrorLog_status_check" CHECK ("status" IN (${sqlList(ERROR_LOG_STATUSES)})),
         CONSTRAINT "ErrorLog_count_check" CHECK ("count" >= 1)
       );
