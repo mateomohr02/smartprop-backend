@@ -1,0 +1,10 @@
+import type { Migration } from "../sql.js";
+import { migration as m001 } from "./001-create-tenant.js";
+import { migration as m002 } from "./002-create-user.js";
+import { migration as m003 } from "./003-create-auth-tokens.js";
+import { migration as m004 } from "./004-create-login-rate-limit.js";
+import { migration as m005 } from "./005-create-audit-and-error-log.js";
+import { migration as m006 } from "./006-create-outbox-job.js";
+
+/** Registro explicito y ordenado: funciona igual con `tsx` y con `dist/` (sin globs de archivos). */
+export const MIGRATIONS: readonly Migration[] = [m001, m002, m003, m004, m005, m006];

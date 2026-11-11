@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { EnvError, loadEnv } from "./env.js";
+import { EnvError, loadEnv, loadMigratorEnv } from "./env.js";
 
-const valid = { NODE_ENV: "development", PORT: "3001" };
+const dbUrl = "postgresql://usuario:clave@localhost:5434/smartprop_test";
+const valid = { NODE_ENV: "development", PORT: "3001", DATABASE_URL: dbUrl };
 
 describe("loadEnv", () => {
   it("parsea un entorno valido y aplica defaults", () => {
@@ -9,6 +10,7 @@ describe("loadEnv", () => {
     expect(env).toEqual({
       NODE_ENV: "development",
       PORT: 3001,
+      DATABASE_URL: dbUrl,
       LOG_LEVEL: "info",
       CORS_ORIGINS: [],
     });
@@ -25,12 +27,33 @@ describe("loadEnv", () => {
   });
 
   it("falla si falta PORT o no es un puerto", () => {
-    expect(() => loadEnv({ NODE_ENV: "test" })).toThrow(/PORT/);
+    expect(() => loadEnv({ NODE_ENV: "test", DATABASE_URL: dbUrl })).toThrow(/PORT/);
     expect(() => loadEnv({ ...valid, PORT: "99999" })).toThrow(/PORT/);
   });
 
   it("falla si LOG_LEVEL o un origen CORS son invalidos", () => {
     expect(() => loadEnv({ ...valid, LOG_LEVEL: "loud" })).toThrow(/LOG_LEVEL/);
     expect(() => loadEnv({ ...valid, CORS_ORIGINS: "no-es-url" })).toThrow(/CORS_ORIGINS/);
+  });
+
+  it("exige DATABASE_URL y que sea una URL de Postgres", () => {
+    expect(() => loadEnv({ NODE_ENV: "test", PORT: "3001" })).toThrow(/DATABASE_URL/);
+    expect(() => loadEnv({ ...valid, DATABASE_URL: "mysql://x/y" })).toThrow(/DATABASE_URL/);
+  });
+
+  it("MIGRATOR_DATABASE_URL es opcional pero se valida si viene", () => {
+    expect(loadEnv({ ...valid, MIGRATOR_DATABASE_URL: dbUrl }).MIGRATOR_DATABASE_URL).toBe(dbUrl);
+    expect(() => loadEnv({ ...valid, MIGRATOR_DATABASE_URL: "nope" })).toThrow(
+      /MIGRATOR_DATABASE_URL/,
+    );
+  });
+});
+
+describe("loadMigratorEnv", () => {
+  it("solo exige MIGRATOR_DATABASE_URL", () => {
+    expect(loadMigratorEnv({ MIGRATOR_DATABASE_URL: dbUrl })).toEqual({
+      MIGRATOR_DATABASE_URL: dbUrl,
+    });
+    expect(() => loadMigratorEnv({})).toThrow(/MIGRATOR_DATABASE_URL/);
   });
 });
