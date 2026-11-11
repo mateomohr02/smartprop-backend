@@ -8,11 +8,11 @@ cookies `httpOnly`; no hay tokens en el cuerpo de ninguna respuesta (nada que gu
 
 La API las fija con `Set-Cookie` en sus respuestas. Todas: `HttpOnly; Secure; SameSite=Lax`.
 
-| Cookie       | Contenido                      | `Max-Age`                   | `Path` (en la API)       | Quien la manda a la API             |
-| ------------ | ------------------------------ | --------------------------- | ------------------------ | ----------------------------------- |
-| `sp_access`  | JWT de acceso (HS256)          | 900 s (15 min)              | `/`                      | `Authorization: Bearer <valor>`     |
-| `sp_refresh` | refresh token opaco (256 bits) | segun la sesion (≤ 30 dias) | `/api/v1/auth`           | header `Cookie: sp_refresh=<valor>` |
-| `sp_2fa`     | desafio de 2FA del superadmin  | 300 s                       | `/api/v1/auth/login/2fa` | header `Cookie: sp_2fa=<valor>`     |
+| Cookie       | Contenido                      | `Max-Age`                                  | `Path` (en la API)       | Quien la manda a la API             |
+| ------------ | ------------------------------ | ------------------------------------------ | ------------------------ | ----------------------------------- |
+| `sp_access`  | JWT de acceso (HS256)          | 900 s (15 min)                             | `/`                      | `Authorization: Bearer <valor>`     |
+| `sp_refresh` | refresh token opaco (256 bits) | segun la sesion (≤ 30 dias)                | `/api/v1/auth`           | header `Cookie: sp_refresh=<valor>` |
+| `sp_2fa`     | desafio de 2FA del superadmin  | 300 s (`TWO_FACTOR_CHALLENGE_TTL_SECONDS`) | `/api/v1/auth/login/2fa` | header `Cookie: sp_2fa=<valor>`     |
 
 ### Lo que tiene que hacer el servidor de SmartProp
 
@@ -26,9 +26,35 @@ La API las fija con `Set-Cookie` en sus respuestas. Todas: `HttpOnly; Secure; Sa
    `Authorization: Bearer <sp_access>`. **No** reenviar ninguna cookie a esas rutas.
 4. Si la API responde **401** a una llamada autenticada: llamar a `POST /auth/refresh` mandando
    `Cookie: sp_refresh=<valor>`, volver a fijar las cookies nuevas y repetir la llamada **una** vez. Si el
-   refresh da 401, la sesion termino (o se detecto reutilizacion): borrar las cookies y llevar al login.
-   La respuesta 401 del refresh ya incluye `Set-Cookie` con `Max-Age=0` para `sp_access` y `sp_refresh`.
-5. `403 SUBSCRIPTION_BLOCKED` lleva a la pantalla de pago (el login con el tenant bloqueado **si** entra: el
+   refresh da 401 **con** `Set-Cookie` de borrado (`Max-Age=0` para `sp_access` y `sp_refresh`), la sesion
+   termino (o se detecto reutilizacion): borrar las cookies y llevar al login.
+   **Carrera de dos refresh simultaneos (M1):** si el refresh da 401 **sin ningun `Set-Cookie`**, otro pedido
+   del mismo navegador acaba de rotar el token (ventana de gracia, 10 s por defecto,
+   `REFRESH_REUSE_GRACE_SECONDS`). La sesion sigue viva: NO borrar las cookies ni llevar al login; releer las
+   cookies que dejo el pedido ganador y repetir la llamada una vez. Conviene serializar los refresh por
+   navegador en el servidor de SmartProp para que casi no ocurra.
+5. **IP real del visitante.** Detras del servidor de SmartProp todas las visitas llegan con la IP de ese
+   servidor, y los limites por IP (login, 2FA, recuperacion, invitacion, refresh) se agotarian para toda la
+   plataforma. En **cada** llamada a `/api/v1/auth/**` (y a `/api/v1/**` del panel y del admin) el servidor de
+   SmartProp agrega tres headers:
+
+   | Header            | Valor                                                                |
+   | ----------------- | -------------------------------------------------------------------- |
+   | `X-SP-Client-Ip`  | IP del visitante (v4 o v6, sin puerto)                               |
+   | `X-SP-Client-Ts`  | epoch en **segundos** (UTC)                                          |
+   | `X-SP-Client-Sig` | `hex(HMAC-SHA256(SMARTPROP_SERVER_SECRET, `${ip}\n${ts}`))` (64 hex) |
+
+   La API los acepta con ventana de +-60 s y comparacion en tiempo constante; si faltan, estan vencidos o no
+   validan, los **ignora sin error** y usa la IP de la conexion. `SMARTPROP_SERVER_SECRET` (>= 32 caracteres) es
+   una clave propia, distinta de las del JWT, del cifrado y de los sitios; rota con
+   `SMARTPROP_SERVER_SECRET_PREVIOUS` (la API verifica con las dos, firmar siempre con la vigente). La IP solo
+   alimenta la clave del rate limit (se guarda hasheada; nunca se loguea). Referencia de la firma:
+   `signClientIp` en `apps/api/src/shared/http/client-ip.ts`.
+
+6. Si la API responde **401** a `POST /auth/login/2fa` **con** `Set-Cookie: sp_2fa=...`, el codigo era
+   incorrecto: el desafio usado ya no sirve y esa cookie es el de reintento (volver a fijarla). Sin esa cookie
+   (con `Max-Age=0`) hay que volver a pedir la contraseña.
+7. `403 SUBSCRIPTION_BLOCKED` lleva a la pantalla de pago (el login con el tenant bloqueado **si** entra: el
    estado viaja en `session.tenant.status`).
 
 ## Endpoints (`/api/v1/auth`, sin `Authorization`)
@@ -47,37 +73,63 @@ Todas las respuestas usan el sobre `{ status, data, message? }` / `{ status, mes
 
 Errores relevantes: `401 UNAUTHORIZED` (credenciales / codigo / sesion invalidos: mensaje unico), `422
 VALIDATION_ERROR` (cuerpo, o token de invitacion / recuperacion no valido, vencido o ya usado), `429
-RATE_LIMITED` + `Retry-After` (bloqueo temporal del login: 10 intentos por email en 15 min), `409 CONFLICT`
-(email ya registrado al aceptar una invitacion).
+RATE_LIMITED` + `Retry-After` (bloqueo temporal del login: 10 intentos por email en 15 min; o bloqueo del 2FA),
+`409 CONFLICT` (email ya registrado al aceptar una invitacion).
+
+Contraseñas (aceptar invitacion y restablecer): **hasta 72 bytes en UTF-8** (no caracteres: una `ñ` ocupa 2 bytes
+y un emoji 4). Mas largas dan `422` sobre el campo `password`; bcrypt las truncaria en silencio. Un login con
+una contraseña de mas de 72 bytes da el `401` generico.
 
 ### Login de superadmin (L12)
 
 1. `POST /login` con contraseña correcta → `{ requiresTwoFactor: true }` y la cookie `sp_2fa`. **Todavia no hay sesion.**
 2. `POST /login/2fa` con `{ code }` y `Cookie: sp_2fa=...` → sesion (`mfa`), `redirectTo: "/admin"`.
-   Cada codigo sirve una sola vez; 5 intentos fallidos por usuario y ventana de 5 min.
+   - **Un desafio sirve para UN intento** (lleva un nonce que se consume). Con un codigo incorrecto la respuesta
+     es el `401` generico **mas** un `Set-Cookie: sp_2fa=<desafio nuevo>` para reintentar sin volver a escribir la
+     contraseña; repetir un desafio ya usado da `401` (y borra la cookie).
+   - Cada codigo sirve una sola vez, y el paso TOTP tiene que ser **mayor** que el ultimo aceptado
+     (`User.totpLastStep`): un codigo anterior al ultimo usado tampoco sirve, aunque este en la ventana de ±1 paso.
+   - Limites: 5 intentos por usuario y ventana de 5 min (`429`), y **10 fallos acumulados en 24 h** bloquean el
+     2FA del usuario **1 h** (`429` + `Retry-After`, aunque el codigo sea correcto). El 10.o fallo invalida el
+     desafio sin entregar otro: hay que volver a escribir la contraseña. Los exitos no reinician ese contador.
+   - Queda `AuditLog` (sin tenant, solo IDs y una razon tecnica, nunca el codigo ni la contraseña):
+     `auth.2fa_failed`, `auth.2fa_locked`, `auth.2fa_succeeded`, `auth.superadmin_login` y, antes del 2FA,
+     `auth.superadmin_login_failed` (contraseña incorrecta de la cuenta de superadmin).
 3. Los tokens del superadmin son de la superficie `admin` (`aud: "admin"`): no sirven en el panel, y los del
-   panel no sirven en `/api/v1/admin/**` (403).
+   panel no sirven en `/api/v1/admin/**` (403). La sesion de superadmin lleva la marca `mfaVerifiedAt` (la
+   escribe solo `login/2fa`, la heredan las rotaciones): `refresh` y `authenticate` la exigen.
 
 ## Usuarios (panel, `Authorization: Bearer`)
 
 | Ruta                              | Roles        | Cuerpo                                             | Respuesta `data`                             |
 | --------------------------------- | ------------ | -------------------------------------------------- | -------------------------------------------- |
 | `GET /users`                      | owner, admin | —                                                  | `UserDto[]`                                  |
-| `POST /users`                     | owner, admin | `InviteUserSchema`                                 | 201 `{ id, email, name, role, expiresAt }`   |
+| `POST /users`                     | owner, admin | `InviteUserSchema` (429 / 409: ver abajo)          | 201 `{ id, email, name, role, expiresAt }`   |
 | `PUT /users/:id`                  | owner, admin | `UpdateUserSchema`                                 | `UserDto`                                    |
 | `POST /users/:id/deactivate`      | owner, admin | —                                                  | `UserDto` (revoca todas sus sesiones)        |
 | `POST /tenant/transfer-ownership` | owner        | `{ userId, password }` (schema local; ver reporte) | `{ owner: UserDto, previousOwner: UserDto }` |
+
+Invitaciones (M7): cada `POST /users` consume cupo por inmobiliaria (30/h) y por usuario que invita (15/h)
+(`429 RATE_LIMITED` + `Retry-After`; `INVITE_RATE_LIMIT_TENANT_PER_HOUR` / `INVITE_RATE_LIMIT_USER_PER_HOUR`), y hay un
+tope de invitaciones pendientes por inmobiliaria (50; `MAX_PENDING_INVITATIONS`; `409 CONFLICT` al superarlo).
+Reinvitar al mismo email reemplaza a la anterior y no cuenta doble.
+
+Transferencia de titularidad (M3, B11): el titular actual se lee con `FOR UPDATE`, se degrada primero a `admin` y
+despues se promueve al destino (un indice unico parcial impide dos titulares). Dos transferencias simultaneas: una
+entra y la otra da `409`. El titular anterior **pierde todas sus sesiones** (debe volver a iniciar sesion, ya como
+`admin`) y ambas partes reciben un aviso por outbox.
 
 ## Email por outbox (punto de extension de otro hito)
 
 El outbox guarda solo IDs, asi que **el token en claro nunca esta en el outbox**. Los handlers de email
 (`type: "email"`) deben llamar a los servicios de este modulo para generarlo justo antes de enviar:
 
-| `payload.template` | Payload            | Que debe hacer el handler                                                                             |
-| ------------------ | ------------------ | ----------------------------------------------------------------------------------------------------- |
-| `user_invitation`  | `{ invitationId }` | `credentials.issueInvitationToken({ tenantId, invitationId })` → arma el enlace con el `token`        |
-| `password_reset`   | `{ userId }`       | `credentials.issuePasswordResetToken({ tenantId, userId })` → enlace con el `token` (vence en 30 min) |
-| `password_changed` | `{ userId }`       | solo avisa que la contraseña cambio (sin enlace)                                                      |
+| `payload.template`      | Payload            | Que debe hacer el handler                                                                               |
+| ----------------------- | ------------------ | ------------------------------------------------------------------------------------------------------- |
+| `user_invitation`       | `{ invitationId }` | `credentials.issueInvitationToken({ tenantId, invitationId })` → arma el enlace con el `token`          |
+| `password_reset`        | `{ userId }`       | `credentials.issuePasswordResetToken({ tenantId, userId })` → enlace con el `token` (vence en 30 min)   |
+| `password_changed`      | `{ userId }`       | solo avisa que la contraseña cambio (sin enlace)                                                        |
+| `ownership_transferred` | `{ kind, userId }` | avisa a `userId` que la titularidad se transfirio; `kind` = `previous_owner` o `new_owner` (sin enlace) |
 
 `tenantId` sale de `job.tenantId`. Si el servicio devuelve `null` (invitacion usada / vencida, usuario inactivo)
 el handler no envia nada.
@@ -86,7 +138,17 @@ el handler no envia nada.
 
 - Antes de conocer el tenant solo se usan `auth_lookup_user_by_email`, `auth_lookup_refresh_token`,
   `auth_lookup_invitation` y `auth_lookup_password_reset`; despues, todo corre con `SET LOCAL app.tenant_id` y RLS.
-- Refresh rotativo: cada uso emite uno nuevo y revoca el anterior; reutilizar uno ya rotado revoca **toda la sesion**.
+- Refresh rotativo: cada uso emite uno nuevo y revoca el anterior; reutilizar uno ya rotado revoca **toda la sesion**,
+  salvo dentro de la ventana de gracia (10 s) tras la rotacion, donde se responde `401` sin revocar ni borrar cookies
+  (carrera de dos pedidos simultaneos del mismo navegador).
+- Los limites por IP usan la IP firmada por el servidor de SmartProp (`X-SP-Client-*`) cuando es valida; si no,
+  la de la conexion. `TRUST_PROXY_HOPS` >= 1 es obligatorio en produccion.
+- Hashing: como mucho `PASSWORD_HASH_CONCURRENCY` (4) operaciones bcrypt a la vez por proceso; el hash ficticio del
+  login se calcula al arrancar (antes de escuchar). `forgot` hace trabajo equivalente para cuentas inexistentes y
+  rellena la respuesta hasta el p99 observado (piso 300 ms, techo 2 s).
+- **Riesgo aceptado (M6, bloqueo dirigido):** el bloqueo por email del login (10 intentos / 15 min) permite que un
+  tercero mantenga bloqueada una cuenta ajena enviando intentos con su email. Se acepta en el MVP-A a cambio de
+  frenar la fuerza bruta; la mitigacion (bloqueo por par IP+email o desafio CAPTCHA tras N fallos) queda fuera de esta tarea.
 - El `sid` del access token es la familia del refresh: revocar la sesion, desactivar al usuario o cambiar la
   contraseña invalida los access tokens ya emitidos en el siguiente request.
 - Contraseñas con bcrypt (costo 12). TOTP RFC 6238 (SHA-1, 6 digitos, 30 s, ±1 paso). El secreto TOTP se

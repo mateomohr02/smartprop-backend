@@ -5,7 +5,11 @@ import { EnvError, loadEnv, requireSecurityEnv, type Env, type SecurityEnv } fro
 import { initModels } from "./db/models/index.js";
 import { createSequelize } from "./db/sequelize.js";
 import { SystemClock } from "./shared/clock/index.js";
-import { createAesGcmCipher } from "./shared/crypto/index.js";
+import {
+  configurePasswordHashing,
+  createAesGcmCipher,
+  warmUpPasswordHashing,
+} from "./shared/crypto/index.js";
 import { createErrorLogService } from "./shared/errorlog/index.js";
 import { createChallengeService, createJwtService } from "./shared/jwt/index.js";
 import { createRateLimiter } from "./shared/ratelimit/index.js";
@@ -59,7 +63,7 @@ function main(): void {
       }),
       challenge: createChallengeService({
         secrets: secrets.jwtAccessSecrets,
-        ttlSeconds: 300,
+        ttlSeconds: env.TWO_FACTOR_CHALLENGE_TTL_SECONDS,
         clock,
       }),
       cipher: createAesGcmCipher(secrets.encryptionKeys),
@@ -70,25 +74,39 @@ function main(): void {
         refreshTtlDays: env.REFRESH_TTL_DAYS,
         accessTtlSeconds: env.JWT_ACCESS_TTL_SECONDS,
         invitationTtlDays: env.INVITATION_TTL_DAYS,
+        refreshReuseGraceSeconds: env.REFRESH_REUSE_GRACE_SECONDS,
+        invitePerTenantPerHour: env.INVITE_RATE_LIMIT_TENANT_PER_HOUR,
+        invitePerUserPerHour: env.INVITE_RATE_LIMIT_USER_PER_HOUR,
+        maxPendingInvitations: env.MAX_PENDING_INVITATIONS,
       },
       invitationTtlDays: env.INVITATION_TTL_DAYS,
       siteSignatureToleranceSeconds: env.SITE_SIGNATURE_TOLERANCE_SECONDS,
+      smartpropServerSecrets: secrets.smartpropServerSecrets,
     },
   });
-  const server = app.listen(env.PORT, () => {
-    logger.info({ port: env.PORT }, "api listening");
-  });
-
-  const shutdown = (): void => {
-    server.close(() => {
-      sequelize.close().then(
-        () => process.exit(0),
-        () => process.exit(1),
-      );
+  const listen = (): void => {
+    const server = app.listen(env.PORT, () => {
+      logger.info({ port: env.PORT }, "api listening");
     });
+    const shutdown = (): void => {
+      server.close(() => {
+        sequelize.close().then(
+          () => process.exit(0),
+          () => process.exit(1),
+        );
+      });
+    };
+    process.on("SIGTERM", shutdown);
+    process.on("SIGINT", shutdown);
   };
-  process.on("SIGTERM", shutdown);
-  process.on("SIGINT", shutdown);
+
+  // M4 · bcrypt: tope de hashes simultaneos y hash ficticio calculado ANTES de recibir trafico (si no, el
+  // primer login con un email inexistente pagaria el calculo y delataria la cuenta por tiempo).
+  configurePasswordHashing({ maxConcurrency: env.PASSWORD_HASH_CONCURRENCY });
+  warmUpPasswordHashing().then(listen, (error: unknown) => {
+    logger.error({ errorName: error instanceof Error ? error.name : "unknown" }, "warm-up failed");
+    process.exit(1);
+  });
 }
 
 main();

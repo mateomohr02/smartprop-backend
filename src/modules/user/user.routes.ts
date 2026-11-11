@@ -7,12 +7,13 @@ import type { RouteRegistry } from "../../shared/http/route-registry.js";
 import { sendResponse } from "../../shared/http/sendResponse.js";
 import { catchAsync } from "../../shared/utils/catchAsync.js";
 import { TransferOwnershipSchema, type TransferOwnershipInput } from "./user.schemas.js";
-import { createUserService } from "./user.service.js";
+import { createUserService, type InvitationLimits } from "./user.service.js";
 
 export interface UserModuleDeps {
   clock: Clock;
   invitationTtlDays: number;
   limiter: RateLimiter;
+  invitationLimits?: InvitationLimits;
 }
 
 const USER_RESOURCE = { param: "id", model: "User" } as const;

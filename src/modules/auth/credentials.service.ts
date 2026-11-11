@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import type { Logger } from "pino";
 import { Op, type Sequelize } from "sequelize";
@@ -7,15 +8,37 @@ import { TenantModel } from "../../db/models/tenant.model.js";
 import { UserModel } from "../../db/models/user.model.js";
 import { createLookups, type Lookups } from "../../db/lookups/index.js";
 import type { Clock } from "../../shared/clock/index.js";
-import { generateOpaqueToken, hashPassword, hashToken } from "../../shared/crypto/index.js";
+import {
+  exceedsPasswordBytes,
+  generateOpaqueToken,
+  hashPassword,
+  hashToken,
+  PASSWORD_MAX_BYTES,
+} from "../../shared/crypto/index.js";
 import { CodedError, validationError } from "../../shared/http/errors.js";
 import { enqueue } from "../../shared/outbox/index.js";
 import { withTenantContext } from "../../shared/tenancy/index.js";
 import { writeAudit } from "./audit.js";
 import type { AuthConfig } from "./auth.config.js";
+import { createDurationPadding } from "./duration-padding.js";
 import { revokeAllSessions } from "./session.repository.js";
 
 const FIVE_MINUTES_MS = 5 * 60 * 1000;
+
+/**
+ * B1 · bcrypt ignora todo lo que pasa de 72 bytes: se rechaza (422) en vez de truncar en silencio. Mide
+ * BYTES de UTF-8, no caracteres (un caracter acentuado o un emoji ocupan 2 a 4).
+ */
+function assertPasswordBytes(password: string): void {
+  if (exceedsPasswordBytes(password)) {
+    throw validationError([
+      {
+        field: "password",
+        message: `La contraseña no puede superar ${PASSWORD_MAX_BYTES} bytes (los caracteres con acento o los emojis ocupan mas de uno)`,
+      },
+    ]);
+  }
+}
 
 /** Token de invitacion o de recuperacion no valido, vencido o ya usado: el mismo error en los tres casos. */
 const invalidLink = (): CodedError =>
@@ -60,10 +83,15 @@ export interface CredentialsService {
 export function createCredentialsService(deps: CredentialsServiceDeps): CredentialsService {
   const { sequelize, clock, config } = deps;
   const lookups = deps.lookups ?? createLookups(sequelize);
+  const forgotDurations = createDurationPadding({
+    floorMs: config.forgotMinDurationMs,
+    ceilingMs: config.forgotMaxDurationMs,
+  });
 
   return {
     // ------------------------------------------------------------ aceptar invitacion
     async acceptInvitation({ token, password }) {
+      assertPasswordBytes(password);
       const found = await lookups.invitation(hashToken(token));
       const now = clock.now();
       if (!found || found.acceptedAt || found.expiresAt.getTime() <= now.getTime()) {
@@ -113,7 +141,7 @@ export function createCredentialsService(deps: CredentialsServiceDeps): Credenti
 
     // ------------------------------------------------------------ recuperar contrasena (T8)
     async requestPasswordReset({ email }) {
-      const started = Date.now();
+      const started = performance.now();
       try {
         const found = await lookups.userByEmail(email);
         // Solo usuarios de un tenant (el token lleva `tenantId`); el superadmin no se recupera por aca.
@@ -131,6 +159,16 @@ export function createCredentialsService(deps: CredentialsServiceDeps): Credenti
               clock,
             );
           });
+        } else {
+          // B7 · cuenta inexistente (o sin recuperacion): trabajo EQUIVALENTE en vez de solo esperar. Misma
+          // busqueda, misma transaccion con contexto de tenant y una consulta; sin filas ni efectos.
+          const decoyTenantId = randomUUID();
+          await withTenantContext(sequelize, decoyTenantId, async () => {
+            await UserModel.findOne({
+              where: { id: randomUUID(), tenantId: decoyTenantId },
+              attributes: ["id"],
+            });
+          });
         }
       } catch (error) {
         // Un fallo no puede distinguir a una cuenta existente de una inexistente: se registra el tipo
@@ -140,12 +178,16 @@ export function createCredentialsService(deps: CredentialsServiceDeps): Credenti
           "password reset request failed",
         );
       }
-      // Tiempo parejo: la respuesta tarda lo mismo exista o no la cuenta.
-      const remaining = config.forgotMinDurationMs - (Date.now() - started);
+      // Tiempo parejo: el trabajo real y el equivalente se miden juntos y la respuesta se rellena hasta el
+      // p99 observado (con piso `forgotMinDurationMs` y techo `forgotMaxDurationMs`), exista o no la cuenta.
+      const elapsed = performance.now() - started;
+      forgotDurations.record(elapsed);
+      const remaining = forgotDurations.target() - elapsed;
       if (remaining > 0) await delay(remaining);
     },
 
     async resetPassword({ token, password }) {
+      assertPasswordBytes(password);
       const found = await lookups.passwordReset(hashToken(token));
       const now = clock.now();
       if (!found || found.usedAt || found.expiresAt.getTime() <= now.getTime()) {

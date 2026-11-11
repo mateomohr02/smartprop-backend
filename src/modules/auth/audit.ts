@@ -3,8 +3,9 @@ import { requireContext } from "../../shared/tenancy/index.js";
 
 /**
  * Registro de auditoria de acciones sensibles. SIN datos personales: solo ids, la accion y, si hace
- * falta, valores tecnicos (el rol). El `tenantId` sale del contexto (nulo en el del superadmin, que la
- * politica `null_insert` permite insertar).
+ * falta, valores tecnicos (el rol, el resultado). Nunca un codigo TOTP, una contrasena ni un token. El
+ * `tenantId` sale del contexto (nulo en el del superadmin y en el de `system`, que la politica
+ * `null_insert` permite insertar).
  */
 export async function writeAudit(input: {
   userId: string | null;
@@ -25,6 +26,7 @@ export async function writeAudit(input: {
       before: input.before ?? null,
       after: input.after ?? null,
     },
-    { transaction: context.transaction },
+    // Sin RETURNING: el contexto `system` (auditoria previa al 2FA) puede insertar filas sin tenant pero no leerlas.
+    { transaction: context.transaction, returning: false },
   );
 }

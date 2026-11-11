@@ -1,5 +1,5 @@
 import type { LoginResponse, SessionDto } from "@smartprop/shared";
-import type { Sequelize } from "sequelize";
+import { Op, type Sequelize } from "sequelize";
 import { LoginRateLimitModel } from "../../db/models/login-rate-limit.model.js";
 import { RefreshTokenModel } from "../../db/models/refresh-token.model.js";
 import { TenantModel } from "../../db/models/tenant.model.js";
@@ -24,7 +24,11 @@ import {
   type RateLimiter,
 } from "../../shared/ratelimit/index.js";
 import {
+  advanceTotpStep,
+  markSessionMfa,
+  readSessionMfa,
   withSuperadminContext,
+  withSystemContext,
   withTenantContext,
   type TenancyContext,
 } from "../../shared/tenancy/index.js";
@@ -45,6 +49,30 @@ const DAY_MS = 86_400_000;
 /** El mismo error ante credenciales invalidas, usuario inexistente, inactivo o codigo incorrecto (T7, SEC-14). */
 export const invalidCredentials = (): CodedError =>
   new CodedError("Credenciales invalidas", 401, "UNAUTHORIZED");
+
+/**
+ * Codigo TOTP incorrecto: mismo 401 generico, pero el desafio usado ya no sirve (un solo uso por intento)
+ * y se entrega UNO NUEVO para reintentar sin volver a escribir la contrasena. El controlador lo manda en
+ * `Set-Cookie`. El cuerpo es identico al de cualquier otro 401.
+ */
+export class TwoFactorRetryError extends CodedError {
+  constructor(readonly nextChallenge: { value: string; maxAgeSeconds: number }) {
+    super("Credenciales invalidas", 401, "UNAUTHORIZED");
+    this.name = "TwoFactorRetryError";
+  }
+}
+
+/**
+ * Un refresh ya rotado se presento de nuevo dentro de la ventana de gracia: carrera legitima (dos pedidos
+ * simultaneos del mismo navegador). 401 SIN revocar la sesion y SIN borrar las cookies: la rotacion que
+ * gano ya dejo las nuevas en el navegador.
+ */
+export class RefreshRaceError extends CodedError {
+  constructor() {
+    super("No autenticado", 401, "UNAUTHORIZED");
+    this.name = "RefreshRaceError";
+  }
+}
 
 export interface AuthServiceDeps {
   sequelize: Sequelize;
@@ -133,25 +161,88 @@ export function createAuthService(deps: AuthServiceDeps): AuthService {
   const tenantAllowsLogin = (tenant: TenantModel | null): tenant is TenantModel =>
     tenant !== null && tenant.status !== "purged";
 
-  /** Marca un paso TOTP como usado. `false` si ya lo estaba (reutilizacion del mismo codigo). */
-  async function claimTotpStep(userId: string, step: number): Promise<boolean> {
-    const keyHash = hashRateLimitKey(deps.rateLimitSalt, SCOPES.totpUsed, `${userId}:${step}`);
+  const isUniqueViolation = (error: unknown): boolean =>
+    (error as { name?: string }).name === "SequelizeUniqueConstraintError";
+
+  /**
+   * Consume el nonce de un desafio de 2FA: `false` si ya se uso (desafio repetido). Va FUERA de cualquier
+   * transaccion de contexto, asi que se confirma aunque el intento termine mal. La ventana es el
+   * vencimiento del desafio: el worker de limpieza (retencion 24 h) lo conserva mas de lo que hace falta.
+   */
+  async function claimChallengeNonce(nonce: string, expiresAtSeconds: number): Promise<boolean> {
+    const keyHash = hashRateLimitKey(deps.rateLimitSalt, SCOPES.twoFactorNonce, nonce);
     const now = clock.now();
     try {
-      // Unica por (keyHash, windowStart): la segunda insercion del mismo paso choca. La ventana es el
-      // propio paso (30 s), asi el worker de limpieza (retencion 24 h) la conserva mas que sobra.
       await LoginRateLimitModel.create({
         keyHash,
-        windowStart: new Date(step * 30_000),
+        windowStart: new Date(expiresAtSeconds * 1000),
         attempts: 1,
         createdAt: now,
         updatedAt: now,
       });
       return true;
     } catch (error) {
-      if ((error as { name?: string }).name === "SequelizeUniqueConstraintError") return false;
+      if (isUniqueViolation(error)) return false;
       throw error;
     }
+  }
+
+  const lockKeyHash = (userId: string): string =>
+    hashRateLimitKey(deps.rateLimitSalt, SCOPES.twoFactorLock, userId);
+
+  /** Segundos que faltan para que termine el bloqueo del 2FA del usuario; 0 si no esta bloqueado. */
+  async function twoFactorLockRemaining(userId: string): Promise<number> {
+    const now = clock.now().getTime();
+    const lock = await LoginRateLimitModel.findOne({
+      where: {
+        keyHash: lockKeyHash(userId),
+        windowStart: { [Op.gt]: new Date(now - config.twoFactorLockMs) },
+      },
+      order: [["windowStart", "DESC"]],
+    });
+    if (!lock) return 0;
+    return Math.max(
+      1,
+      Math.ceil((lock.windowStart.getTime() + config.twoFactorLockMs - now) / 1000),
+    );
+  }
+
+  async function placeTwoFactorLock(userId: string): Promise<void> {
+    const now = clock.now();
+    try {
+      await LoginRateLimitModel.create({
+        keyHash: lockKeyHash(userId),
+        windowStart: now,
+        attempts: 1,
+        createdAt: now,
+        updatedAt: now,
+      });
+    } catch (error) {
+      if (!isUniqueViolation(error)) throw error;
+    }
+  }
+
+  /**
+   * Auditoria de un login de superadmin con contrasena incorrecta, previa al 2FA: se escribe con el
+   * contexto `system` (puede INSERTAR eventos globales; el superadmin todavia no esta autenticado). Para
+   * que el tiempo no delate ni cual es la cuenta del superadmin ni si el email existe, TODA contrasena
+   * incorrecta (cuenta existente o no) abre el mismo contexto; solo la del superadmin deja la fila.
+   */
+  async function afterFailedPassword(found: { id: string; role: string } | null): Promise<void> {
+    await withSystemContext(sequelize, async () => {
+      if (found?.role === "superadmin") {
+        await writeAudit({
+          userId: found.id,
+          entity: "User",
+          entityId: found.id,
+          action: "auth.superadmin_login_failed",
+          after: { reason: "invalid_password" },
+        });
+      } else {
+        // `system` puede listar Tenant (D20): una consulta minima, de costo parecido al INSERT de arriba.
+        await TenantModel.findOne({ attributes: ["id"] });
+      }
+    });
   }
 
   return {
@@ -162,7 +253,10 @@ export function createAuthService(deps: AuthServiceDeps): AuthService {
       // Con email inexistente se compara igual contra un hash ficticio del mismo costo: tiempo parejo.
       const hash = found?.passwordHash ?? (await getDummyPasswordHash(config.bcryptCost));
       const passwordOk = await verifyPassword(password, hash);
-      if (!found || !passwordOk) throw invalidCredentials();
+      if (!found || !passwordOk) {
+        await afterFailedPassword(found);
+        throw invalidCredentials();
+      }
 
       if (found.requiresTotp || found.role === "superadmin") {
         // Contrasena correcta de un superadmin: todavia NO hay sesion ni tokens, solo un desafio.
@@ -194,8 +288,18 @@ export function createAuthService(deps: AuthServiceDeps): AuthService {
 
     // ---------------------------------------------------------------- 2FA del superadmin
     async verifyTwoFactor({ challenge: challengeValue, code }) {
-      const userId = challengeValue ? challenge.verify(challengeValue) : null;
-      if (!userId) throw invalidCredentials();
+      const verified = challengeValue ? challenge.verify(challengeValue) : null;
+      if (!verified) throw invalidCredentials();
+      const { userId, nonce, expiresAt } = verified;
+
+      // M2 · bloqueo vigente (10 fallos acumulados en 24 h): ni se mira el codigo. El desafio no se
+      // consume; ademas ya no hay forma de obtener otro sin volver a escribir la contrasena.
+      const lockedFor = await twoFactorLockRemaining(userId);
+      if (lockedFor > 0) throw new RateLimitedError(lockedFor);
+
+      // M2 · un desafio sirve para UN intento. Quien repita uno ya usado no quema los intentos del
+      // superadmin (el rate limit de abajo) ni prueba codigos en paralelo con una cookie copiada.
+      if (!(await claimChallengeNonce(nonce, expiresAt))) throw invalidCredentials();
 
       // Intentos de codigo limitados por usuario, antes de mirar el codigo.
       const attempt = await limiter.consume({
@@ -207,32 +311,86 @@ export function createAuthService(deps: AuthServiceDeps): AuthService {
       if (!attempt.allowed) throw new RateLimitedError(attempt.retryAfter);
 
       const principal: Principal = { userId, tenantId: null };
+      type Outcome =
+        | { kind: "ok"; issued: IssuedSession }
+        | { kind: "invalid" }
+        | { kind: "wrong"; locked: boolean };
       // `app.role = 'superadmin'` y `app.user_id` se fijan aca porque la firma del desafio es valida y
-      // la contrasena ya se verifico; el codigo TOTP se comprueba DENTRO, antes de emitir nada.
-      const result = await withSuperadminContext(
+      // la contrasena ya se verifico; el codigo TOTP se comprueba DENTRO, antes de emitir nada. Todos
+      // los desenlaces RETORNAN (no lanzan): la auditoria y los contadores se confirman siempre.
+      const outcome = await withSuperadminContext(
         sequelize,
-        async (): Promise<ContextResult<IssuedSession | null>> => {
+        async (): Promise<Outcome> => {
           const user = await UserModel.findOne({ where: { id: userId } });
           if (user?.role !== "superadmin" || !user.isActive || !user.totpSecretEnc) {
-            return { value: null };
+            return { kind: "invalid" };
           }
           const secret = decodeBase32(cipher.decrypt(user.totpSecretEnc, totpAad(user.id)));
           const step = matchTotp(secret, code, clock.now().getTime(), config.totpWindow);
-          if (step === null) return { value: null };
-          // El mismo codigo no sirve dos veces (ni dentro de su ventana de validez).
-          if (!(await claimTotpStep(user.id, step))) return { value: null };
+          // B4 · el paso debe ser MAYOR que el ultimo usado: un codigo ya usado (o anterior al ultimo)
+          // no sirve ni dentro de su ventana de validez. Compare-and-set atomico en la base.
+          const accepted = step !== null && (await advanceTotpStep(sequelize, user.id, step));
 
-          const refresh = await insertRefreshToken(principal, {
-            expiresAt: new Date(clock.now().getTime() + config.refreshTtlDays * DAY_MS),
+          if (accepted) {
+            const now = clock.now();
+            const refresh = await insertRefreshToken(principal, {
+              expiresAt: new Date(now.getTime() + config.refreshTtlDays * DAY_MS),
+            });
+            // B3 · la sesion nace con la marca de 2FA; la rotacion la hereda y `authenticate` la exige.
+            await markSessionMfa(sequelize, refresh.id, now);
+            await writeAudit({
+              userId: user.id,
+              entity: "User",
+              entityId: user.id,
+              action: "auth.2fa_succeeded",
+            });
+            await writeAudit({
+              userId: user.id,
+              entity: "User",
+              entityId: user.id,
+              action: "auth.superadmin_login",
+              after: { mfa: true },
+            });
+            await limiter.reset(SCOPES.loginEmail, normalizeEmailKey(user.emailNorm));
+            return { kind: "ok", issued: buildIssued(user, null, refresh) };
+          }
+
+          // Codigo incorrecto, vencido, o ya usado. Solo IDs y una razon tecnica; nunca el codigo.
+          await writeAudit({
+            userId: user.id,
+            entity: "User",
+            entityId: user.id,
+            action: "auth.2fa_failed",
+            after: { reason: step === null ? "invalid_code" : "code_reused" },
           });
-          await limiter.reset(SCOPES.loginEmail, normalizeEmailKey(user.emailNorm));
-          return { value: buildIssued(user, null, refresh) };
+          const failures = await limiter.consume({
+            scope: SCOPES.twoFactorFailures,
+            value: user.id,
+            limit: config.twoFactorDailyMaxFailures,
+            windowMs: config.twoFactorDailyWindowMs,
+          });
+          const locked = !failures.allowed || failures.remaining === 0;
+          if (locked) {
+            await placeTwoFactorLock(user.id);
+            await writeAudit({
+              userId: user.id,
+              entity: "User",
+              entityId: user.id,
+              action: "auth.2fa_locked",
+            });
+          }
+          return { kind: "wrong", locked };
         },
         { userId },
       );
-      if (!result.value) throw invalidCredentials();
+      if (outcome.kind === "invalid") throw invalidCredentials();
+      if (outcome.kind === "wrong") {
+        // Bloqueado: se invalida el desafio (no se entrega otro) y hay que volver a escribir la contrasena.
+        if (outcome.locked) throw invalidCredentials();
+        throw new TwoFactorRetryError(challenge.issue(userId));
+      }
       await limiter.reset(SCOPES.twoFactorUser, userId);
-      return result.value;
+      return outcome.issued;
     },
 
     // ---------------------------------------------------------------- refresh rotativo (SEC-05)
@@ -242,7 +400,8 @@ export function createAuthService(deps: AuthServiceDeps): AuthService {
       if (!found) throw unauthorized();
 
       const principal: Principal = { userId: found.userId, tenantId: found.tenantId };
-      type Outcome = { kind: "ok"; issued: IssuedSession } | { kind: "rejected" };
+      type Outcome =
+        { kind: "ok"; issued: IssuedSession } | { kind: "rejected" } | { kind: "race" };
 
       const outcome = await inPrincipalContext(principal, async (): Promise<Outcome> => {
         const now = clock.now();
@@ -254,6 +413,14 @@ export function createAuthService(deps: AuthServiceDeps): AuthService {
         if (!row) return { kind: "rejected" };
 
         if (row.revokedAt) {
+          // M1 · ventana de gracia: el token se roto hace instantes (tiene `replacedBy`) y alguien lo
+          // presenta otra vez. Es la carrera de dos pedidos simultaneos del mismo navegador, no un robo:
+          // 401 sin tocar la familia. Un token revocado por logout o por reutilizacion no tiene
+          // `replacedBy` y nunca entra aca.
+          const graceMs = config.refreshReuseGraceSeconds * 1000;
+          if (row.replacedBy && now.getTime() - row.revokedAt.getTime() < graceMs) {
+            return { kind: "race" };
+          }
           // Un token ya rotado (o revocado) se presento otra vez: alguien lo copio. Se revoca TODA la
           // sesion, asi quien tenga el token nuevo tambien pierde el acceso. Este cambio se confirma.
           const revoked = await revokeFamily(principal, row.familyId, now);
@@ -287,6 +454,13 @@ export function createAuthService(deps: AuthServiceDeps): AuthService {
           if (!tenantAllowsLogin(tenant)) return { kind: "rejected" };
         }
 
+        // B3 · la marca de 2FA de un superadmin NO se regenera aca: la escribe unicamente `verifyTwoFactor`,
+        // tras validar el codigo, y cada rotacion la hereda. Una sesion de superadmin sin ella (fila
+        // anomala) no se renueva.
+        const mfaVerifiedAt =
+          principal.tenantId === null ? await readSessionMfa(sequelize, row.id) : null;
+        if (principal.tenantId === null && !mfaVerifiedAt) return { kind: "rejected" };
+
         // Rotacion: el nuevo conserva la familia y el vencimiento ABSOLUTO de la sesion (no se alarga
         // sin limite); el anterior queda revocado y apunta al nuevo.
         const next = await insertRefreshToken(principal, {
@@ -296,12 +470,11 @@ export function createAuthService(deps: AuthServiceDeps): AuthService {
         row.revokedAt = now;
         row.replacedBy = next.id;
         await row.save();
-        // La marca de 2FA de un superadmin no se regenera aca: el unico lugar que crea el primer token
-        // de una sesion de superadmin es `verifyTwoFactor`, tras validar el codigo. Esta sesion ya la
-        // tiene; `buildIssued` la repite en el nuevo access token.
+        if (mfaVerifiedAt) await markSessionMfa(sequelize, next.id, mfaVerifiedAt);
         return { kind: "ok", issued: buildIssued(user, tenant, next) };
       });
 
+      if (outcome.kind === "race") throw new RefreshRaceError();
       if (outcome.kind === "rejected") throw unauthorized();
       return outcome.issued;
     },

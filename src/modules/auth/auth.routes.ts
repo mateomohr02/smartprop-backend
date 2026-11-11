@@ -48,7 +48,12 @@ export interface AuthModule {
  * `auth.service` y `credentials.service`); apenas se conoce, todo sigue bajo `SET LOCAL app.tenant_id` y RLS.
  */
 export function registerAuthRoutes(registry: RouteRegistry, deps: AuthModuleDeps): AuthModule {
-  const config = resolveAuthConfig(deps.config);
+  // La vida del desafio la fija el servicio que lo firma (configurable por entorno): la configuracion del
+  // modulo la toma de ahi, asi cookie, firma y config nunca discrepan.
+  const config = resolveAuthConfig({
+    ...deps.config,
+    challengeTtlSeconds: deps.challenge.ttlSeconds,
+  });
   const auth = createAuthService({ ...deps, config });
   const credentials = createCredentialsService({
     sequelize: deps.sequelize,

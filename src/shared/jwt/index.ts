@@ -10,4 +10,5 @@ export {
   createChallengeService,
   type ChallengeService,
   type ChallengeServiceOptions,
+  type VerifiedChallenge,
 } from "./challenge.js";
