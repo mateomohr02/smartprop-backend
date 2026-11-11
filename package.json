@@ -13,6 +13,8 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:integration": "vitest run --config vitest.integration.config.ts",
+    "test:isolation": "vitest run --config vitest.isolation.config.ts",
+    "db:bootstrap": "tsx src/db/bootstrap.ts",
     "db:migrate": "tsx src/db/migrate.ts up",
     "db:migrate:undo": "tsx src/db/migrate.ts down",
     "db:migrate:undo:all": "tsx src/db/migrate.ts down --all"

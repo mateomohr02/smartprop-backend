@@ -15,6 +15,8 @@ export class InvitationModel extends Model<
   declare id: CreationOptional<string>;
   declare tenantId: string;
   declare emailNorm: string;
+  /** Nombre de la persona invitada (1 a 120 caracteres). */
+  declare name: string;
   declare role: AssignableRole;
   declare tokenHash: string;
   declare expiresAt: Date;
@@ -28,6 +30,7 @@ export class InvitationModel extends Model<
         id: { type: DataTypes.UUID, primaryKey: true, defaultValue: DataTypes.UUIDV4 },
         tenantId: { type: DataTypes.UUID, allowNull: false },
         emailNorm: { type: DataTypes.TEXT, allowNull: false },
+        name: { type: DataTypes.TEXT, allowNull: false },
         role: { type: DataTypes.TEXT, allowNull: false },
         tokenHash: { type: DataTypes.TEXT, allowNull: false },
         expiresAt: { type: DataTypes.DATE, allowNull: false },

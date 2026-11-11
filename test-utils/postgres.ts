@@ -1,6 +1,9 @@
+import { randomBytes } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { PostgreSqlContainer, type StartedPostgreSqlContainer } from "@testcontainers/postgresql";
 import { Client } from "pg";
+import { bootstrapRoles, type RolePasswords } from "../src/db/roles.js";
+import { connectSequelize, migrateUp } from "./migrations.js";
 
 /** Misma imagen que `docker-compose.test.yml` y que produccion (Railway). */
 export const POSTGRES_IMAGE = "postgres:16";
@@ -10,33 +13,60 @@ const EXTENSIONS_SQL = fileURLToPath(
   new URL("../../../infra/postgres/init/01-extensions.sql", import.meta.url),
 );
 
+export type TestRole = "superuser" | "migrator" | "app" | "readonly";
+
+export interface StartPostgresOptions {
+  /** Aplica las migraciones como `migrator` al arrancar (por defecto, si). */
+  migrate?: boolean;
+}
+
 export interface TestPostgres {
-  /** URI de conexion como superusuario de la base de pruebas. */
+  /** URI del superusuario del contenedor: SOLO para el bootstrap y la limpieza. Nunca para aserciones. */
   readonly connectionUri: string;
-  /**
-   * Abre un cliente nuevo ya conectado; el que llama lo cierra con `client.end()`.
-   * TODO(M1-03): aceptar un rol (`app`, `migrator`, `readonly`) cuando existan los roles de DB,
-   * para que la integracion y la suite de aislamiento corran con RLS activo (rol `app`).
-   */
-  connect(): Promise<Client>;
+  /** URI del rol `app` (RLS activo): la que usan las pruebas de integracion y de aislamiento. */
+  readonly appUri: string;
+  /** URI del rol `migrator` (dueño de las tablas, BYPASSRLS): migraciones y siembra de datos. */
+  readonly migratorUri: string;
+  /** URI del rol `readonly`. */
+  readonly readonlyUri: string;
+  /** Claves aleatorias de los roles de esta corrida (para repetir el bootstrap en pruebas). */
+  readonly rolePasswords: RolePasswords;
+  /** Abre un cliente nuevo (por defecto como `app`) ya conectado; el que llama lo cierra con `end()`. */
+  connect(role?: TestRole): Promise<Client>;
   /** Detiene y elimina el contenedor. Es idempotente. */
   stop(): Promise<void>;
 }
 
+function uriFor(baseUri: string, user: string, password: string): string {
+  const url = new URL(baseUri);
+  url.username = user;
+  url.password = password;
+  return url.toString();
+}
+
+/** Claves de prueba, distintas en cada corrida: no hay secretos en el repo. */
+function randomPasswords(): RolePasswords {
+  const make = (): string => randomBytes(18).toString("hex");
+  return { migrator: make(), app: make(), readonly: make() };
+}
+
 /**
- * Levanta un Postgres 16 real y efimero (Testcontainers) con `unaccent` y `pg_trgm`.
+ * Levanta un Postgres 16 real y efimero (Testcontainers) con `unaccent` y `pg_trgm`, crea los roles
+ * (`bootstrapRoles`, como superusuario) y aplica las migraciones como `migrator`.
  *
  * - Datos en tmpfs: rapido y sin residuos.
  * - Ryuk (de Testcontainers) elimina el contenedor aunque el proceso muera sin llamar a `stop()`.
  * - El primer uso descarga la imagen: por eso el timeout de arranque es generoso. Los hooks de
  *   `beforeAll` que llaman a esta funcion deben tener un `hookTimeout` acorde (ver la config).
  *
+ * Las aserciones de aislamiento se hacen SIEMPRE como `app` (`appUri` / `connect()`).
+ *
  * Uso tipico:
  *   let pg: TestPostgres;
  *   beforeAll(async () => { pg = await startPostgres(); });
  *   afterAll(async () => { await pg.stop(); });
  */
-export async function startPostgres(): Promise<TestPostgres> {
+export async function startPostgres(options: StartPostgresOptions = {}): Promise<TestPostgres> {
   const container: StartedPostgreSqlContainer = await new PostgreSqlContainer(POSTGRES_IMAGE)
     .withDatabase("smartprop_test")
     .withUsername("smartprop")
@@ -50,12 +80,26 @@ export async function startPostgres(): Promise<TestPostgres> {
     .start();
 
   const connectionUri = container.getConnectionUri();
+  const passwords = randomPasswords();
+  const appUri = uriFor(connectionUri, "app", passwords.app);
+  const migratorUri = uriFor(connectionUri, "migrator", passwords.migrator);
+  const readonlyUri = uriFor(connectionUri, "readonly", passwords.readonly);
   let stopped = false;
 
-  return {
+  const instance: TestPostgres = {
     connectionUri,
-    async connect() {
-      const client = new Client({ connectionString: connectionUri });
+    appUri,
+    migratorUri,
+    readonlyUri,
+    rolePasswords: passwords,
+    async connect(role = "app") {
+      const uri = {
+        superuser: connectionUri,
+        migrator: migratorUri,
+        app: appUri,
+        readonly: readonlyUri,
+      }[role];
+      const client = new Client({ connectionString: uri });
       await client.connect();
       return client;
     },
@@ -65,4 +109,25 @@ export async function startPostgres(): Promise<TestPostgres> {
       await container.stop({ remove: true, removeVolumes: true });
     },
   };
+
+  try {
+    const admin = await instance.connect("superuser");
+    try {
+      await bootstrapRoles(admin, passwords);
+    } finally {
+      await admin.end();
+    }
+    if (options.migrate ?? true) {
+      const sequelize = connectSequelize(migratorUri);
+      try {
+        await migrateUp(sequelize);
+      } finally {
+        await sequelize.close();
+      }
+    }
+  } catch (error) {
+    await instance.stop();
+    throw error;
+  }
+  return instance;
 }

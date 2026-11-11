@@ -52,6 +52,26 @@ export function loadEnv(source: Record<string, string | undefined> = process.env
   return parseOrThrow(EnvSchema, source);
 }
 
+const RolePassword = z.string().min(16, "debe tener al menos 16 caracteres");
+const BootstrapEnvSchema = z.object({
+  /** Superusuario: solo para crear los roles (una vez por base). */
+  BOOTSTRAP_DATABASE_URL: PostgresUrl,
+  MIGRATOR_DB_PASSWORD: RolePassword,
+  APP_DB_PASSWORD: RolePassword,
+  READONLY_DB_PASSWORD: RolePassword,
+  /** Limites del rol `app` (ms). */
+  APP_IDLE_IN_TX_TIMEOUT_MS: z.coerce.number().int().min(1).default(30_000),
+  APP_STATEMENT_TIMEOUT_MS: z.coerce.number().int().min(1).default(15_000),
+});
+export type BootstrapEnv = z.infer<typeof BootstrapEnvSchema>;
+
+/** Entorno del CLI `db:bootstrap` (roles de la base). */
+export function loadBootstrapEnv(
+  source: Record<string, string | undefined> = process.env,
+): BootstrapEnv {
+  return parseOrThrow(BootstrapEnvSchema, source);
+}
+
 const MigratorEnvSchema = z.object({ MIGRATOR_DATABASE_URL: PostgresUrl });
 export type MigratorEnv = z.infer<typeof MigratorEnvSchema>;
 

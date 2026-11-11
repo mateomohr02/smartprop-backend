@@ -1,4 +1,5 @@
 import type { Sequelize } from "sequelize";
+import { installTenantGuard } from "../tenant-guard.js";
 import { AuditLogModel } from "./audit-log.model.js";
 import { ErrorLogModel } from "./error-log.model.js";
 import { InvitationModel } from "./invitation.model.js";
@@ -21,7 +22,7 @@ export {
   UserModel,
 };
 
-/** Registra todos los modelos en la instancia de Sequelize. El guard del ORM y la RLS los agrega M1-03. */
+/** Registra todos los modelos en la instancia de Sequelize e instala el guard del ORM. */
 export function initModels(sequelize: Sequelize) {
   const models = {
     TenantModel,
@@ -35,6 +36,8 @@ export function initModels(sequelize: Sequelize) {
     OutboxJobModel,
   };
   for (const model of Object.values(models)) model.initModel(sequelize);
+  // Guard del ORM (D18, capa 3): falla cerrado si una consulta no lleva tenantId. Siempre activo.
+  installTenantGuard(Object.values(models));
   return models;
 }
 
