@@ -125,9 +125,11 @@ export function authenticate(options: AuthenticateOptions): RequestHandler {
             revokedAt: null,
             expiresAt: { [Op.gt]: clock.now() },
           },
-      attributes: ["id"],
+      attributes: ["id", [literal(`("mfaVerifiedAt" IS NOT NULL)`), "mfaVerified"]],
     });
-    if (!liveSession) {
+    // B3 · el superadmin necesita una sesion que paso el 2FA (la marca la escribe solo `login/2fa`). No basta
+    // con tener un refresh vivo ni con que el JWT diga `mfa`.
+    if (!liveSession || (isSuperadmin && liveSession.get("mfaVerified") !== true)) {
       next(unauthorized());
       return;
     }

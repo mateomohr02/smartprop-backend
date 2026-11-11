@@ -2,6 +2,7 @@ import type { UserRole } from "@smartprop/shared";
 import { Router, type Express, type Request, type RequestHandler } from "express";
 import type { z } from "zod";
 import { MODEL_REGISTRY } from "../../db/tenant-models.js";
+import type { ClientIpResolver } from "./client-ip.js";
 import type { RateLimiter } from "../ratelimit/rate-limiter.js";
 import { normalizeEmailKey } from "../ratelimit/rate-limiter.js";
 import { ipKey, rateLimit, type RateLimitKey } from "../ratelimit/rateLimit.middleware.js";
@@ -297,6 +298,11 @@ export interface MountContext {
   authenticateAdmin?: RequestHandler;
   rateLimiter?: RateLimiter;
   featureGate: FeatureGate;
+  /**
+   * IP firmada por el servidor de SmartProp (`X-SP-Client-*`). SOLO se usa en las superficies que llama ese
+   * servidor (`auth`, `panel`, `admin`); `public` y `webhook` siguen con `req.ip`.
+   */
+  clientIp?: ClientIpResolver;
 }
 
 const noStore: RequestHandler = (_req, res, next) => {
@@ -349,13 +355,17 @@ function buildChain(spec: RouteSpec, meta: RouteMeta, context: MountContext): Re
   const limits = normalizeLimits(spec);
   if (limits.length > 0) {
     const limiter = need(context.rateLimiter, "el rate limiter", where);
+    const fromSmartpropServer =
+      spec.surface === "auth" || spec.surface === "panel" || spec.surface === "admin";
+    const resolveIp = fromSmartpropServer ? context.clientIp : undefined;
     for (const limit of limits) {
       chain.push(
         rateLimit({
           limiter,
           limit: limit.limit,
           windowMs: limit.windowMs,
-          keys: limit.by === "body-email" ? bodyEmailKey(limit.scope) : ipKey(limit.scope),
+          keys:
+            limit.by === "body-email" ? bodyEmailKey(limit.scope) : ipKey(limit.scope, resolveIp),
           failOpen: limit.failOpen ?? false,
         }),
       );

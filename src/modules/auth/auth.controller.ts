@@ -12,7 +12,13 @@ import type { RequestHandler, Response } from "express";
 import { forbidden } from "../../shared/http/errors.js";
 import { sendResponse } from "../../shared/http/sendResponse.js";
 import { catchAsync } from "../../shared/utils/catchAsync.js";
-import type { AuthService, IssuedSession } from "./auth.service.js";
+import { AppError } from "../../shared/errors/AppError.js";
+import {
+  RefreshRaceError,
+  TwoFactorRetryError,
+  type AuthService,
+  type IssuedSession,
+} from "./auth.service.js";
 import type { CredentialsService } from "./credentials.service.js";
 import { clearCookie, readCookie, setCookie } from "./cookies.js";
 
@@ -57,10 +63,22 @@ export function createAuthController(auth: AuthService, credentials: Credentials
 
     verifyTwoFactor: catchAsync(async (req, res) => {
       const { code } = req.body as TotpVerifyInput;
-      const issued = await auth.verifyTwoFactor({
-        challenge: readCookie(req, "challenge"),
-        code,
-      });
+      let issued: IssuedSession;
+      try {
+        issued = await auth.verifyTwoFactor({
+          challenge: readCookie(req, "challenge"),
+          code,
+        });
+      } catch (error) {
+        // Codigo incorrecto: el desafio usado ya no sirve; se entrega otro para reintentar (mismo 401).
+        if (error instanceof TwoFactorRetryError) {
+          setCookie(res, "challenge", error.nextChallenge.value, error.nextChallenge.maxAgeSeconds);
+        } else if (error instanceof AppError && error.statusCode < 500) {
+          // Cualquier otro rechazo (desafio usado/vencido, bloqueo, limite, usuario invalido) descarta el desafio.
+          clearCookie(res, "challenge");
+        }
+        throw error;
+      }
       clearCookie(res, "challenge");
       setSessionCookies(res, issued);
       sendResponse(res, 200, issued.response);
@@ -73,8 +91,9 @@ export function createAuthController(auth: AuthService, credentials: Credentials
         const body: RefreshResponse = { session: issued.response.session };
         sendResponse(res, 200, body);
       } catch (error) {
-        // Sesion invalida o reutilizada: el navegador debe descartar las cookies.
-        clearSessionCookies(res);
+        // Sesion invalida o reutilizada: el navegador debe descartar las cookies. La carrera de dos refresh
+        // simultaneos (`RefreshRaceError`) NO las borra: el que gano ya dejo las nuevas en el navegador.
+        if (!(error instanceof RefreshRaceError)) clearSessionCookies(res);
         throw error;
       }
     }),

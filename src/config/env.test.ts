@@ -10,6 +10,9 @@ import {
 
 const dbUrl = "postgresql://usuario:clave@localhost:5434/smartprop_test";
 const valid = { NODE_ENV: "development", PORT: "3001", DATABASE_URL: dbUrl };
+/** Valores de prueba armados en runtime (no son secretos reales). */
+const serverSecret = "ss".repeat(20);
+const secretsOnly = { JWT_ACCESS_SECRET: "j".repeat(32), DATA_ENCRYPTION_KEY: "clave" };
 
 describe("loadEnv", () => {
   it("parsea un entorno valido y aplica defaults", () => {
@@ -29,24 +32,96 @@ describe("loadEnv", () => {
       SITE_SIGNATURE_TOLERANCE_SECONDS: 60,
       REFRESH_TTL_DAYS: 30,
       INVITATION_TTL_DAYS: 7,
+      REFRESH_REUSE_GRACE_SECONDS: 10,
+      TWO_FACTOR_CHALLENGE_TTL_SECONDS: 300,
+      PASSWORD_HASH_CONCURRENCY: 4,
+      INVITE_RATE_LIMIT_TENANT_PER_HOUR: 30,
+      INVITE_RATE_LIMIT_USER_PER_HOUR: 15,
+      MAX_PENDING_INVITATIONS: 50,
     });
   });
 
-  it("produccion: TRUST_PROXY_HOPS es obligatoria y explicita (0 incluido, vacio no)", () => {
+  it("produccion: TRUST_PROXY_HOPS es obligatoria, explicita y >= 1 (hay un proxy delante)", () => {
     const prod = {
       ...valid,
       NODE_ENV: "production",
       RATE_LIMIT_HASH_SALT: "x".repeat(16),
       JWT_ACCESS_SECRET: "j".repeat(32),
       DATA_ENCRYPTION_KEY: "clave",
+      SMARTPROP_SERVER_SECRET: serverSecret,
     };
     expect(() => loadEnv(prod)).toThrow(/TRUST_PROXY_HOPS.*obligatoria en produccion/);
     expect(() => loadEnv({ ...prod, TRUST_PROXY_HOPS: "" })).toThrow(/TRUST_PROXY_HOPS/);
     expect(() => loadEnv({ ...prod, TRUST_PROXY_HOPS: "  " })).toThrow(/TRUST_PROXY_HOPS/);
-    expect(loadEnv({ ...prod, TRUST_PROXY_HOPS: "0" }).TRUST_PROXY_HOPS).toBe(0);
+    expect(() => loadEnv({ ...prod, TRUST_PROXY_HOPS: "0" })).toThrow(/TRUST_PROXY_HOPS.*>= 1/);
+    expect(loadEnv({ ...prod, TRUST_PROXY_HOPS: "1" }).TRUST_PROXY_HOPS).toBe(1);
     expect(loadEnv({ ...prod, TRUST_PROXY_HOPS: "2" }).TRUST_PROXY_HOPS).toBe(2);
     // Fuera de produccion sigue siendo opcional (default 0).
     expect(loadEnv(valid).TRUST_PROXY_HOPS).toBe(0);
+    expect(loadEnv({ ...valid, NODE_ENV: "test", TRUST_PROXY_HOPS: "0" }).TRUST_PROXY_HOPS).toBe(0);
+  });
+
+  it("SMARTPROP_SERVER_SECRET: >= 32 caracteres, obligatoria en produccion y distinta de los otros secretos", () => {
+    const prod = {
+      ...valid,
+      NODE_ENV: "production",
+      TRUST_PROXY_HOPS: "1",
+      RATE_LIMIT_HASH_SALT: "x".repeat(16),
+      ...secretsOnly,
+    };
+    expect(() => loadEnv(prod)).toThrow(/SMARTPROP_SERVER_SECRET.*obligatoria en produccion/);
+    expect(() => loadEnv({ ...prod, SMARTPROP_SERVER_SECRET: "corta" })).toThrow(
+      /SMARTPROP_SERVER_SECRET/,
+    );
+    expect(() => loadEnv({ ...prod, SMARTPROP_SERVER_SECRET_PREVIOUS: "corta" })).toThrow(
+      /SMARTPROP_SERVER_SECRET_PREVIOUS/,
+    );
+    // Igual al secreto del JWT (o a su anterior): se rechaza, tambien la clave anterior del servidor.
+    for (const clash of [
+      { SMARTPROP_SERVER_SECRET: "j".repeat(32) },
+      { SMARTPROP_SERVER_SECRET: serverSecret, SMARTPROP_SERVER_SECRET_PREVIOUS: "j".repeat(32) },
+      { SMARTPROP_SERVER_SECRET: serverSecret, JWT_ACCESS_SECRET_PREVIOUS: serverSecret },
+    ]) {
+      expect(() => loadEnv({ ...prod, ...clash })).toThrow(/distinta de los secretos/);
+    }
+    const ok = loadEnv({
+      ...prod,
+      SMARTPROP_SERVER_SECRET: serverSecret,
+      SMARTPROP_SERVER_SECRET_PREVIOUS: "pp".repeat(20),
+    });
+    expect(requireSecurityEnv(ok).smartpropServerSecrets).toEqual([serverSecret, "pp".repeat(20)]);
+    // Fuera de produccion es opcional: sin ella los headers firmados se ignoran.
+    const dev = requireSecurityEnv(loadEnv({ ...valid, ...secretsOnly }));
+    expect(dev.smartpropServerSecrets).toEqual([]);
+  });
+
+  it("limites nuevos (M1, M2, M4, M7): sobreescribibles y validados", () => {
+    const env = loadEnv({
+      ...valid,
+      REFRESH_REUSE_GRACE_SECONDS: "20",
+      TWO_FACTOR_CHALLENGE_TTL_SECONDS: "120",
+      PASSWORD_HASH_CONCURRENCY: "2",
+      INVITE_RATE_LIMIT_TENANT_PER_HOUR: "5",
+      INVITE_RATE_LIMIT_USER_PER_HOUR: "3",
+      MAX_PENDING_INVITATIONS: "10",
+    });
+    expect(env).toMatchObject({
+      REFRESH_REUSE_GRACE_SECONDS: 20,
+      TWO_FACTOR_CHALLENGE_TTL_SECONDS: 120,
+      PASSWORD_HASH_CONCURRENCY: 2,
+      INVITE_RATE_LIMIT_TENANT_PER_HOUR: 5,
+      INVITE_RATE_LIMIT_USER_PER_HOUR: 3,
+      MAX_PENDING_INVITATIONS: 10,
+    });
+    for (const bad of [
+      { REFRESH_REUSE_GRACE_SECONDS: "61" },
+      { TWO_FACTOR_CHALLENGE_TTL_SECONDS: "30" },
+      { TWO_FACTOR_CHALLENGE_TTL_SECONDS: "601" },
+      { PASSWORD_HASH_CONCURRENCY: "0" },
+      { MAX_PENDING_INVITATIONS: "0" },
+    ]) {
+      expect(() => loadEnv({ ...valid, ...bad })).toThrow(Object.keys(bad)[0]!);
+    }
   });
 
   it("TRUST_PROXY_HOPS es un numero exacto de saltos: rechaza true, negativos y valores enormes", () => {
@@ -61,6 +136,7 @@ describe("loadEnv", () => {
       ...valid,
       RATE_LIMIT_HASH_SALT: "sal-de-prueba-0123456789",
       TRUST_PROXY_HOPS: "1",
+      SMARTPROP_SERVER_SECRET: serverSecret,
     };
     expect(() => loadEnv({ ...valid, JWT_ACCESS_SECRET: "corto" })).toThrow(/JWT_ACCESS_SECRET/);
     expect(() => loadEnv({ ...valid, JWT_ACCESS_TTL_SECONDS: "901" })).toThrow(
@@ -101,6 +177,7 @@ describe("loadEnv", () => {
           ...ephemeral,
           NODE_ENV: nodeEnv,
           TRUST_PROXY_HOPS: "1",
+          SMARTPROP_SERVER_SECRET: serverSecret,
           RATE_LIMIT_HASH_SALT: "x".repeat(16),
           JWT_ACCESS_SECRET: nodeEnv === "production" ? "j".repeat(32) : undefined,
           DATA_ENCRYPTION_KEY: nodeEnv === "production" ? "clave" : undefined,
@@ -137,6 +214,31 @@ describe("loadEnv", () => {
       expect(isLoopbackDatabaseUrl("postgresql://u:p@127.0.0.1.evil.com/x")).toBe(false);
       expect(isLoopbackDatabaseUrl("no es una url")).toBe(false);
     });
+
+    it("isLoopbackDatabaseUrl: `host` / `hostaddr` en la URL reemplazan al host real (pg) y la invalidan", () => {
+      expect(isLoopbackDatabaseUrl("postgresql://u:p@localhost:5432/x")).toBe(true);
+      expect(isLoopbackDatabaseUrl("postgresql://u:p@localhost:5432/x?sslmode=disable")).toBe(true);
+      for (const query of [
+        "host=db.ejemplo.com",
+        "hostaddr=203.0.113.7",
+        "HOST=db.ejemplo.com",
+        "sslmode=disable&hostaddr=203.0.113.7",
+        "host=/var/run/postgresql",
+      ]) {
+        expect(isLoopbackDatabaseUrl(`postgresql://u:p@localhost:5432/x?${query}`), query).toBe(
+          false,
+        );
+      }
+      // Y por eso los secretos efimeros no se habilitan con una URL asi.
+      const url = "postgresql://u:p@127.0.0.1:5432/x?host=db.ejemplo.com";
+      const env = loadEnv({
+        ...valid,
+        NODE_ENV: "test",
+        ALLOW_EPHEMERAL_SECRETS: "1",
+        DATABASE_URL: url,
+      });
+      expect(() => requireSecurityEnv(env)).toThrow(/JWT_ACCESS_SECRET/);
+    });
   });
 
   it("requireSecurityEnv exige ambos secretos y ordena actual primero, anterior despues", () => {
@@ -152,6 +254,7 @@ describe("loadEnv", () => {
     expect(requireSecurityEnv(env)).toEqual({
       jwtAccessSecrets: ["a".repeat(32), "b".repeat(32)],
       encryptionKeys: ["clave-actual"],
+      smartpropServerSecrets: [],
     });
   });
 
@@ -192,13 +295,19 @@ describe("loadEnv", () => {
     expect(() => loadEnv({ ...valid, RATE_LIMIT_HASH_SALT: "corta" })).toThrow(
       /RATE_LIMIT_HASH_SALT/,
     );
-    expect(() => loadEnv({ ...valid, NODE_ENV: "production", TRUST_PROXY_HOPS: "1" })).toThrow(
-      /RATE_LIMIT_HASH_SALT/,
-    );
+    expect(() =>
+      loadEnv({
+        ...valid,
+        NODE_ENV: "production",
+        TRUST_PROXY_HOPS: "1",
+        SMARTPROP_SERVER_SECRET: serverSecret,
+      }),
+    ).toThrow(/RATE_LIMIT_HASH_SALT/);
     const prod = loadEnv({
       ...valid,
       NODE_ENV: "production",
       TRUST_PROXY_HOPS: "2",
+      SMARTPROP_SERVER_SECRET: serverSecret,
       RATE_LIMIT_HASH_SALT: "x".repeat(16),
       JWT_ACCESS_SECRET: "j".repeat(32),
       DATA_ENCRYPTION_KEY: "clave",

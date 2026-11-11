@@ -10,6 +10,7 @@ import { enqueue } from "../../shared/outbox/index.js";
 import { RateLimitedError, type RateLimiter } from "../../shared/ratelimit/index.js";
 import { requireTenantId } from "../../shared/tenancy/index.js";
 import { writeAudit } from "../auth/audit.js";
+import { SCOPES } from "../auth/auth.config.js";
 import { revokeAllSessions } from "../auth/session.repository.js";
 import { toUserDto } from "../auth/session.mapper.js";
 import type { InvitationDto, TransferOwnershipInput } from "./user.schemas.js";
@@ -20,11 +21,30 @@ const MAX_LISTED_USERS = 500;
 
 const conflict = (message: string): CodedError => new CodedError(message, 409, "CONFLICT");
 
+/** Limites de invitaciones (M7). */
+export interface InvitationLimits {
+  /** Invitaciones por hora por inmobiliaria. */
+  perTenantPerHour: number;
+  /** Invitaciones por hora por usuario que invita. */
+  perUserPerHour: number;
+  /** Invitaciones pendientes (sin aceptar ni vencer) por inmobiliaria. */
+  maxPending: number;
+}
+
+export const DEFAULT_INVITATION_LIMITS: InvitationLimits = {
+  perTenantPerHour: 30,
+  perUserPerHour: 15,
+  maxPending: 50,
+};
+
+const HOUR_MS = 3_600_000;
+
 export interface UserServiceDeps {
   clock: Clock;
   invitationTtlDays: number;
   /** Limita los intentos de contraseña de la transferencia (por usuario, no por IP: el servidor de SmartProp comparte IP). */
   limiter: RateLimiter;
+  invitationLimits?: InvitationLimits;
 }
 
 /**
@@ -32,7 +52,12 @@ export interface UserServiceDeps {
  * `app.tenant_id`: el tenant sale del contexto (nunca del body ni de la URL) y un usuario de otro tenant
  * es invisible (404, nunca 403). Las acciones sensibles dejan `AuditLog` sin datos personales.
  */
-export function createUserService({ clock, invitationTtlDays, limiter }: UserServiceDeps) {
+export function createUserService({
+  clock,
+  invitationTtlDays,
+  limiter,
+  invitationLimits: limits = DEFAULT_INVITATION_LIMITS,
+}: UserServiceDeps) {
   async function findInTenant(id: string): Promise<UserModel> {
     const user = await UserModel.findOne({ where: { id, tenantId: requireTenantId() } });
     if (!user) throw notFound();
@@ -63,6 +88,16 @@ export function createUserService({ clock, invitationTtlDays, limiter }: UserSer
       const now = clock.now();
       const emailNorm = input.email;
 
+      // M7 · limite por inmobiliaria y por usuario que invita (cada invitacion manda un email desde el
+      // dominio del tenant). El conteo corre antes que cualquier consulta de datos.
+      for (const [scope, value, limit] of [
+        [SCOPES.inviteTenant, tenantId, limits.perTenantPerHour],
+        [SCOPES.inviteUser, actor.userId, limits.perUserPerHour],
+      ] as const) {
+        const attempt = await limiter.consume({ scope, value, limit, windowMs: HOUR_MS });
+        if (!attempt.allowed) throw new RateLimitedError(attempt.retryAfter);
+      }
+
       if (await UserModel.findOne({ where: { tenantId, emailNorm }, attributes: ["id"] })) {
         throw conflict("Ya existe un usuario con ese email en esta inmobiliaria");
       }
@@ -71,6 +106,13 @@ export function createUserService({ clock, invitationTtlDays, limiter }: UserSer
         { expiresAt: now },
         { where: { tenantId, emailNorm, acceptedAt: null, expiresAt: { [Op.gt]: now } } },
       );
+      // M7 · tope de invitaciones pendientes por inmobiliaria (sin aceptar ni vencer).
+      const pending = await InvitationModel.count({
+        where: { tenantId, acceptedAt: null, expiresAt: { [Op.gt]: now } },
+      });
+      if (pending >= limits.maxPending) {
+        throw conflict("Hay demasiadas invitaciones pendientes. Espere a que se acepten o venzan.");
+      }
       const invitation = await InvitationModel.create({
         tenantId,
         emailNorm,
@@ -155,28 +197,46 @@ export function createUserService({ clock, invitationTtlDays, limiter }: UserSer
       input: TransferOwnershipInput,
     ): Promise<{ owner: UserDto; previousOwner: UserDto }> {
       const tenantId = requireTenantId();
-      const current = await UserModel.findOne({ where: { id: actor.userId, tenantId } });
-      if (current?.role !== "owner") throw notFound();
+      const now = clock.now();
+      const asked = await UserModel.findOne({ where: { id: actor.userId, tenantId } });
+      if (asked?.role !== "owner") throw notFound();
       const attempt = await limiter.consume({
         scope: "tenant:transfer-ownership",
-        value: current.id,
+        value: asked.id,
         limit: 5,
         windowMs: 15 * 60 * 1000,
       });
       if (!attempt.allowed) throw new RateLimitedError(attempt.retryAfter);
-      if (!(await verifyPassword(input.password, current.passwordHash))) {
+      // La contraseña (bcrypt, lento) se verifica ANTES de tomar el bloqueo de fila.
+      if (!(await verifyPassword(input.password, asked.passwordHash))) {
         throw validationError([{ field: "password", message: "La contraseña no es correcta" }]);
       }
-      const target = await findInTenant(input.userId);
+
+      // M3 · el titular actual se lee con `FOR UPDATE`: dos transferencias simultaneas se serializan aca y
+      // la segunda ve el rol ya cambiado. (Aunque este chequeo fallara, el indice unico parcial
+      // `User_tenantId_owner_key` impide que queden dos titulares.)
+      const current = await UserModel.findOne({
+        where: { id: asked.id, tenantId },
+        lock: true,
+      });
+      if (current?.role !== "owner") throw conflict("La titularidad de la cuenta ya cambio");
+      const target = await UserModel.findOne({
+        where: { id: input.userId, tenantId },
+        lock: true,
+      });
+      if (!target) throw notFound();
       if (target.id === current.id) throw conflict("Ya es el titular de la cuenta");
       if (!target.isActive || target.role === "owner") {
         throw conflict("El destino debe ser un usuario activo de la inmobiliaria");
       }
       const previousRole = target.role;
-      target.role = "owner";
+      // Primero se degrada al actual y despues se promueve al destino: en ningun instante hay dos titulares.
       current.role = "admin";
-      await target.save();
       await current.save();
+      target.role = "owner";
+      await target.save();
+      // El titular anterior pierde sus sesiones (debe volver a iniciar sesion con su rol nuevo).
+      await revokeAllSessions({ userId: current.id, tenantId }, now);
       await writeAudit({
         userId: current.id,
         entity: "User",
@@ -185,6 +245,20 @@ export function createUserService({ clock, invitationTtlDays, limiter }: UserSer
         before: { ownerId: current.id, targetRole: previousRole },
         after: { ownerId: target.id },
       });
+      // B11 · aviso a ambas partes por outbox (solo IDs; el email lo arma el handler al enviar).
+      for (const [party, userId] of [
+        ["previous_owner", current.id],
+        ["new_owner", target.id],
+      ] as const) {
+        await enqueue(
+          {
+            type: "email",
+            idempotencyKey: `ownership-transferred:${current.id}:${target.id}:${now.getTime()}:${party}`,
+            payload: { template: "ownership_transferred", kind: party, userId },
+          },
+          clock,
+        );
+      }
       return { owner: toUserDto(target), previousOwner: toUserDto(current) };
     },
   };

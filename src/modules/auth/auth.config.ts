@@ -28,6 +28,23 @@ export interface AuthConfig {
   forgotMinDurationMs: number;
   /** Costo de bcrypt. En produccion siempre `BCRYPT_COST` (12); las pruebas pueden bajarlo. */
   bcryptCost: number;
+  /** Tope de `forgot` (ms) del relleno adaptativo: el relleno sigue al p99 medido pero nunca lo supera. */
+  forgotMaxDurationMs: number;
+  /**
+   * M1: un refresh ya rotado que se presenta de nuevo dentro de esta ventana (segundos) es una carrera
+   * legitima (dos pedidos simultaneos del mismo navegador): 401 sin revocar la sesion. Fuera de ella es
+   * reutilizacion (posible robo) y revoca la familia. 0 = sin gracia.
+   */
+  refreshReuseGraceSeconds: number;
+  /** M2: fallos de codigo TOTP acumulados por usuario y ventana que bloquean el 2FA. */
+  twoFactorDailyMaxFailures: number;
+  twoFactorDailyWindowMs: number;
+  /** M2: duracion del bloqueo del 2FA al superar `twoFactorDailyMaxFailures`. */
+  twoFactorLockMs: number;
+  /** M7: invitaciones por hora por inmobiliaria y por usuario que invita, y tope de pendientes. */
+  invitePerTenantPerHour: number;
+  invitePerUserPerHour: number;
+  maxPendingInvitations: number;
 }
 
 export const DEFAULT_AUTH_CONFIG: AuthConfig = {
@@ -45,6 +62,14 @@ export const DEFAULT_AUTH_CONFIG: AuthConfig = {
   allowedOrigins: [],
   forgotMinDurationMs: 300,
   bcryptCost: BCRYPT_COST,
+  forgotMaxDurationMs: 2_000,
+  refreshReuseGraceSeconds: 10,
+  twoFactorDailyMaxFailures: 10,
+  twoFactorDailyWindowMs: 24 * 60 * 60 * 1000,
+  twoFactorLockMs: 60 * 60 * 1000,
+  invitePerTenantPerHour: 30,
+  invitePerUserPerHour: 15,
+  maxPendingInvitations: 50,
 };
 
 export function resolveAuthConfig(overrides: Partial<AuthConfig> = {}): AuthConfig {
@@ -54,6 +79,21 @@ export function resolveAuthConfig(overrides: Partial<AuthConfig> = {}): AuthConf
   }
   if (config.totpWindow < 1 || config.totpWindow > 2) {
     throw new RangeError("totpWindow debe ser 1 o 2");
+  }
+  if (config.refreshReuseGraceSeconds < 0 || config.refreshReuseGraceSeconds > 60) {
+    throw new RangeError("refreshReuseGraceSeconds fuera de rango (0 a 60)");
+  }
+  for (const key of [
+    "twoFactorDailyMaxFailures",
+    "twoFactorDailyWindowMs",
+    "twoFactorLockMs",
+    "invitePerTenantPerHour",
+    "invitePerUserPerHour",
+    "maxPendingInvitations",
+  ] as const) {
+    if (!Number.isInteger(config[key]) || config[key] < 1) {
+      throw new RangeError(`${key} debe ser un entero positivo`);
+    }
   }
   return config;
 }
@@ -70,5 +110,12 @@ export const SCOPES = {
   forgotIp: "auth:forgot:ip",
   forgotEmail: "auth:forgot:email",
   resetIp: "auth:reset:ip",
-  totpUsed: "auth:totp:used",
+  /** Nonce del desafio de 2FA ya consumido (un solo uso). */
+  twoFactorNonce: "auth:2fa:nonce",
+  /** Fallos de codigo TOTP acumulados por usuario (ventana larga). */
+  twoFactorFailures: "auth:2fa:failures",
+  /** Bloqueo del 2FA de un usuario (una fila por bloqueo; la ventana es el instante en que empezo). */
+  twoFactorLock: "auth:2fa:lock",
+  inviteTenant: "tenant:invite:tenant",
+  inviteUser: "tenant:invite:user",
 } as const;

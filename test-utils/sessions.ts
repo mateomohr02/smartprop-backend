@@ -7,8 +7,9 @@ import type { Client } from "pg";
  */
 export async function ensureSessions(migrator: Client): Promise<Map<string, string>> {
   await migrator.query(
-    `INSERT INTO "RefreshToken" ("userId","tenantId","tokenHash","familyId","expiresAt")
-     SELECT u."id", u."tenantId", 'session-' || u."id", gen_random_uuid(), now() + interval '30 days'
+    `INSERT INTO "RefreshToken" ("userId","tenantId","tokenHash","familyId","expiresAt","mfaVerifiedAt")
+     SELECT u."id", u."tenantId", 'session-' || u."id", gen_random_uuid(), now() + interval '30 days',
+            CASE WHEN u."role" = 'superadmin' THEN now() END
      FROM "User" u
      WHERE NOT EXISTS (
        SELECT 1 FROM "RefreshToken" r

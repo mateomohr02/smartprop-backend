@@ -59,6 +59,28 @@ const EnvSchema = z.object({
   DATA_ENCRYPTION_KEY_PREVIOUS: z.string().min(1).optional(),
   /** Tolerancia de reloj de la firma HMAC del sitio (segundos). Tambien es la ventana anti-repeticion. */
   SITE_SIGNATURE_TOLERANCE_SECONDS: z.coerce.number().int().min(5).max(300).default(60),
+  /**
+   * Clave con la que el servidor de SmartProp (`apps/smartprop`) firma la IP real del visitante
+   * (`X-SP-Client-Ip/Ts/Sig`, ver `shared/http/client-ip`). >= 32 caracteres; distinta de los secretos del
+   * JWT, de la clave de cifrado y de la sal del rate limit. Obligatoria en produccion.
+   */
+  SMARTPROP_SERVER_SECRET: z.string().min(32, "debe tener al menos 32 caracteres").optional(),
+  /** Clave anterior: solo verifica durante una rotacion. */
+  SMARTPROP_SERVER_SECRET_PREVIOUS: z
+    .string()
+    .min(32, "debe tener al menos 32 caracteres")
+    .optional(),
+  /** Ventana (segundos) en que un refresh recien rotado, si se presenta de nuevo, NO se toma por robo. */
+  REFRESH_REUSE_GRACE_SECONDS: z.coerce.number().int().min(0).max(60).default(10),
+  /** Vida del desafio de 2FA del superadmin (segundos). */
+  TWO_FACTOR_CHALLENGE_TTL_SECONDS: z.coerce.number().int().min(60).max(600).default(300),
+  /** Hashes/comparaciones bcrypt simultaneas por proceso (el resto espera en cola). */
+  PASSWORD_HASH_CONCURRENCY: z.coerce.number().int().min(1).max(64).default(4),
+  /** Invitaciones por hora: por inmobiliaria y por usuario que invita. */
+  INVITE_RATE_LIMIT_TENANT_PER_HOUR: z.coerce.number().int().min(1).default(30),
+  INVITE_RATE_LIMIT_USER_PER_HOUR: z.coerce.number().int().min(1).default(15),
+  /** Tope de invitaciones pendientes (sin aceptar ni vencer) por inmobiliaria. */
+  MAX_PENDING_INVITATIONS: z.coerce.number().int().min(1).default(50),
 });
 
 export type Env = z.infer<typeof EnvSchema>;
@@ -97,6 +119,33 @@ export function loadEnv(source: Record<string, string | undefined> = process.env
       "Configuracion de entorno invalida: TRUST_PROXY_HOPS: es obligatoria en produccion (numero exacto de saltos de proxy)",
     );
   }
+  if (env.NODE_ENV === "production" && env.TRUST_PROXY_HOPS < 1) {
+    // Con 0 saltos `req.ip` es la IP del proxy (Cloudflare / balanceador): todos los clientes compartirian el
+    // mismo cupo de rate limit. En produccion siempre hay al menos un proxy delante de la API.
+    throw new EnvError(
+      "Configuracion de entorno invalida: TRUST_PROXY_HOPS: en produccion debe ser >= 1 (hay un proxy delante de la API)",
+    );
+  }
+  if (env.NODE_ENV === "production" && !env.SMARTPROP_SERVER_SECRET) {
+    throw new EnvError(
+      "Configuracion de entorno invalida: SMARTPROP_SERVER_SECRET: es obligatoria en produccion",
+    );
+  }
+  const serverSecrets = [env.SMARTPROP_SERVER_SECRET, env.SMARTPROP_SERVER_SECRET_PREVIOUS].filter(
+    (value): value is string => !!value,
+  );
+  const otherSecrets = [
+    env.JWT_ACCESS_SECRET,
+    env.JWT_ACCESS_SECRET_PREVIOUS,
+    env.DATA_ENCRYPTION_KEY,
+    env.DATA_ENCRYPTION_KEY_PREVIOUS,
+    env.RATE_LIMIT_HASH_SALT,
+  ].filter((value): value is string => !!value);
+  if (serverSecrets.some((secret) => otherSecrets.includes(secret))) {
+    throw new EnvError(
+      "Configuracion de entorno invalida: SMARTPROP_SERVER_SECRET: debe ser distinta de los secretos del JWT, del cifrado y del rate limit",
+    );
+  }
   if (env.NODE_ENV === "production" && !env.RATE_LIMIT_HASH_SALT) {
     throw new EnvError(
       "Configuracion de entorno invalida: RATE_LIMIT_HASH_SALT: es obligatoria en produccion",
@@ -118,12 +167,20 @@ export function loadEnv(source: Record<string, string | undefined> = process.env
 export interface SecurityEnv {
   jwtAccessSecrets: string[];
   encryptionKeys: string[];
+  /** Claves que verifican la IP firmada del servidor de SmartProp (vigente primero). Vacio = no se acepta. */
+  smartpropServerSecrets: string[];
 }
 
 /** `true` si la URL de Postgres apunta a esta misma maquina (localhost, 127.0.0.0/8 o ::1). */
 export function isLoopbackDatabaseUrl(url: string): boolean {
   try {
-    const host = new URL(url).hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    const parsed = new URL(url);
+    // `pg` deja que `?host=` / `?hostaddr=` reemplacen al host de la URL: un `localhost` en la autoridad con
+    // `?host=db.ejemplo.com` conecta a otra maquina. Cualquiera de los dos invalida el chequeo.
+    for (const key of parsed.searchParams.keys()) {
+      if (["host", "hostaddr"].includes(key.toLowerCase())) return false;
+    }
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
     return host === "localhost" || host === "::1" || /^127(\.\d{1,3}){3}$/.test(host);
   } catch {
     return false;
@@ -159,6 +216,10 @@ export function requireSecurityEnv(env: Env): SecurityEnv {
   return {
     jwtAccessSecrets: secrets(jwtSecret, env.JWT_ACCESS_SECRET_PREVIOUS),
     encryptionKeys: secrets(encryptionKey, env.DATA_ENCRYPTION_KEY_PREVIOUS),
+    smartpropServerSecrets: secrets(
+      env.SMARTPROP_SERVER_SECRET,
+      env.SMARTPROP_SERVER_SECRET_PREVIOUS,
+    ),
   };
 }
 

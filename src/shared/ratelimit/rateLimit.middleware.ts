@@ -86,9 +86,16 @@ export function rateLimitIp(ip: string | undefined): string | undefined {
     .join(":")}::/64`;
 }
 
-/** Clave por IP del cliente. La IP solo se usa para derivar el hash; no se guarda ni se loguea. */
-export function ipKey(scope: string): (req: Request) => RateLimitKey[] {
-  return (req) => [{ scope, value: rateLimitIp(req.ip) }];
+/**
+ * Clave por IP del cliente. La IP solo se usa para derivar el hash; no se guarda ni se loguea.
+ * `resolveIp` permite usar la IP firmada por el servidor de SmartProp (ver `shared/http/client-ip`);
+ * por defecto es `req.ip`.
+ */
+export function ipKey(
+  scope: string,
+  resolveIp: (req: Request) => string | undefined = (req) => req.ip,
+): (req: Request) => RateLimitKey[] {
+  return (req) => [{ scope, value: rateLimitIp(resolveIp(req)) }];
 }
 
 /**

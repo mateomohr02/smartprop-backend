@@ -130,8 +130,8 @@ export async function seedTwoTenants(migrator: Client): Promise<SeedResult> {
   );
   const superadminRefreshHash = "rt-hash-root";
   await migrator.query(
-    `INSERT INTO "RefreshToken" ("userId","tenantId","tokenHash","familyId","expiresAt")
-     VALUES ($1,NULL,$2,gen_random_uuid(), now() + interval '30 days')`,
+    `INSERT INTO "RefreshToken" ("userId","tenantId","tokenHash","familyId","expiresAt","mfaVerifiedAt")
+     VALUES ($1,NULL,$2,gen_random_uuid(), now() + interval '30 days', now())`,
     [superadminId, superadminRefreshHash],
   );
   // Filas fuera de tenant (D20 no define quien las lee; ver "Dudas" del reporte de M1-03).

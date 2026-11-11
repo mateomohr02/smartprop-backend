@@ -14,6 +14,8 @@ import {
 
 const RefreshEnvelope = apiSuccessSchema(RefreshResponseSchema);
 const DAY_MS = 86_400_000;
+/** Un poco mas que la ventana de gracia de refresh (10 s por defecto): desde ahi es reutilizacion. */
+const GRACE_PASSED_MS = 11_000;
 
 describe("refresh rotativo, logout y sesion viva (SEC-05, SEC-14, L12)", () => {
   let h: AuthHarness;
@@ -123,7 +125,9 @@ describe("refresh rotativo, logout y sesion viva (SEC-05, SEC-14, L12)", () => {
       const fresh = parseSetCookies(rotated);
       expect((await ping(fresh.sp_access!.value)).status).toBe(200);
 
-      // Alguien presenta el token viejo: 401, las cookies se descartan y la sesion entera muere.
+      // Pasada la ventana de gracia (M1), alguien presenta el token viejo: 401, las cookies se descartan
+      // y la sesion entera muere.
+      h.clock.advance(GRACE_PASSED_MS);
       const reuse = await refresh(session.refresh);
       fail(reuse, 401, "UNAUTHORIZED");
       const cleared = parseSetCookies(reuse);
@@ -150,17 +154,31 @@ describe("refresh rotativo, logout y sesion viva (SEC-05, SEC-14, L12)", () => {
       const phone = await signIn(h.passwords.ownerA);
       const laptop = await signIn(h.passwords.ownerA);
       await refresh(phone.refresh);
+      h.clock.advance(GRACE_PASSED_MS);
       fail(await refresh(phone.refresh), 401, "UNAUTHORIZED"); // reuso en el telefono
       expect((await refresh(laptop.refresh)).status).toBe(200);
       expect((await ping(laptop.access)).status).toBe(200);
     });
 
-    it("dos refresh simultaneos con el mismo token: solo uno rota, el otro es una reutilizacion", async () => {
+    it("dos refresh simultaneos con el mismo token: solo uno rota; el otro da 401 SIN revocar la sesion (M1)", async () => {
       const session = await signIn(h.passwords.ownerA);
       const results = await Promise.all([refresh(session.refresh), refresh(session.refresh)]);
       expect(results.map((res) => res.status).sort()).toEqual([200, 401]);
-      // El perdedor se trata como reuso: la familia queda revocada.
-      expect((await tokens()).every((row) => row.revokedAt !== null)).toBe(true);
+      const winner = results.find((res) => res.status === 200)!;
+      const loser = results.find((res) => res.status === 401)!;
+      fail(loser, 401, "UNAUTHORIZED");
+      // El perdedor no borra las cookies que acaba de dejar el ganador.
+      expect(loser.headers["set-cookie"]).toBeUndefined();
+      // La familia sigue viva: el token nuevo y el access nuevo funcionan.
+      const live = (await tokens()).filter((row) => row.revokedAt === null);
+      expect(live).toHaveLength(1);
+      expect(live[0].tokenHash).toBe(hashToken(parseSetCookies(winner).sp_refresh!.value));
+      expect((await ping(parseSetCookies(winner).sp_access!.value)).status).toBe(200);
+      expect((await refresh(parseSetCookies(winner).sp_refresh!.value)).status).toBe(200);
+      const audit = await h.migrator.query(
+        `SELECT 1 FROM "AuditLog" WHERE "action" = 'auth.refresh_reuse_detected'`,
+      );
+      expect(audit.rows).toHaveLength(0);
     });
 
     it("sin cookie, desconocido, vencido o con formato raro: 401 identico", async () => {
@@ -252,6 +270,7 @@ describe("refresh rotativo, logout y sesion viva (SEC-05, SEC-14, L12)", () => {
     it("la reutilizacion tambien protege la sesion del superadmin", async () => {
       const session = await signInRoot();
       const rotated = await refresh(session.refresh);
+      h.clock.advance(GRACE_PASSED_MS);
       fail(await refresh(session.refresh), 401, "UNAUTHORIZED");
       fail(await refresh(parseSetCookies(rotated).sp_refresh!.value), 401, "UNAUTHORIZED");
       fail(await ping(session.access, "/api/v1/admin/ping"), 401, "UNAUTHORIZED");

@@ -13,6 +13,7 @@ import { SystemClock, type Clock } from "./shared/clock/index.js";
 import type { Cipher } from "./shared/crypto/index.js";
 import { normalizeRoute } from "./shared/errorlog/fingerprint.js";
 import type { ErrorRecorder } from "./shared/errorlog/errorlog.service.js";
+import { createClientIpResolver } from "./shared/http/client-ip.js";
 import { captureRawBody } from "./shared/http/raw-body.js";
 import { createRouteRegistry, type RouteRegistry } from "./shared/http/route-registry.js";
 import type { ChallengeService, JwtService } from "./shared/jwt/index.js";
@@ -37,6 +38,11 @@ export interface SecurityDeps {
   auth?: AuthModuleDeps["config"];
   /** Vida de las invitaciones (dias). */
   invitationTtlDays?: number;
+  /**
+   * Claves con que el servidor de SmartProp firma la IP real del visitante (`X-SP-Client-*`); la vigente
+   * primero. Sin ellas los headers se ignoran siempre y la clave de rate limit es `req.ip`.
+   */
+  smartpropServerSecrets?: readonly string[];
   /** Tolerancia de reloj de la firma del sitio (segundos). */
   siteSignatureToleranceSeconds?: number;
   /** Planes por tenant. Por defecto cerrado (ver `denyAllFeatureGate`, TODO M8). */
@@ -103,6 +109,11 @@ export function registerModuleRoutes(
     clock: deps.clock,
     invitationTtlDays: security.invitationTtlDays ?? auth.config.invitationTtlDays,
     limiter: rateLimiter,
+    invitationLimits: {
+      perTenantPerHour: auth.config.invitePerTenantPerHour,
+      perUserPerHour: auth.config.invitePerUserPerHour,
+      maxPending: auth.config.maxPendingInvitations,
+    },
   });
 }
 
@@ -164,6 +175,14 @@ export function createApp({
   registry.mount(app, {
     rateLimiter,
     featureGate: security?.featureGate ?? denyAllFeatureGate,
+    ...(security?.smartpropServerSecrets?.length
+      ? {
+          clientIp: createClientIpResolver({
+            secrets: security.smartpropServerSecrets,
+            clock,
+          }),
+        }
+      : {}),
     ...(security
       ? {
           validateSiteSignature: validateSiteSignature({
