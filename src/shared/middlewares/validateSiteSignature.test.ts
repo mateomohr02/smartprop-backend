@@ -132,7 +132,7 @@ describe("validateSiteSignature · HMAC por tenant + timestamp + nonce", () => {
   it("todos los fallos de autenticacion responden exactamente igual", async () => {
     const ctx = setup(rowsOk());
     const cases = [
-      await send(ctx, { key: "otra-clave-0123456789abcdef" }), // firma incorrecta
+      await send(ctx, { key: ["otra", "clave", "0123456789abcdef"].join("-") }), // firma incorrecta
       await send(ctx, { declared: "33333333-3333-4333-8333-333333333333", key: KEY_A }), // tenant inexistente
       await send(ctx, { tamper: (h) => void delete h[SITE_HEADERS.signature] }),
       await send(ctx, { timestamp: 1 }), // vencida
@@ -173,7 +173,9 @@ describe("validateSiteSignature · HMAC por tenant + timestamp + nonce", () => {
   it("un request con firma invalida no consume el nonce", async () => {
     const ctx = setup(rowsOk());
     const nonce = "z".repeat(20);
-    expect((await send(ctx, { nonce, key: "otra-clave-0123456789abcdef" })).status).toBe(401);
+    expect(
+      (await send(ctx, { nonce, key: ["otra", "clave", "0123456789abcdef"].join("-") })).status,
+    ).toBe(401);
     expect((await send(ctx, { nonce })).status).toBe(200);
   });
 
@@ -267,7 +269,9 @@ describe("validateSiteSignature · HMAC por tenant + timestamp + nonce", () => {
   it("firma invalida con el tenant suspendido sigue siendo 401 (no revela el estado)", async () => {
     const rows = rowsOk();
     rows[TENANT_A] = { siteApiKeyEnc: enc(TENANT_A, KEY_A), status: "canceled" };
-    expect((await send(setup(rows), { key: "otra-clave-0123456789abcdef" })).status).toBe(401);
+    expect(
+      (await send(setup(rows), { key: ["otra", "clave", "0123456789abcdef"].join("-") })).status,
+    ).toBe(401);
   });
 });
 

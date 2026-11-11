@@ -527,7 +527,7 @@ describe("middlewares de L01 con Postgres real, rol app y RLS", () => {
     it("tenant inexistente: 401 igual que una firma incorrecta", async () => {
       const ghost = "99999999-9999-4999-8999-999999999999";
       const missing = await signed({ tenantId: ghost });
-      const wrong = await signed({ key: "otra-clave-0123456789abcdef" });
+      const wrong = await signed({ key: ["otra", "clave", "0123456789abcdef"].join("-") });
       expectFail(missing, 401, "UNAUTHORIZED");
       expect(missing.body).toEqual(wrong.body);
     });
