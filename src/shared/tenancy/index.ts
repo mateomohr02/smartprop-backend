@@ -13,7 +13,9 @@ export {
   withSuperadminContext,
   withSystemContext,
   withTenantContext,
+  type ContextSpec,
   type OpenContext,
+  type SuperadminOptions,
 } from "./with-context.js";
 export {
   createTenantTransactionMiddleware,

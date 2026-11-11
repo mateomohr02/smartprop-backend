@@ -8,25 +8,38 @@
  * - `tenant-identity`: `Tenant` (sin `tenantId`; su identidad es `id`). Politica por `id = app.tenant_id`.
  * - `global`: infraestructura sin datos de tenant ni RLS (`LoginRateLimit`, solo hashes).
  *
- * `superadminRead`: D20 permite al superadmin LEER esa tabla sin tenant (politica `superadmin_read`).
- * Ninguna tabla de datos personales (Contact, Lead, LeadActivity, Visit, Consent) lo lleva, nunca.
+ * Permisos fuera de un tenant (D20 y su ampliacion; deben coincidir con las politicas de la migracion 007):
+ * - `superadminRead`: el superadmin LEE toda la tabla (politica `superadmin_read`).
+ * - `nullInsert`: `system` y `superadmin` pueden INSERTAR filas con `tenantId` nulo (eventos globales).
+ * - `superadminAuditInsert`: el superadmin inserta con `tenantId = app.audit_tenant_id` (solo AuditLog).
+ * - `superadminSelf`: el superadmin accede solo a SUS filas sin tenant (`column` = su `app.user_id`);
+ *   `create` indica si puede insertarlas (RefreshToken si; User no).
+ * Ninguna tabla de datos personales (Contact, Lead, LeadActivity, Visit, Consent) lleva ninguno, nunca.
  */
 export type ModelScope = "tenant-column" | "tenant-identity" | "global";
 
 export interface ModelRegistration {
   readonly scope: ModelScope;
   readonly superadminRead?: true;
+  readonly nullInsert?: true;
+  readonly superadminAuditInsert?: true;
+  readonly superadminSelf?: { readonly column: "id" | "userId"; readonly create: boolean };
 }
 
 export const MODEL_REGISTRY = {
   Tenant: { scope: "tenant-identity" },
-  User: { scope: "tenant-column" },
-  RefreshToken: { scope: "tenant-column" },
+  User: { scope: "tenant-column", superadminSelf: { column: "id", create: false } },
+  RefreshToken: { scope: "tenant-column", superadminSelf: { column: "userId", create: true } },
   Invitation: { scope: "tenant-column" },
   PasswordResetToken: { scope: "tenant-column" },
-  AuditLog: { scope: "tenant-column", superadminRead: true },
-  ErrorLog: { scope: "tenant-column", superadminRead: true },
-  OutboxJob: { scope: "tenant-column", superadminRead: true },
+  AuditLog: {
+    scope: "tenant-column",
+    superadminRead: true,
+    nullInsert: true,
+    superadminAuditInsert: true,
+  },
+  ErrorLog: { scope: "tenant-column", superadminRead: true, nullInsert: true },
+  OutboxJob: { scope: "tenant-column", superadminRead: true, nullInsert: true },
   LoginRateLimit: { scope: "global" },
 } as const satisfies Record<string, ModelRegistration>;
 

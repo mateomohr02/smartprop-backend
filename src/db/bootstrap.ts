@@ -12,11 +12,18 @@ async function main(): Promise<void> {
   const client = new Client({ connectionString: env.BOOTSTRAP_DATABASE_URL });
   await client.connect();
   try {
-    await bootstrapRoles(client, {
-      migrator: env.MIGRATOR_DB_PASSWORD,
-      app: env.APP_DB_PASSWORD,
-      readonly: env.READONLY_DB_PASSWORD,
-    });
+    await bootstrapRoles(
+      client,
+      {
+        migrator: env.MIGRATOR_DB_PASSWORD,
+        app: env.APP_DB_PASSWORD,
+        readonly: env.READONLY_DB_PASSWORD,
+      },
+      {
+        idleInTransactionTimeoutMs: env.APP_IDLE_IN_TX_TIMEOUT_MS,
+        statementTimeoutMs: env.APP_STATEMENT_TIMEOUT_MS,
+      },
+    );
     console.warn("Roles migrator, app y readonly listos.");
   } finally {
     await client.end();

@@ -59,6 +59,9 @@ const BootstrapEnvSchema = z.object({
   MIGRATOR_DB_PASSWORD: RolePassword,
   APP_DB_PASSWORD: RolePassword,
   READONLY_DB_PASSWORD: RolePassword,
+  /** Limites del rol `app` (ms). */
+  APP_IDLE_IN_TX_TIMEOUT_MS: z.coerce.number().int().min(1).default(30_000),
+  APP_STATEMENT_TIMEOUT_MS: z.coerce.number().int().min(1).default(15_000),
 });
 export type BootstrapEnv = z.infer<typeof BootstrapEnvSchema>;
 

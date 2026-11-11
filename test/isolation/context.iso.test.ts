@@ -6,8 +6,10 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { AppError } from "../../src/shared/errors/AppError.js";
 import { createErrorHandler } from "../../src/shared/middlewares/errorHandler.js";
 import {
+  AuditLogModel,
   ErrorLogModel,
   OutboxJobModel,
+  RefreshTokenModel,
   TenantModel,
   UserModel,
   initModels,
@@ -18,6 +20,7 @@ import { MODEL_REGISTRY, tenantColumnTables } from "../../src/db/tenant-models.j
 import {
   createTenantTransactionMiddleware,
   getContext,
+  openContext,
   requireContext,
   requireTenantId,
   TenancyError,
@@ -211,6 +214,7 @@ describe("aislamiento · contexto de transaccion, guard del ORM y SEC-12 (Postgr
           role: "agent" as const,
           passwordHash: "h",
           totpSecretEnc: null,
+          name: "Nombre",
         };
         await expect(
           UserModel.create({
@@ -334,7 +338,7 @@ describe("aislamiento · contexto de transaccion, guard del ORM y SEC-12 (Postgr
         ).rejects.toThrow(TenancyError);
       }
       await expect(
-        withSuperadminContext(sequelize, async () => 1, { tenantId: "x'; --" }),
+        withSuperadminContext(sequelize, async () => 1, { auditTenantId: "x'; --" }),
       ).rejects.toThrow(TenancyError);
       expect(await migrator.query(`SELECT 1 FROM "User" LIMIT 1`)).toBeDefined();
     });
@@ -378,17 +382,214 @@ describe("aislamiento · contexto de transaccion, guard del ORM y SEC-12 (Postgr
       });
     });
 
-    it("superadmin con tenant opera bajo el aislamiento de ese tenant", async () => {
+    it("superadmin: solo sus propias filas de User y RefreshToken (guard y RLS)", async () => {
       await withSuperadminContext(
         sequelize,
-        async () => {
-          expect(await UserModel.count({ where: { tenantId: seed.a.id } })).toBe(2);
-          await expect(UserModel.count({ where: { tenantId: seed.b.id } })).rejects.toThrow(
-            OTHER_TENANT_WHERE,
+        async ({ transaction }) => {
+          const own = await UserModel.findOne({ where: { id: seed.superadminId } });
+          expect(own?.email).toBe(seed.superadminEmail);
+          await expect(UserModel.findOne({ where: { id: seed.a.ownerId } })).rejects.toThrow(
+            /superadmin sin tenant/,
+          );
+          await expect(UserModel.findAll()).rejects.toThrow(/superadmin sin tenant/);
+          await expect(UserModel.findAll({ where: { tenantId: seed.a.id } })).rejects.toThrow(
+            /superadmin sin tenant/,
+          );
+          // Aunque se esquive el guard, RLS no deja ver a los usuarios de los tenants.
+          const users = await selectRows<{ id: string }>(sequelize, `SELECT "id" FROM "User"`, {
+            transaction,
+          });
+          expect(users.map((row) => row.id)).toEqual([seed.superadminId]);
+
+          const [updated] = await UserModel.update(
+            { name: "Root Renombrado" },
+            { where: { id: seed.superadminId } },
+          );
+          expect(updated).toBe(1);
+          await expect(
+            UserModel.update({ name: "x" }, { where: { id: seed.a.ownerId } }),
+          ).rejects.toThrow(/superadmin sin tenant/);
+          await expect(
+            UserModel.create({
+              tenantId: null,
+              role: "superadmin",
+              email: "otro-root@example.com",
+              emailNorm: "otro-root@example.com",
+              name: "Otro",
+              passwordHash: "h",
+              totpSecretEnc: "enc",
+            }),
+          ).rejects.toThrow(/superadmin sin tenant/);
+          await expect(UserModel.destroy({ where: { id: seed.superadminId } })).rejects.toThrow(
+            /superadmin sin tenant/,
+          );
+
+          const tokens = await RefreshTokenModel.findAll({ where: { userId: seed.superadminId } });
+          expect(tokens.map((token) => token.tokenHash)).toEqual([seed.superadminRefreshHash]);
+          await expect(
+            RefreshTokenModel.findAll({ where: { userId: seed.a.ownerId } }),
+          ).rejects.toThrow(/superadmin sin tenant/);
+          const rotated = await RefreshTokenModel.create({
+            userId: seed.superadminId,
+            tenantId: null,
+            tokenHash: "rt-root-rotado",
+            familyId: "44444444-4444-4444-8444-444444444444",
+            expiresAt: new Date("2027-01-01T00:00:00Z"),
+          });
+          expect(rotated.tenantId).toBeNull();
+          await expect(
+            RefreshTokenModel.create({
+              userId: seed.a.ownerId,
+              tenantId: seed.a.id,
+              tokenHash: "rt-ajeno",
+              familyId: "55555555-5555-4555-8555-555555555555",
+              expiresAt: new Date("2027-01-01T00:00:00Z"),
+            }),
+          ).rejects.toThrow(/superadmin sin tenant/);
+          const [revoked] = await RefreshTokenModel.update(
+            { revokedAt: new Date() },
+            { where: { userId: seed.superadminId, id: tokens[0]!.id } },
+          );
+          expect(revoked).toBe(1);
+        },
+        { userId: seed.superadminId },
+      );
+    });
+
+    it("superadmin sin app.user_id no accede ni a sus propias filas", async () => {
+      await withSuperadminContext(sequelize, async ({ transaction }) => {
+        await expect(UserModel.findOne({ where: { id: seed.superadminId } })).rejects.toThrow(
+          /superadmin sin tenant/,
+        );
+        const users = await selectRows(sequelize, `SELECT 1 FROM "User"`, { transaction });
+        expect(users).toHaveLength(0);
+      });
+    });
+
+    it("superadmin: con auditTenantId solo escribe AuditLog (de ese tenant o sin tenant); no lee ni escribe usuarios del tenant", async () => {
+      await withSuperadminContext(
+        sequelize,
+        async ({ transaction }) => {
+          const audit = (tenantId: string | null) =>
+            AuditLogModel.create({
+              tenantId,
+              userId: seed.superadminId,
+              entity: "Tenant",
+              entityId: seed.a.id,
+              action: "update",
+              before: null,
+              after: null,
+            });
+          expect((await audit(seed.a.id)).tenantId).toBe(seed.a.id);
+          expect((await audit(null)).tenantId).toBeNull();
+          await expect(audit(seed.b.id)).rejects.toThrow(/superadmin sin tenant/);
+
+          // Con un tenant en el contexto de auditoria sigue sin ver sus datos.
+          await expect(UserModel.count({ where: { tenantId: seed.a.id } })).rejects.toThrow(
+            /superadmin sin tenant/,
+          );
+          for (const table of ["User", "RefreshToken", "Invitation", "PasswordResetToken"]) {
+            const rows = await selectRows<{ tenantId: string | null }>(
+              sequelize,
+              `SELECT "tenantId" FROM "${table}" WHERE "tenantId" IS NOT NULL`,
+              { transaction },
+            );
+            expect(rows, table).toHaveLength(0);
+          }
+          const logs = await AuditLogModel.findAll();
+          expect(logs.length).toBeGreaterThanOrEqual(4);
+          await expect(AuditLogModel.update({ action: "x" }, { where: {} })).rejects.toThrow(
+            /superadmin sin tenant/,
+          );
+          await expect(AuditLogModel.destroy({ where: {} })).rejects.toThrow(
+            /superadmin sin tenant/,
           );
         },
-        { tenantId: seed.a.id },
+        { userId: seed.superadminId, auditTenantId: seed.a.id },
       );
+    });
+
+    it("superadmin sin auditTenantId no puede registrar auditoria de un tenant", async () => {
+      await withSuperadminContext(sequelize, async () => {
+        await expect(
+          AuditLogModel.create({
+            tenantId: seed.a.id,
+            userId: null,
+            entity: "Tenant",
+            entityId: seed.a.id,
+            action: "update",
+            before: null,
+            after: null,
+          }),
+        ).rejects.toThrow(/superadmin sin tenant/);
+      });
+    });
+
+    it("las opciones del superadmin y del tenant no se mezclan", async () => {
+      await expect(
+        openContext(sequelize, { kind: "tenant", tenantId: seed.a.id, auditTenantId: seed.a.id }),
+      ).rejects.toThrow(TenancyError);
+      await expect(
+        openContext(sequelize, { kind: "superadmin", tenantId: seed.a.id }),
+      ).rejects.toThrow(/Solo el contexto de tenant fija app.tenant_id/);
+      await expect(
+        openContext(sequelize, { kind: "system", userId: seed.a.ownerId }),
+      ).rejects.toThrow(TenancyError);
+      await expect(openContext(sequelize, { kind: "tenant" })).rejects.toThrow(TenancyError);
+    });
+
+    it("system inserta eventos sin tenant (sin leerlos) y nada mas", async () => {
+      await withSystemContext(sequelize, async ({ transaction }) => {
+        await ErrorLogModel.create(
+          {
+            fingerprint: "fp-system-global",
+            source: "api",
+            errorType: "Error",
+            message: "evento global",
+            stack: null,
+            route: null,
+            method: null,
+            tenantId: null,
+            userId: null,
+            browser: null,
+            release: null,
+          },
+          { returning: false },
+        );
+        await OutboxJobModel.create(
+          { tenantId: null, type: "admin_alert", idempotencyKey: "system-global", payload: {} },
+          { returning: false },
+        );
+        // No lee filas sin tenant ni de ningun tenant.
+        await expect(ErrorLogModel.findAll({ where: {} })).rejects.toThrow(/system/);
+        const rows = await selectRows(sequelize, `SELECT 1 FROM "ErrorLog"`, { transaction });
+        expect(rows).toHaveLength(0);
+        // Ni inserta filas de un tenant ni toca tablas sin permiso de insercion nula.
+        await expect(
+          OutboxJobModel.create(
+            { tenantId: seed.a.id, type: "revalidate", idempotencyKey: "system-a", payload: {} },
+            { returning: false },
+          ),
+        ).rejects.toThrow(/system/);
+        await expect(
+          UserModel.create({
+            tenantId: null,
+            role: "agent",
+            email: "s@example.com",
+            emailNorm: "s@example.com",
+            name: "S",
+            passwordHash: "h",
+            totpSecretEnc: null,
+          }),
+        ).rejects.toThrow(/system/);
+        await expect(
+          OutboxJobModel.update({ status: "done" }, { where: { id: seed.a.outboxId } }),
+        ).rejects.toThrow(/system/);
+      });
+      const { rows } = await migrator.query(
+        `SELECT 1 FROM "ErrorLog" WHERE "fingerprint" = 'fp-system-global' AND "tenantId" IS NULL`,
+      );
+      expect(rows).toHaveLength(1);
     });
   });
 
@@ -583,7 +784,7 @@ describe("aislamiento · contexto de transaccion, guard del ORM y SEC-12 (Postgr
           resolveActor: (req: TestRequest) => {
             const actor = req.sessionActor;
             if (!actor) return undefined;
-            if (actor.superadmin) return { kind: "superadmin" };
+            if (actor.superadmin) return { kind: "superadmin", userId: seed.superadminId };
             return { kind: "tenant", tenantId: actor.tenantId! };
           },
         }),

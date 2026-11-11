@@ -7,6 +7,17 @@ import { migration as m005 } from "./005-create-audit-and-error-log.js";
 import { migration as m006 } from "./006-create-outbox-job.js";
 import { migration as m007 } from "./007-rls-and-grants.js";
 import { migration as m008 } from "./008-auth-lookup-functions.js";
+import { migration as m009 } from "./009-user-name-and-error-fingerprint.js";
 
 /** Registro explicito y ordenado: funciona igual con `tsx` y con `dist/` (sin globs de archivos). */
-export const MIGRATIONS: readonly Migration[] = [m001, m002, m003, m004, m005, m006, m007, m008];
+export const MIGRATIONS: readonly Migration[] = [
+  m001,
+  m002,
+  m003,
+  m004,
+  m005,
+  m006,
+  m007,
+  m008,
+  m009,
+];

@@ -20,6 +20,14 @@ const ROLE_BY_KIND: Record<ContextKind, string> = {
   superadmin: "superadmin",
 };
 
+/** Datos extra del contexto superadmin (ver `withSuperadminContext`). */
+export interface SuperadminOptions {
+  /** Usuario superadmin ya autenticado con 2FA: habilita SOLO sus propias filas sin tenant. */
+  userId?: string;
+  /** Tenant sobre el que registra su `AuditLog`: lo consulta solo la politica de INSERT de AuditLog. */
+  auditTenantId?: string;
+}
+
 /**
  * Fija el contexto de la transaccion. Se usa `set_config(nombre, valor, true)` y no `SET LOCAL`
  * porque `SET` no admite parametros (habria que interpolar). El tercer argumento `true` equivale a
@@ -29,12 +37,21 @@ const ROLE_BY_KIND: Record<ContextKind, string> = {
 async function applyContext(
   sequelize: Sequelize,
   transaction: Transaction,
-  kind: ContextKind,
-  tenantId: string | null,
+  context: Omit<TenancyContext, "transaction">,
 ): Promise<void> {
   await sequelize.query(
-    "SELECT set_config('app.tenant_id', $1, true), set_config('app.role', $2, true)",
-    { bind: [tenantId ?? "", ROLE_BY_KIND[kind]], type: QueryTypes.SELECT, transaction },
+    `SELECT set_config('app.tenant_id', $1, true), set_config('app.role', $2, true),
+            set_config('app.user_id', $3, true), set_config('app.audit_tenant_id', $4, true)`,
+    {
+      bind: [
+        context.tenantId ?? "",
+        ROLE_BY_KIND[context.kind],
+        context.userId ?? "",
+        context.auditTenantId ?? "",
+      ],
+      type: QueryTypes.SELECT,
+      transaction,
+    },
   );
 }
 
@@ -44,34 +61,52 @@ export interface OpenContext {
   rollback(): Promise<void>;
 }
 
+export interface ContextSpec {
+  kind: ContextKind;
+  /** Solo el contexto `tenant` lo lleva. El superadmin y `system` nunca fijan `app.tenant_id`. */
+  tenantId?: string;
+  userId?: string;
+  auditTenantId?: string;
+}
+
 /**
  * Abre la transaccion con su contexto ya fijado. El que llama debe terminarla con `commit` o
  * `rollback` (lo usan los helpers `with*Context` y el middleware de request). Una transaccion = un
  * solo contexto: no se anidan (un tenant por transaccion).
  */
-export async function openContext(
-  sequelize: Sequelize,
-  kind: ContextKind,
-  tenantId: string | null,
-): Promise<OpenContext> {
+export async function openContext(sequelize: Sequelize, spec: ContextSpec): Promise<OpenContext> {
   if (getContext()) {
     throw new TenancyError("Ya hay un contexto activo: un tenant por transaccion, no se anidan");
   }
-  if (tenantId !== null && !isUuid(tenantId)) {
-    throw new TenancyError("tenantId invalido");
+  const { kind } = spec;
+  if (kind === "tenant" && !isUuid(spec.tenantId)) {
+    throw new TenancyError("El contexto de tenant exige un tenantId valido");
   }
-  if (kind === "tenant" && tenantId === null) {
-    throw new TenancyError("El contexto de tenant exige tenantId");
+  if (kind !== "tenant" && spec.tenantId !== undefined) {
+    throw new TenancyError("Solo el contexto de tenant fija app.tenant_id");
   }
+  for (const value of [spec.userId, spec.auditTenantId]) {
+    if (value !== undefined && !isUuid(value)) throw new TenancyError("identificador invalido");
+  }
+  if (kind !== "superadmin" && (spec.userId !== undefined || spec.auditTenantId !== undefined)) {
+    throw new TenancyError("userId y auditTenantId son solo del contexto superadmin");
+  }
+
+  const base = {
+    kind,
+    tenantId: spec.tenantId ?? null,
+    userId: spec.userId ?? null,
+    auditTenantId: spec.auditTenantId ?? null,
+  };
   const transaction = await sequelize.transaction();
   try {
-    await applyContext(sequelize, transaction, kind, tenantId);
+    await applyContext(sequelize, transaction, base);
   } catch (error) {
     await transaction.rollback().catch(() => undefined);
     throw error;
   }
   return {
-    context: { kind, tenantId, transaction },
+    context: { ...base, transaction },
     commit: () => transaction.commit(),
     rollback: () => transaction.rollback(),
   };
@@ -79,11 +114,10 @@ export async function openContext(
 
 async function run<T>(
   sequelize: Sequelize,
-  kind: ContextKind,
-  tenantId: string | null,
+  spec: ContextSpec,
   fn: (context: TenancyContext) => Promise<T>,
 ): Promise<T> {
-  const open = await openContext(sequelize, kind, tenantId);
+  const open = await openContext(sequelize, spec);
   try {
     const result = await runWithContext(open.context, () => fn(open.context));
     await open.commit();
@@ -100,8 +134,7 @@ export function withTenantContext<T>(
   tenantId: string,
   fn: (context: TenancyContext) => Promise<T>,
 ): Promise<T> {
-  if (!isUuid(tenantId)) return Promise.reject(new TenancyError("tenantId invalido"));
-  return run(sequelize, "tenant", tenantId, fn);
+  return run(sequelize, { kind: "tenant", tenantId }, fn);
 }
 
 /** Job del worker que lista tenants (D20). Sin acceso a datos de ningun tenant. */
@@ -109,17 +142,18 @@ export function withSystemContext<T>(
   sequelize: Sequelize,
   fn: (context: TenancyContext) => Promise<T>,
 ): Promise<T> {
-  return run(sequelize, "system", null, fn);
+  return run(sequelize, { kind: "system" }, fn);
 }
 
 /**
- * Backoffice (D20). Llamar SOLO despues de autenticar al superadmin con 2FA. Con `tenantId` opera
- * ademas bajo el aislamiento de ese tenant (por ejemplo, para registrar su `AuditLog`).
+ * Backoffice (D20). Llamar SOLO despues de autenticar al superadmin con 2FA. El superadmin NUNCA fija
+ * `app.tenant_id`: no hereda el aislamiento de ningun tenant ni lee sus datos de usuarios ni personales.
+ * Para registrar la auditoria de una accion sobre un tenant usa `auditTenantId` (solo INSERT de AuditLog).
  */
 export function withSuperadminContext<T>(
   sequelize: Sequelize,
   fn: (context: TenancyContext) => Promise<T>,
-  options: { tenantId?: string } = {},
+  options: SuperadminOptions = {},
 ): Promise<T> {
-  return run(sequelize, "superadmin", options.tenantId ?? null, fn);
+  return run(sequelize, { kind: "superadmin", ...options }, fn);
 }

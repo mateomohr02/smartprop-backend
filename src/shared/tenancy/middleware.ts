@@ -2,14 +2,16 @@ import type { Request, RequestHandler, Response } from "express";
 import type { Sequelize } from "sequelize";
 import { AppError } from "../errors/AppError.js";
 import { runWithContext } from "./context.js";
-import { openContext } from "./with-context.js";
+import { openContext, type ContextSpec } from "./with-context.js";
 
 /**
  * Actor ya autenticado. Lo produce un middleware anterior (sesion del panel o firma HMAC del sitio),
  * NUNCA el body, la URL ni los headers del navegador.
  */
 export type RequestActor =
-  { kind: "tenant"; tenantId: string } | { kind: "superadmin"; tenantId?: string };
+  | { kind: "tenant"; tenantId: string }
+  /** Superadmin con 2FA ya validado: `userId` es el de la sesion; nunca lleva `tenantId`. */
+  | { kind: "superadmin"; userId: string; auditTenantId?: string };
 
 export interface TenantTransactionOptions {
   sequelize: Sequelize;
@@ -39,8 +41,11 @@ export function createTenantTransactionMiddleware(
       return;
     }
 
-    const tenantId = actor.tenantId ?? null;
-    openContext(sequelize, actor.kind, tenantId).then(
+    const spec: ContextSpec =
+      actor.kind === "tenant"
+        ? { kind: "tenant", tenantId: actor.tenantId }
+        : { kind: "superadmin", userId: actor.userId, auditTenantId: actor.auditTenantId };
+    openContext(sequelize, spec).then(
       (open) => {
         let settled = false;
         const originalEnd = res.end as unknown as EndFn;

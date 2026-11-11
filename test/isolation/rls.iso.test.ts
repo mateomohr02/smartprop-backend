@@ -1,5 +1,6 @@
 import type { Client } from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { tenantIsolationPolicy } from "../../src/db/rls.js";
 import { countRows, expectSqlState, inContext } from "../../test-utils/db-context.js";
 import { startPostgres, type TestPostgres } from "../../test-utils/postgres.js";
 import { seedTwoTenants, type SeedResult } from "../../test-utils/seed.js";
@@ -368,19 +369,45 @@ describe("aislamiento · roles, RLS y privilegios (Postgres real, rol app)", () 
       );
       const tables = [...new Set(rows.map((row) => row.tablename))].sort();
       for (const pii of PII_TABLES) expect(tables).not.toContain(pii);
-      // Solo las tablas que el backoffice necesita segun D20.
-      expect(tables).toEqual([...SUPERADMIN_TABLES].sort());
+      // Solo las tablas de D20 mas las filas propias del superadmin (ampliacion de D20).
+      expect(tables).toEqual([...SUPERADMIN_TABLES, "RefreshToken", "User"].sort());
+      for (const table of ["User", "RefreshToken"]) {
+        const { rows: self } = await migrator.query<{
+          qual: string | null;
+          with_check: string | null;
+        }>(
+          `SELECT qual, with_check FROM pg_policies
+           WHERE schemaname = 'public' AND tablename = $1 AND policyname LIKE 'superadmin_%'`,
+          [table],
+        );
+        for (const policy of self) {
+          const text = `${policy.qual ?? ""} ${policy.with_check ?? ""}`;
+          expect(text, table).toContain("app.user_id");
+          expect(text, table).toContain("IS NULL");
+        }
+      }
     });
 
-    it("la politica de superadmin es solo lectura salvo en Tenant", async () => {
+    it("las politicas de superadmin: lectura, su AuditLog, sus propias filas y Tenant; nunca DELETE", async () => {
       const { rows } = await migrator.query<{ tablename: string; cmd: string }>(
         `SELECT tablename, cmd FROM pg_policies
          WHERE schemaname = 'public' AND policyname LIKE 'superadmin_%' ORDER BY tablename`,
       );
-      for (const policy of rows) {
-        if (policy.tablename === "Tenant") expect(policy.cmd).toBe("ALL");
-        else expect(policy.cmd, policy.tablename).toBe("SELECT");
-      }
+      const summary = rows.map((policy) => `${policy.tablename}:${policy.cmd}`).sort();
+      expect(summary).toEqual(
+        [
+          "AuditLog:INSERT", // superadmin_audit_insert
+          "AuditLog:SELECT",
+          "ErrorLog:SELECT",
+          "OutboxJob:SELECT",
+          "RefreshToken:INSERT",
+          "RefreshToken:SELECT",
+          "RefreshToken:UPDATE",
+          "Tenant:ALL",
+          "User:SELECT",
+          "User:UPDATE",
+        ].sort(),
+      );
     });
 
     it("con app.role = 'superadmin' las tablas de datos personales que existan devuelven 0 filas", async () => {
@@ -396,14 +423,10 @@ describe("aislamiento · roles, RLS y privilegios (Postgres real, rol app)", () 
     });
 
     it("la receta de politicas deja a una tabla de datos personales sin acceso de superadmin ni system", async () => {
-      // Tabla de prueba con la receta de la skill (RLS + FORCE + tenant_isolation) y sin politica de superadmin.
+      // Tabla de prueba con la receta compartida (tenantIsolationPolicy) y sin politica de superadmin.
       await migrator.query(`
         CREATE TABLE "PiiProbe" ("id" uuid PRIMARY KEY DEFAULT gen_random_uuid(), "tenantId" uuid NOT NULL REFERENCES "Tenant"("id"));
-        ALTER TABLE "PiiProbe" ENABLE ROW LEVEL SECURITY;
-        ALTER TABLE "PiiProbe" FORCE ROW LEVEL SECURITY;
-        CREATE POLICY tenant_isolation ON "PiiProbe"
-          USING ("tenantId" = NULLIF(current_setting('app.tenant_id', true), '')::uuid)
-          WITH CHECK ("tenantId" = NULLIF(current_setting('app.tenant_id', true), '')::uuid);
+        ${tenantIsolationPolicy("PiiProbe")}
         GRANT SELECT, INSERT, UPDATE, DELETE ON "PiiProbe" TO app;
         INSERT INTO "PiiProbe" ("tenantId") VALUES ('${seed.a.id}'), ('${seed.b.id}');
       `);
@@ -414,9 +437,9 @@ describe("aislamiento · roles, RLS y privilegios (Postgres real, rol app)", () 
         await inContext(app, { role: "system" }, async (c) => {
           expect(await countRows(c, "PiiProbe")).toBe(0);
         });
-        // Superadmin actuando dentro de un tenant concreto sigue viendo solo ese tenant (no es un pase libre).
+        // Superadmin con un tenant en el contexto sigue sin ver nada (no hereda tenant_isolation).
         await inContext(app, { role: "superadmin", tenantId: seed.a.id }, async (c) => {
-          expect(await countRows(c, "PiiProbe")).toBe(1);
+          expect(await countRows(c, "PiiProbe")).toBe(0);
         });
         await inContext(app, { tenantId: seed.a.id }, async (c) => {
           expect(await countRows(c, "PiiProbe")).toBe(1);
@@ -479,13 +502,323 @@ describe("aislamiento · roles, RLS y privilegios (Postgres real, rol app)", () 
       );
     });
 
-    it("superadmin que opera sobre un tenant concreto puede registrar su AuditLog (aislamiento del tenant)", async () => {
-      await inContext(app, { role: "superadmin", tenantId: seed.a.id }, async (c) => {
+    it("superadmin registra el AuditLog de un tenant con app.audit_tenant_id", async () => {
+      await inContext(app, { role: "superadmin", auditTenantId: seed.a.id }, async (c) => {
         const inserted = await c.query(
           `INSERT INTO "AuditLog" ("tenantId","entity","entityId","action") VALUES ($1,'Tenant',$1,'update')`,
           [seed.a.id],
         );
         expect(inserted.rowCount).toBe(1);
+      });
+    });
+  });
+
+  describe("B1 · el superadmin nunca hereda el aislamiento de un tenant (D20, SEC-11)", () => {
+    const TENANT_USER_TABLES = ["User", "RefreshToken", "Invitation", "PasswordResetToken"];
+    const insertUserA = `INSERT INTO "User" ("tenantId","role","email","emailNorm","name","passwordHash")
+                         VALUES ($1,'agent','intruso@example.com','intruso@example.com','Intruso','h')`;
+
+    it("aunque se fije app.tenant_id junto a app.role = 'superadmin', tenant_isolation no concede nada", async () => {
+      await inContext(app, { role: "superadmin", tenantId: seed.a.id }, async (c) => {
+        for (const table of TENANT_USER_TABLES) {
+          expect(await countRows(c, table), table).toBe(0);
+        }
+        expect(await countRows(c, "ErrorLog", `"tenantId" = '${seed.a.id}'`)).toBe(1);
+      });
+      await inContext(app, { role: "superadmin", tenantId: seed.a.id }, (c) =>
+        expectSqlState(c.query(insertUserA, [seed.a.id]), "42501"),
+      );
+      await inContext(app, { role: "superadmin", tenantId: seed.a.id }, async (c) => {
+        const updated = await c.query(
+          `UPDATE "User" SET "isActive" = false WHERE "tenantId" = $1`,
+          [seed.a.id],
+        );
+        expect(updated.rowCount).toBe(0);
+        const deleted = await c.query(`DELETE FROM "Invitation" WHERE "tenantId" = $1`, [
+          seed.a.id,
+        ]);
+        expect(deleted.rowCount).toBe(0);
+      });
+      await inContext(app, { role: "system", tenantId: seed.a.id }, async (c) => {
+        for (const table of TENANT_USER_TABLES) {
+          expect(await countRows(c, table), `system+tenant ${table}`).toBe(0);
+        }
+      });
+    });
+
+    it("la tabla de PII de prueba tampoco es visible ni escribible con superadmin + tenant", async () => {
+      await migrator.query(`
+        CREATE TABLE "PiiProbe" ("id" uuid PRIMARY KEY DEFAULT gen_random_uuid(), "tenantId" uuid NOT NULL REFERENCES "Tenant"("id"));
+        ${tenantIsolationPolicy("PiiProbe")}
+        GRANT SELECT, INSERT, UPDATE, DELETE ON "PiiProbe" TO app;
+        INSERT INTO "PiiProbe" ("tenantId") VALUES ('${seed.a.id}'), ('${seed.b.id}');
+      `);
+      try {
+        await inContext(app, { role: "superadmin", tenantId: seed.a.id }, async (c) => {
+          expect(await countRows(c, "PiiProbe")).toBe(0);
+        });
+        await inContext(app, { role: "superadmin", tenantId: seed.a.id }, (c) =>
+          expectSqlState(
+            c.query(`INSERT INTO "PiiProbe" ("tenantId") VALUES ($1)`, [seed.a.id]),
+            "42501",
+          ),
+        );
+        await inContext(app, { role: "superadmin", auditTenantId: seed.a.id }, async (c) => {
+          expect(await countRows(c, "PiiProbe")).toBe(0);
+        });
+        await inContext(app, { role: "superadmin", userId: seed.superadminId }, async (c) => {
+          expect(await countRows(c, "PiiProbe")).toBe(0);
+        });
+        await inContext(app, { tenantId: seed.a.id }, async (c) => {
+          expect(await countRows(c, "PiiProbe")).toBe(1);
+        });
+      } finally {
+        await migrator.query(`DROP TABLE "PiiProbe"`);
+      }
+    });
+
+    it("app.audit_tenant_id solo habilita el INSERT de AuditLog con rol superadmin, no lecturas del tenant", async () => {
+      await inContext(app, { role: "superadmin", auditTenantId: seed.a.id }, async (c) => {
+        for (const table of TENANT_USER_TABLES) {
+          expect(await countRows(c, table), table).toBe(0);
+        }
+        const inserted = await c.query(
+          `INSERT INTO "AuditLog" ("tenantId","entity","entityId","action") VALUES ($1,'Tenant',$1,'update')`,
+          [seed.a.id],
+        );
+        expect(inserted.rowCount).toBe(1);
+        await expectSqlState(
+          c.query(
+            `INSERT INTO "AuditLog" ("tenantId","entity","entityId","action") VALUES ($1,'Tenant',$1,'update')`,
+            [seed.b.id],
+          ),
+          "42501",
+        );
+      });
+      // Sin rol superadmin, auditTenantId no sirve de nada.
+      for (const ctx of [
+        { auditTenantId: seed.a.id },
+        { role: "system" as const, auditTenantId: seed.a.id },
+      ]) {
+        await inContext(app, ctx, (c) =>
+          expectSqlState(
+            c.query(
+              `INSERT INTO "AuditLog" ("tenantId","entity","entityId","action") VALUES ($1,'Tenant',$1,'update')`,
+              [seed.a.id],
+            ),
+            "42501",
+          ),
+        );
+      }
+      // Un tenant no puede auditar a otro mediante ese GUC.
+      await inContext(app, { tenantId: seed.a.id, auditTenantId: seed.b.id }, (c) =>
+        expectSqlState(
+          c.query(
+            `INSERT INTO "AuditLog" ("tenantId","entity","entityId","action") VALUES ($1,'Tenant',$1,'update')`,
+            [seed.b.id],
+          ),
+          "42501",
+        ),
+      );
+    });
+  });
+
+  describe("Ampliacion de D20 · filas con tenantId nulo", () => {
+    it("el superadmin solo ve y edita SU fila de User (app.user_id), sin INSERT ni DELETE", async () => {
+      await inContext(app, { role: "superadmin", userId: seed.superadminId }, async (c) => {
+        const { rows } = await c.query<{ id: string }>(`SELECT "id" FROM "User"`);
+        expect(rows.map((row) => row.id)).toEqual([seed.superadminId]);
+        const own = await c.query(`UPDATE "User" SET "name" = 'Root 2' WHERE "id" = $1`, [
+          seed.superadminId,
+        ]);
+        expect(own.rowCount).toBe(1);
+        const others = await c.query(`UPDATE "User" SET "name" = 'x' WHERE "id" <> $1`, [
+          seed.superadminId,
+        ]);
+        expect(others.rowCount).toBe(0);
+        const deleted = await c.query(`DELETE FROM "User"`);
+        expect(deleted.rowCount).toBe(0);
+      });
+      await inContext(app, { role: "superadmin", userId: seed.superadminId }, (c) =>
+        expectSqlState(
+          c.query(
+            `INSERT INTO "User" ("tenantId","role","email","emailNorm","name","passwordHash","totpSecretEnc")
+             VALUES (NULL,'superadmin','r2@example.com','r2@example.com','R2','h','enc')`,
+          ),
+          "42501",
+        ),
+      );
+      // No puede reasignarse una fila a otro tenant ni cambiar de dueño.
+      await inContext(app, { role: "superadmin", userId: seed.superadminId }, (c) =>
+        expectSqlState(
+          c.query(`UPDATE "User" SET "id" = gen_random_uuid() WHERE "id" = $1`, [
+            seed.superadminId,
+          ]),
+          "42501",
+        ),
+      );
+    });
+
+    it("el superadmin con otro app.user_id (o sin el) no ve la fila del superadmin; un tenant tampoco", async () => {
+      for (const ctx of [
+        { role: "superadmin" as const, userId: seed.a.ownerId },
+        { role: "superadmin" as const },
+        { role: "system" as const, userId: seed.superadminId },
+        { userId: seed.superadminId },
+        { tenantId: seed.a.id, userId: seed.superadminId },
+      ]) {
+        await inContext(app, ctx, async (c) => {
+          expect(await countRows(c, "User", `"tenantId" IS NULL`), JSON.stringify(ctx)).toBe(0);
+          expect(
+            await countRows(c, "RefreshToken", `"tenantId" IS NULL`),
+            JSON.stringify(ctx),
+          ).toBe(0);
+        });
+      }
+    });
+
+    it("RefreshToken: el superadmin lee, inserta y rota solo los suyos; no borra", async () => {
+      await inContext(app, { role: "superadmin", userId: seed.superadminId }, async (c) => {
+        expect(await countRows(c, "RefreshToken")).toBe(1);
+        const inserted = await c.query(
+          `INSERT INTO "RefreshToken" ("userId","tenantId","tokenHash","familyId","expiresAt")
+           VALUES ($1,NULL,'rt-root-2',gen_random_uuid(), now() + interval '30 days')`,
+          [seed.superadminId],
+        );
+        expect(inserted.rowCount).toBe(1);
+        const rotated = await c.query(
+          `UPDATE "RefreshToken" SET "revokedAt" = now() WHERE "userId" = $1`,
+          [seed.superadminId],
+        );
+        expect(rotated.rowCount).toBe(2);
+        const deleted = await c.query(`DELETE FROM "RefreshToken"`);
+        expect(deleted.rowCount).toBe(0);
+      });
+      await inContext(app, { role: "superadmin", userId: seed.superadminId }, (c) =>
+        expectSqlState(
+          c.query(
+            `INSERT INTO "RefreshToken" ("userId","tenantId","tokenHash","familyId","expiresAt")
+             VALUES ($1,NULL,'rt-ajeno',gen_random_uuid(), now() + interval '30 days')`,
+            [seed.a.ownerId],
+          ),
+          "42501",
+        ),
+      );
+      await inContext(app, { role: "superadmin", userId: seed.superadminId }, (c) =>
+        expectSqlState(
+          c.query(
+            `INSERT INTO "RefreshToken" ("userId","tenantId","tokenHash","familyId","expiresAt")
+             VALUES ($1,$2,'rt-de-tenant',gen_random_uuid(), now() + interval '30 days')`,
+            [seed.a.ownerId, seed.a.id],
+          ),
+          "42501",
+        ),
+      );
+    });
+
+    it("AuditLog, ErrorLog y OutboxJob: system y superadmin insertan filas sin tenant; nadie mas, nada mas", async () => {
+      const insertsByTable: Record<string, string> = {
+        AuditLog: `INSERT INTO "AuditLog" ("tenantId","entity","entityId","action") VALUES (NULL,'Tenant',gen_random_uuid(),'create')`,
+        ErrorLog: `INSERT INTO "ErrorLog" ("fingerprint","source","errorType","message") VALUES ('fp-' || gen_random_uuid(),'api','Error','global')`,
+        OutboxJob: `INSERT INTO "OutboxJob" ("type","idempotencyKey") VALUES ('admin_alert','global-' || gen_random_uuid())`,
+      };
+      for (const [table, sql] of Object.entries(insertsByTable)) {
+        for (const ctx of [{ role: "system" as const }, { role: "superadmin" as const }]) {
+          await inContext(app, ctx, async (c) => {
+            const inserted = await c.query(sql);
+            expect(inserted.rowCount, `${table} ${ctx.role}`).toBe(1);
+          });
+        }
+        // Un tenant no inserta filas sin tenant, ni sin contexto.
+        await inContext(app, { tenantId: seed.a.id }, (c) => expectSqlState(c.query(sql), "42501"));
+        await inContext(app, null, (c) => expectSqlState(c.query(sql), "42501"));
+        // Con RETURNING, `system` no puede leer lo insertado: la API usa returning:false.
+        await inContext(app, { role: "system" }, (c) =>
+          expectSqlState(c.query(`${sql} RETURNING "id"`), "42501"),
+        );
+        // `system` no lee, modifica ni borra ninguna fila (sin tenant o de un tenant).
+        await inContext(app, { role: "system" }, async (c) => {
+          expect(await countRows(c, table), table).toBe(0);
+          if (table !== "AuditLog") {
+            const updated = await c.query(`UPDATE "${table}" SET "createdAt" = now()`);
+            expect(updated.rowCount, table).toBe(0);
+            const deleted = await c.query(`DELETE FROM "${table}"`);
+            expect(deleted.rowCount, table).toBe(0);
+          }
+        });
+        // El superadmin lee todo, incluidas las filas sin tenant, pero no las modifica.
+        await inContext(app, { role: "superadmin" }, async (c) => {
+          expect(await countRows(c, table, `"tenantId" IS NULL`), table).toBeGreaterThan(0);
+          if (table !== "AuditLog") {
+            const updated = await c.query(`UPDATE "${table}" SET "createdAt" = now()`);
+            expect(updated.rowCount, table).toBe(0);
+          }
+        });
+        // Un tenant nunca ve las filas sin tenant.
+        await inContext(app, { tenantId: seed.a.id }, async (c) => {
+          expect(await countRows(c, table, `"tenantId" IS NULL`), table).toBe(0);
+        });
+      }
+    });
+
+    it("AuditLog sigue sin UPDATE ni DELETE para todos, tambien sobre filas sin tenant", async () => {
+      for (const ctx of [
+        { role: "system" as const },
+        { role: "superadmin" as const },
+        { tenantId: seed.a.id },
+      ]) {
+        await inContext(app, ctx, (c) =>
+          expectSqlState(c.query(`UPDATE "AuditLog" SET "action" = 'x'`), "42501"),
+        );
+        await inContext(app, ctx, (c) =>
+          expectSqlState(c.query(`DELETE FROM "AuditLog"`), "42501"),
+        );
+      }
+    });
+  });
+
+  describe("M1 · columnas de Tenant que puede editar un contexto de tenant", () => {
+    it("el tenant edita legalName, cuit y brokerLicense", async () => {
+      await inContext(app, { tenantId: seed.a.id }, async (c) => {
+        const updated = await c.query(
+          `UPDATE "Tenant" SET "legalName" = 'A SA', "cuit" = '20123456786', "brokerLicense" = 'M-1', "updatedAt" = now()
+           WHERE "id" = $1`,
+          [seed.a.id],
+        );
+        expect(updated.rowCount).toBe(1);
+      });
+    });
+
+    it.each([
+      ["status", `'blocked'`],
+      ["siteApiKeyEnc", `'enc:otra'`],
+      ["revalidateSecretEnc", `'enc:otra'`],
+      ["wave", `'w9'`],
+      ["domain", `'otro.example.com'`],
+      ["siteUrl", `'https://otro.example.com'`],
+      ["vercelProjectId", `'prj_x'`],
+      ["slug", `'otro-slug'`],
+      ["timezone", `'America/Sao_Paulo'`],
+    ])("el tenant NO puede modificar %s", async (column, value) => {
+      await inContext(app, { tenantId: seed.a.id }, (c) =>
+        expectSqlState(
+          c.query(`UPDATE "Tenant" SET "${column}" = ${value} WHERE "id" = $1`, [seed.a.id]),
+          "42501",
+        ),
+      );
+    });
+
+    it("el superadmin si puede modificarlas; system no tiene UPDATE sobre Tenant", async () => {
+      await inContext(app, { role: "superadmin" }, async (c) => {
+        const updated = await c.query(
+          `UPDATE "Tenant" SET "status" = 'past_due', "wave" = 'w1', "domain" = 'a.example.com' WHERE "id" = $1`,
+          [seed.a.id],
+        );
+        expect(updated.rowCount).toBe(1);
+      });
+      await inContext(app, { role: "system" }, async (c) => {
+        const updated = await c.query(`UPDATE "Tenant" SET "status" = 'blocked'`);
+        expect(updated.rowCount).toBe(0);
       });
     });
   });

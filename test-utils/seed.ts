@@ -44,9 +44,9 @@ async function seedTenant(client: Client, key: "a" | "b"): Promise<SeededTenant>
   const user = (role: string, email: string) =>
     id(
       client,
-      `INSERT INTO "User" ("tenantId","role","email","emailNorm","passwordHash")
-       VALUES ($1,$2,$3,$3,$4) RETURNING "id"`,
-      [tenantId, role, email, `hash-de-prueba-${key}`],
+      `INSERT INTO "User" ("tenantId","role","email","emailNorm","name","passwordHash")
+       VALUES ($1,$2,$3,$3,$5,$4) RETURNING "id"`,
+      [tenantId, role, email, `hash-de-prueba-${key}`, `Usuario ${role} ${key}`],
     );
   const ownerEmail = `owner-${key}@example.com`;
   const agentEmail = `owner-${key}2@example.com`;
@@ -63,9 +63,9 @@ async function seedTenant(client: Client, key: "a" | "b"): Promise<SeededTenant>
   const invitationHash = `inv-hash-${key}`;
   const invitationId = await id(
     client,
-    `INSERT INTO "Invitation" ("tenantId","emailNorm","role","tokenHash","expiresAt")
-     VALUES ($1,$2,'agent',$3, now() + interval '7 days') RETURNING "id"`,
-    [tenantId, `invitado-${key}@example.com`, invitationHash],
+    `INSERT INTO "Invitation" ("tenantId","emailNorm","name","role","tokenHash","expiresAt")
+     VALUES ($1,$2,$4,'agent',$3, now() + interval '7 days') RETURNING "id"`,
+    [tenantId, `invitado-${key}@example.com`, invitationHash, `Invitado ${key}`],
   );
   const resetHash = `reset-hash-${key}`;
   const resetId = await id(
@@ -124,8 +124,8 @@ export async function seedTwoTenants(migrator: Client): Promise<SeedResult> {
   const superadminEmail = "root@example.com";
   const superadminId = await id(
     migrator,
-    `INSERT INTO "User" ("tenantId","role","email","emailNorm","passwordHash","totpSecretEnc")
-     VALUES (NULL,'superadmin',$1,$1,'hash-root','enc:totp') RETURNING "id"`,
+    `INSERT INTO "User" ("tenantId","role","email","emailNorm","name","passwordHash","totpSecretEnc")
+     VALUES (NULL,'superadmin',$1,$1,'Root','hash-root','enc:totp') RETURNING "id"`,
     [superadminEmail],
   );
   const superadminRefreshHash = "rt-hash-root";

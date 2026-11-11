@@ -29,6 +29,8 @@ export interface TestPostgres {
   readonly migratorUri: string;
   /** URI del rol `readonly`. */
   readonly readonlyUri: string;
+  /** Claves aleatorias de los roles de esta corrida (para repetir el bootstrap en pruebas). */
+  readonly rolePasswords: RolePasswords;
   /** Abre un cliente nuevo (por defecto como `app`) ya conectado; el que llama lo cierra con `end()`. */
   connect(role?: TestRole): Promise<Client>;
   /** Detiene y elimina el contenedor. Es idempotente. */
@@ -89,6 +91,7 @@ export async function startPostgres(options: StartPostgresOptions = {}): Promise
     appUri,
     migratorUri,
     readonlyUri,
+    rolePasswords: passwords,
     async connect(role = "app") {
       const uri = {
         superuser: connectionUri,

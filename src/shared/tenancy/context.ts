@@ -4,16 +4,20 @@ import type { Transaction } from "sequelize";
 /**
  * Quien opera dentro de la transaccion (D20):
  * - `tenant`: un request autenticado/firmado o un job trabajando sobre UN tenant (`app.tenant_id`).
- * - `superadmin`: backoffice; `app.role = 'superadmin'` (tras validar el 2FA). Puede llevar ademas un
- *   `tenantId` cuando opera sobre un tenant concreto (por ejemplo, para escribir su `AuditLog`).
+ * - `superadmin`: backoffice; `app.role = 'superadmin'` (tras validar el 2FA). Nunca lleva `tenantId`.
+ *   `userId` habilita sus propias filas sin tenant; `auditTenantId`, el INSERT de su `AuditLog`.
  * - `system`: proceso del worker que solo lista `Tenant`/`Subscription`; `app.role = 'system'`.
  */
 export type ContextKind = "tenant" | "system" | "superadmin";
 
 export interface TenancyContext {
   readonly kind: ContextKind;
-  /** Nulo en `system` y en `superadmin` sin tenant. */
+  /** Solo en el contexto `tenant`; nulo en `system` y `superadmin`. */
   readonly tenantId: string | null;
+  /** Solo `superadmin`: su usuario (app.user_id). */
+  readonly userId: string | null;
+  /** Solo `superadmin`: tenant de su `AuditLog` (app.audit_tenant_id). */
+  readonly auditTenantId: string | null;
   /** Transaccion abierta con `app.tenant_id` / `app.role` ya fijados (SET LOCAL). */
   readonly transaction: Transaction;
 }

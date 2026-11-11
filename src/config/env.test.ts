@@ -66,8 +66,25 @@ describe("loadBootstrapEnv", () => {
     READONLY_DB_PASSWORD: "r".repeat(16),
   };
 
-  it("parsea un entorno completo", () => {
-    expect(loadBootstrapEnv(complete)).toEqual(complete);
+  it("parsea un entorno completo y aplica los timeouts por defecto", () => {
+    expect(loadBootstrapEnv(complete)).toEqual({
+      ...complete,
+      APP_IDLE_IN_TX_TIMEOUT_MS: 30_000,
+      APP_STATEMENT_TIMEOUT_MS: 15_000,
+    });
+  });
+
+  it("los timeouts del rol app son configurables y se validan", () => {
+    const env = loadBootstrapEnv({
+      ...complete,
+      APP_IDLE_IN_TX_TIMEOUT_MS: "45000",
+      APP_STATEMENT_TIMEOUT_MS: "20000",
+    });
+    expect(env.APP_IDLE_IN_TX_TIMEOUT_MS).toBe(45_000);
+    expect(env.APP_STATEMENT_TIMEOUT_MS).toBe(20_000);
+    expect(() => loadBootstrapEnv({ ...complete, APP_STATEMENT_TIMEOUT_MS: "0" })).toThrow(
+      /APP_STATEMENT_TIMEOUT_MS/,
+    );
   });
 
   it("exige la URL del superusuario y las tres claves", () => {

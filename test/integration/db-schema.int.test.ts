@@ -101,8 +101,8 @@ describe("esquema base · migraciones, CHECKs y modelos (Postgres real)", () => 
     totp?: string | null;
   }): Promise<string> {
     const { rows } = await client.query<{ id: string }>(
-      `INSERT INTO "User" ("tenantId", "role", "email", "emailNorm", "passwordHash", "totpSecretEnc")
-       VALUES ($1, $2, $3, lower($3), 'hash-de-prueba', $4) RETURNING "id"`,
+      `INSERT INTO "User" ("tenantId", "role", "email", "emailNorm", "passwordHash", "totpSecretEnc", "name")
+       VALUES ($1, $2, $3, lower($3), 'hash-de-prueba', $4, 'Nombre') RETURNING "id"`,
       [opts.tenantId, opts.role, opts.email, opts.totp ?? null],
     );
     return rows[0]!.id;
@@ -276,8 +276,8 @@ describe("esquema base · migraciones, CHECKs y modelos (Postgres real)", () => 
 
     it("rechaza un superadmin con tenantId", async () => {
       await expectViolation(
-        `INSERT INTO "User" ("tenantId","role","email","emailNorm","passwordHash","totpSecretEnc")
-         VALUES ($1,'superadmin','s1@example.com','s1@example.com','h','enc')`,
+        `INSERT INTO "User" ("tenantId","role","email","emailNorm","passwordHash","totpSecretEnc","name")
+         VALUES ($1,'superadmin','s1@example.com','s1@example.com','h','enc','Nombre')`,
         [tenantA],
         "User_role_tenant_check",
       );
@@ -285,8 +285,8 @@ describe("esquema base · migraciones, CHECKs y modelos (Postgres real)", () => 
 
     it.each(["owner", "admin", "agent"])("rechaza un %s sin tenantId", async (role) => {
       await expectViolation(
-        `INSERT INTO "User" ("tenantId","role","email","emailNorm","passwordHash")
-         VALUES (NULL,$1,'sin-tenant@example.com','sin-tenant@example.com','h')`,
+        `INSERT INTO "User" ("tenantId","role","email","emailNorm","passwordHash","name")
+         VALUES (NULL,$1,'sin-tenant@example.com','sin-tenant@example.com','h','Nombre')`,
         [role],
         "User_role_tenant_check",
       );
@@ -294,8 +294,8 @@ describe("esquema base · migraciones, CHECKs y modelos (Postgres real)", () => 
 
     it("rechaza un superadmin sin TOTP", async () => {
       await expectViolation(
-        `INSERT INTO "User" ("tenantId","role","email","emailNorm","passwordHash")
-         VALUES (NULL,'superadmin','s2@example.com','s2@example.com','h')`,
+        `INSERT INTO "User" ("tenantId","role","email","emailNorm","passwordHash","name")
+         VALUES (NULL,'superadmin','s2@example.com','s2@example.com','h','Nombre')`,
         [],
         "User_superadmin_totp_check",
       );
@@ -303,8 +303,8 @@ describe("esquema base · migraciones, CHECKs y modelos (Postgres real)", () => 
 
     it("rechaza un rol fuera del enum", async () => {
       await expectViolation(
-        `INSERT INTO "User" ("tenantId","role","email","emailNorm","passwordHash")
-         VALUES ($1,'root','r@example.com','r@example.com','h')`,
+        `INSERT INTO "User" ("tenantId","role","email","emailNorm","passwordHash","name")
+         VALUES ($1,'root','r@example.com','r@example.com','h','Nombre')`,
         [tenantA],
         "User_role_check",
       );
@@ -319,8 +319,8 @@ describe("esquema base · migraciones, CHECKs y modelos (Postgres real)", () => 
 
     it("rechaza un emailNorm con mayusculas", async () => {
       await expectViolation(
-        `INSERT INTO "User" ("tenantId","role","email","emailNorm","passwordHash")
-         VALUES ($1,'agent','Mayus@Example.com','Mayus@Example.com','h')`,
+        `INSERT INTO "User" ("tenantId","role","email","emailNorm","passwordHash","name")
+         VALUES ($1,'agent','Mayus@Example.com','Mayus@Example.com','h','Nombre')`,
         [tenantA],
         "User_emailNorm_lowercase_check",
       );
@@ -330,8 +330,8 @@ describe("esquema base · migraciones, CHECKs y modelos (Postgres real)", () => 
       const tenantB = await insertTenant("user-tenant-b");
       await insertUser({ tenantId: tenantA, role: "agent", email: "Dup@Example.com" });
       await expectViolation(
-        `INSERT INTO "User" ("tenantId","role","email","emailNorm","passwordHash")
-         VALUES ($1,'agent','DUP@example.com','dup@example.com','h')`,
+        `INSERT INTO "User" ("tenantId","role","email","emailNorm","passwordHash","name")
+         VALUES ($1,'agent','DUP@example.com','dup@example.com','h','Nombre')`,
         [tenantB],
         "User_emailNorm_key",
       );
@@ -339,8 +339,8 @@ describe("esquema base · migraciones, CHECKs y modelos (Postgres real)", () => 
 
     it("rechaza un tenantId inexistente (FK)", async () => {
       await expectViolation(
-        `INSERT INTO "User" ("tenantId","role","email","emailNorm","passwordHash")
-         VALUES (gen_random_uuid(),'agent','fk@example.com','fk@example.com','h')`,
+        `INSERT INTO "User" ("tenantId","role","email","emailNorm","passwordHash","name")
+         VALUES (gen_random_uuid(),'agent','fk@example.com','fk@example.com','h','Nombre')`,
         [],
         "User_tenantId_fkey",
       );
@@ -424,8 +424,8 @@ describe("esquema base · migraciones, CHECKs y modelos (Postgres real)", () => 
       );
     });
 
-    const invitation = `INSERT INTO "Invitation" ("tenantId","emailNorm","role","tokenHash","expiresAt")
-                        VALUES ($1,$2,$3,$4, now() + interval '7 days')`;
+    const invitation = `INSERT INTO "Invitation" ("tenantId","emailNorm","role","tokenHash","expiresAt","name")
+                        VALUES ($1,$2,$3,$4, now() + interval '7 days', 'Invitado')`;
 
     it("Invitation: acepta los roles asignables y rechaza owner/superadmin", async () => {
       for (const [index, role] of ASSIGNABLE_ROLES.entries()) {
@@ -565,7 +565,7 @@ describe("esquema base · migraciones, CHECKs y modelos (Postgres real)", () => 
         [],
         "ErrorLog_count_check",
       );
-      await expectViolation(insert, ["fp-0", "api"], "ErrorLog_fingerprint_key");
+      await expectViolation(insert, ["fp-0", "api"], "ErrorLog_tenantId_fingerprint_key");
       for (const status of ERROR_LOG_STATUSES) {
         await client.query(`UPDATE "ErrorLog" SET "status" = $1 WHERE "fingerprint" = 'fp-0'`, [
           status,
@@ -674,6 +674,7 @@ describe("esquema base · migraciones, CHECKs y modelos (Postgres real)", () => 
             role: "agent",
             email: "malo@example.com",
             emailNorm: "malo@example.com",
+            name: "Nombre",
             passwordHash: "h",
             totpSecretEnc: null,
           }),
@@ -692,6 +693,7 @@ describe("esquema base · migraciones, CHECKs y modelos (Postgres real)", () => 
           role: "agent",
           email: "Modelo@Example.com",
           emailNorm: "modelo@example.com",
+          name: "Nombre",
           passwordHash: "h",
           totpSecretEnc: null,
         });
@@ -711,6 +713,7 @@ describe("esquema base · migraciones, CHECKs y modelos (Postgres real)", () => 
         const invite = await InvitationModel.create({
           tenantId: tenant.id,
           emailNorm: "nuevo@example.com",
+          name: "Nombre",
           role: "agent",
           tokenHash: "modelo-inv",
           expiresAt: new Date("2026-11-17T00:00:00Z"),

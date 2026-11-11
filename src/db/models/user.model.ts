@@ -19,6 +19,8 @@ export class UserModel extends Model<
   declare email: string;
   /** Email en minusculas; unico global. */
   declare emailNorm: string;
+  /** Nombre de la persona (1 a 120 caracteres). */
+  declare name: string;
   declare passwordHash: string;
   /** Obligatorio si `role = 'superadmin'` (CHECK en la DB). */
   declare totpSecretEnc: string | null;
@@ -34,6 +36,7 @@ export class UserModel extends Model<
         role: { type: DataTypes.TEXT, allowNull: false },
         email: { type: DataTypes.TEXT, allowNull: false },
         emailNorm: { type: DataTypes.TEXT, allowNull: false },
+        name: { type: DataTypes.TEXT, allowNull: false },
         passwordHash: { type: DataTypes.TEXT, allowNull: false },
         totpSecretEnc: { type: DataTypes.TEXT, allowNull: true },
         isActive: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: true },

@@ -20,7 +20,8 @@ export class TenantGuardError extends Error {
 }
 
 type AnyModel = ModelStatic<Model>;
-type Mode = "read" | "write";
+type Mode = "read" | "update" | "delete";
+type RowMode = "create" | "update" | "delete";
 
 interface GuardedOptions {
   where?: unknown;
@@ -103,12 +104,22 @@ function authorizeWhere(
   if (context.kind === "system") {
     fail(model, "el contexto system no accede a datos de tenant: abra una transaccion por tenant");
   }
-  if (context.tenantId === null) {
-    // superadmin sin tenant: solo lectura de las tablas que D20 le permite.
+  if (context.kind === "superadmin") {
+    // El superadmin no tiene tenant: lee las tablas de infraestructura que D20 le da y accede solo a
+    // SUS filas (User, RefreshToken) identificadas por su userId. Nada mas.
     if (mode === "read" && entry.superadminRead) return;
+    const self = entry.superadminSelf;
+    if (
+      self &&
+      mode !== "delete" &&
+      context.userId &&
+      whereIsBoundTo(where, self.column, context.userId)
+    ) {
+      return;
+    }
     fail(model, "el superadmin sin tenant no puede acceder a esta tabla (D20)");
   }
-  if (!whereIsBoundTo(where, "tenantId", context.tenantId)) {
+  if (context.tenantId === null || !whereIsBoundTo(where, "tenantId", context.tenantId)) {
     fail(model, "el where debe incluir tenantId y coincidir con el del contexto");
   }
 }
@@ -123,7 +134,7 @@ function authorizeRow(
   entry: ModelRegistration,
   context: TenancyContext,
   row: unknown,
-  mode: "create" | "change",
+  mode: RowMode,
 ): void {
   if (entry.scope === "tenant-identity") {
     if (context.kind === "superadmin") return;
@@ -134,19 +145,55 @@ function authorizeRow(
     }
     return;
   }
-  if (context.tenantId === null) {
-    fail(model, "no hay tenant en el contexto: no se escriben filas de tenant (D20)");
-  }
+
   const rowTenant = readField(row, "tenantId");
-  if (typeof rowTenant !== "string" || rowTenant.toLowerCase() !== context.tenantId.toLowerCase()) {
-    fail(model, "la fila no pertenece al tenant del contexto");
-  }
-  if (mode === "change" && row instanceof Model && !row.isNewRecord) {
+  if (mode === "update" && row instanceof Model && !row.isNewRecord) {
     const changed = row.changed();
     if (Array.isArray(changed) && changed.includes("tenantId")) {
       fail(model, "no se puede cambiar el tenantId de una fila");
     }
   }
+
+  if (context.kind === "tenant") {
+    if (
+      context.tenantId === null ||
+      typeof rowTenant !== "string" ||
+      rowTenant.toLowerCase() !== context.tenantId.toLowerCase()
+    ) {
+      fail(model, "la fila no pertenece al tenant del contexto");
+    }
+    return;
+  }
+
+  const isNull = rowTenant === null || rowTenant === undefined;
+  if (context.kind === "system") {
+    // Solo eventos globales: INSERT de filas sin tenant en las tablas que lo permiten.
+    if (mode === "create" && isNull && entry.nullInsert) return;
+    fail(model, "el contexto system solo inserta filas sin tenant en tablas de eventos (D20)");
+  }
+
+  // superadmin: nunca escribe filas de un tenant, salvo su AuditLog (app.audit_tenant_id).
+  const self = entry.superadminSelf;
+  const isOwnRow =
+    self !== undefined &&
+    isNull &&
+    context.userId !== null &&
+    readField(row, self.column) === context.userId;
+  if (mode === "create") {
+    if (isNull && entry.nullInsert) return;
+    if (
+      !isNull &&
+      entry.superadminAuditInsert &&
+      context.auditTenantId !== null &&
+      typeof rowTenant === "string" &&
+      rowTenant.toLowerCase() === context.auditTenantId.toLowerCase()
+    ) {
+      return;
+    }
+    if (isOwnRow && self.create) return;
+  }
+  if (mode === "update" && isOwnRow) return;
+  fail(model, "el superadmin sin tenant no puede escribir esta tabla (D20)");
 }
 
 function checkIncludes(model: AnyModel, context: TenancyContext, include: unknown): void {
@@ -180,7 +227,7 @@ function guardRows(
   entry: ModelRegistration,
   rows: unknown,
   rawOptions: unknown,
-  mode: "create" | "change",
+  mode: RowMode,
 ): void {
   const context = requireContext();
   bindTransaction(model, (rawOptions ?? {}) as GuardedOptions, context);
@@ -228,14 +275,14 @@ function guardModel(model: AnyModel, entry: ModelRegistration): void {
   add("beforeFind", (options: unknown) => guardOptions(model, entry, options, "read"));
   add("beforeCount", (options: unknown) => guardOptions(model, entry, options, "read"));
   add("beforeBulkUpdate", (options: unknown) => {
-    guardOptions(model, entry, options, "write");
+    guardOptions(model, entry, options, "update");
     // `attributes` son los valores a escribir: no se puede mover una fila a otro tenant.
     const values = isRecord(options) ? options.attributes : undefined;
     if (entry.scope === "tenant-column" && isRecord(values) && "tenantId" in values) {
       fail(model, "no se puede cambiar el tenantId de una fila");
     }
   });
-  add("beforeBulkDestroy", (options: unknown) => guardOptions(model, entry, options, "write"));
+  add("beforeBulkDestroy", (options: unknown) => guardOptions(model, entry, options, "delete"));
   add("beforeCreate", (row: unknown, options: unknown) =>
     guardRows(model, entry, row, options, "create"),
   );
@@ -246,21 +293,27 @@ function guardModel(model: AnyModel, entry: ModelRegistration): void {
     guardRows(model, entry, values, options, "create"),
   );
   add("beforeUpdate", (row: unknown, options: unknown) =>
-    guardRows(model, entry, row, options, "change"),
+    guardRows(model, entry, row, options, "update"),
   );
   add("beforeDestroy", (row: unknown, options: unknown) =>
-    guardRows(model, entry, row, options, "change"),
+    guardRows(model, entry, row, options, "delete"),
   );
   add("beforeSave", (row: unknown, options: unknown) =>
-    guardRows(model, entry, row, options, "change"),
+    guardRows(
+      model,
+      entry,
+      row,
+      options,
+      row instanceof Model && row.isNewRecord ? "create" : "update",
+    ),
   );
 
   wrapStatic(model, entry, "sum", 1, "read");
   wrapStatic(model, entry, "min", 1, "read");
   wrapStatic(model, entry, "max", 1, "read");
   wrapStatic(model, entry, "aggregate", 2, "read");
-  wrapStatic(model, entry, "increment", 1, "write");
-  wrapStatic(model, entry, "decrement", 1, "write");
+  wrapStatic(model, entry, "increment", 1, "update");
+  wrapStatic(model, entry, "decrement", 1, "update");
 }
 
 /**
