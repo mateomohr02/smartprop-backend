@@ -8,15 +8,16 @@ import { requireSession } from "../http/locals.js";
  * suscripcion es `Tenant.status` (L11: lo mantiene el job del ciclo de suscripcion). En M8 esta
  * decision pasa a leer `Subscription` bajo el mismo contexto de tenant, sin cambiar la interfaz.
  *
- * Panel bloqueado (L01 A6, L11): `blocked` (dia 7+), `site_suspended`, `canceled` y `purged` responden
- * 403 `SUBSCRIPTION_BLOCKED`. `provisioning` (onboarding en curso) deja pasar: el dueño carga datos
- * antes del primer pago de la suscripcion (supuesto: el diseño no lo define, ver reporte).
+ * LISTA BLANCA (falla cerrado): el panel solo se abre en `active` y `past_due` (dias 0 a 6 de mora,
+ * L11) y `provisioning` (onboarding en curso: el dueño carga datos antes del primer pago; supuesto: el
+ * diseño no lo define, ver reporte). Cualquier otro valor -- `blocked`, `site_suspended`, `canceled`,
+ * `purged`, un estado futuro o un valor inesperado, o un estado ausente -- responde 403
+ * `SUBSCRIPTION_BLOCKED`. Antes era una lista negra: un valor nuevo o corrupto dejaba pasar.
  */
-const PANEL_BLOCKED: ReadonlySet<TenantStatus> = new Set([
-  "blocked",
-  "site_suspended",
-  "canceled",
-  "purged",
+const PANEL_OPEN: ReadonlySet<string> = new Set<TenantStatus>([
+  "active",
+  "past_due",
+  "provisioning",
 ]);
 
 /**
@@ -32,9 +33,9 @@ export function validateSubscription(): RequestHandler {
       return;
     }
     next(
-      session.tenantStatus && PANEL_BLOCKED.has(session.tenantStatus)
-        ? subscriptionBlocked()
-        : undefined,
+      session.tenantStatus && PANEL_OPEN.has(session.tenantStatus)
+        ? undefined
+        : subscriptionBlocked(),
     );
   };
 }

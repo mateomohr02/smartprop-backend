@@ -2,6 +2,7 @@ import { ErrorCodeSchema, type ErrorCode } from "@smartprop/shared";
 import type { ErrorRequestHandler, Request, RequestHandler } from "express";
 import { ZodError } from "zod";
 import { AppError, type ErrorDetail } from "../errors/AppError.js";
+import { CodedError } from "../http/errors.js";
 import { type Clock, systemClock } from "../errorlog/clock.js";
 import {
   databaseErrorInfo,
@@ -17,7 +18,7 @@ import {
 import { getContext } from "../tenancy/context.js";
 
 export const notFoundHandler: RequestHandler = (_req, _res, next) => {
-  next(new AppError("Recurso no encontrado", 404));
+  next(new CodedError("Recurso no encontrado", 404, "NOT_FOUND"));
 };
 
 /** Mensajes fijos que un 5xx puede mostrar tal cual (no llevan datos). El resto es generico. */

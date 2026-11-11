@@ -36,6 +36,16 @@ const EnvSchema = z.object({
    * `X-Forwarded-For` y esquiva el rate limit. 0 = sin proxy (la IP es la del socket).
    */
   TRUST_PROXY_HOPS: z.coerce.number().int().min(0).max(10).default(0),
+  /**
+   * Solo pruebas: permite secretos efimeros aleatorios (JWT y cifrado) cuando faltan. Exige
+   * `NODE_ENV=test` Y una base de datos de loopback (ver `requireSecurityEnv`); en cualquier otro
+   * caso el arranque falla aunque la variable este puesta.
+   */
+  ALLOW_EPHEMERAL_SECRETS: z.enum(["0", "1"]).optional(),
+  /** Vida del refresh token y de la sesion (dias). El diseño fija 30 (modelo-datos, RefreshToken). */
+  REFRESH_TTL_DAYS: z.coerce.number().int().min(1).max(90).default(30),
+  /** Vida de una invitacion (dias). El diseño no la fija: ver reporte M1-04. */
+  INVITATION_TTL_DAYS: z.coerce.number().int().min(1).max(30).default(7),
   /** Secreto HS256 del JWT de sesion (>= 32 caracteres). Obligatorio en produccion. */
   JWT_ACCESS_SECRET: z.string().min(32, "debe tener al menos 32 caracteres").optional(),
   /** Secreto anterior: solo para verificar durante una rotacion (ver `shared/jwt`). */
@@ -77,6 +87,16 @@ function parseOrThrow<T extends z.ZodType>(
 /** Valida y tipa las variables de entorno. Lanza EnvError con un mensaje claro si son invalidas. */
 export function loadEnv(source: Record<string, string | undefined> = process.env): Env {
   const env = parseOrThrow(EnvSchema, source);
+  if (
+    env.NODE_ENV === "production" &&
+    (source.TRUST_PROXY_HOPS === undefined || source.TRUST_PROXY_HOPS.trim() === "")
+  ) {
+    // Sin esto el default (0) deja a `req.ip` como la IP del proxy (todos los clientes comparten el
+    // mismo limite) o, peor, un valor mal puesto deja que el cliente fije su IP. Debe ser una decision.
+    throw new EnvError(
+      "Configuracion de entorno invalida: TRUST_PROXY_HOPS: es obligatoria en produccion (numero exacto de saltos de proxy)",
+    );
+  }
   if (env.NODE_ENV === "production" && !env.RATE_LIMIT_HASH_SALT) {
     throw new EnvError(
       "Configuracion de entorno invalida: RATE_LIMIT_HASH_SALT: es obligatoria en produccion",
@@ -100,10 +120,24 @@ export interface SecurityEnv {
   encryptionKeys: string[];
 }
 
+/** `true` si la URL de Postgres apunta a esta misma maquina (localhost, 127.0.0.0/8 o ::1). */
+export function isLoopbackDatabaseUrl(url: string): boolean {
+  try {
+    const host = new URL(url).hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    return host === "localhost" || host === "::1" || /^127(\.\d{1,3}){3}$/.test(host);
+  } catch {
+    return false;
+  }
+}
+
 export function requireSecurityEnv(env: Env): SecurityEnv {
-  // Solo con NODE_ENV=test (el arnes E2E arranca el servidor real sin secretos): valores efimeros
-  // aleatorios, validos solo para ese proceso. Desarrollo y produccion exigen los secretos explicitos.
-  const ephemeral = env.NODE_ENV === "test";
+  // Secretos efimeros aleatorios (validos solo para ese proceso) para el arnes E2E. Se exigen TRES cosas:
+  // NODE_ENV=test, ALLOW_EPHEMERAL_SECRETS=1 explicito y una base de datos de loopback: asi un
+  // NODE_ENV=test heredado por error en un entorno real no firma sesiones con secretos descartables.
+  const ephemeral =
+    env.NODE_ENV === "test" &&
+    env.ALLOW_EPHEMERAL_SECRETS === "1" &&
+    isLoopbackDatabaseUrl(env.DATABASE_URL);
   const jwtSecret = env.JWT_ACCESS_SECRET ?? (ephemeral ? randomBytes(48).toString("base64") : "");
   const encryptionKey =
     env.DATA_ENCRYPTION_KEY ?? (ephemeral ? randomBytes(32).toString("base64") : "");

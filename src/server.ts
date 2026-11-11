@@ -7,7 +7,7 @@ import { createSequelize } from "./db/sequelize.js";
 import { SystemClock } from "./shared/clock/index.js";
 import { createAesGcmCipher } from "./shared/crypto/index.js";
 import { createErrorLogService } from "./shared/errorlog/index.js";
-import { createJwtService } from "./shared/jwt/index.js";
+import { createChallengeService, createJwtService } from "./shared/jwt/index.js";
 import { createRateLimiter } from "./shared/ratelimit/index.js";
 
 function main(): void {
@@ -57,7 +57,21 @@ function main(): void {
         ttlSeconds: env.JWT_ACCESS_TTL_SECONDS,
         clock,
       }),
+      challenge: createChallengeService({
+        secrets: secrets.jwtAccessSecrets,
+        ttlSeconds: 300,
+        clock,
+      }),
       cipher: createAesGcmCipher(secrets.encryptionKeys),
+      rateLimitSalt: salt,
+      auth: {
+        loginMaxAttempts: env.LOGIN_RATE_LIMIT_MAX,
+        loginWindowMs: env.LOGIN_RATE_LIMIT_WINDOW_MS,
+        refreshTtlDays: env.REFRESH_TTL_DAYS,
+        accessTtlSeconds: env.JWT_ACCESS_TTL_SECONDS,
+        invitationTtlDays: env.INVITATION_TTL_DAYS,
+      },
+      invitationTtlDays: env.INVITATION_TTL_DAYS,
       siteSignatureToleranceSeconds: env.SITE_SIGNATURE_TOLERANCE_SECONDS,
     },
   });

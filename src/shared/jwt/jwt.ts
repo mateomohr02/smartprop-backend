@@ -9,8 +9,10 @@ import { isUuid } from "../tenancy/with-context.js";
  * `node:crypto` para fijar el algoritmo: el verificador acepta SOLO `HS256` (nunca `none` ni el
  * algoritmo que declare el token).
  *
- * El token identifica; no autoriza por si solo: `authenticate` revalida usuario, rol y tenant contra la
- * DB en cada request. Claims: `sub` (usuario), `tid` (tenant; nulo solo para superadmin), `role`,
+ * El token identifica; no autoriza por si solo: `authenticate` revalida usuario, rol, tenant y
+ * sesion contra la DB en cada request. Claims: `sub` (usuario), `tid` (tenant; nulo solo para
+ * superadmin), `role`, `sid` (sesion: id de la familia de `RefreshToken`; revocar la sesion invalida el
+ * access token), `aud` (superficie: `panel` para usuarios de un tenant, `admin` para el superadmin) y
  * `mfa` (solo superadmin: el 2FA ya se valido al emitir el token).
  *
  * Rotacion del secreto: poner el secreto nuevo en `JWT_ACCESS_SECRET` y el viejo en
@@ -21,6 +23,11 @@ import { isUuid } from "../tenancy/with-context.js";
 const MAX_TOKEN_LENGTH = 2048;
 const CLOCK_SKEW_SECONDS = 30;
 const HEADER = Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url");
+/** Firma HMAC-SHA256 en base64url canonico: 43 caracteres, sin relleno. */
+const SIGNATURE_REGEX = /^[A-Za-z0-9_-]{43}$/;
+
+/** Superficie a la que va dirigido el token. */
+export type TokenAudience = "panel" | "admin";
 
 export interface SessionClaims {
   /** Id del usuario. */
@@ -28,8 +35,15 @@ export interface SessionClaims {
   /** Id del tenant; nulo solo si `role` es `superadmin`. */
   tid: string | null;
   role: UserRole;
+  /** Id de la sesion (familia de `RefreshToken`). */
+  sid: string;
   /** Solo superadmin: el segundo factor ya se valido al emitir el token. */
   mfa?: true;
+}
+
+/** Superficie que corresponde a un rol: el superadmin solo entra al backoffice, el resto al panel. */
+export function audienceForRole(role: UserRole): TokenAudience {
+  return role === "superadmin" ? "admin" : "panel";
 }
 
 const UuidSchema = z.string().refine(isUuid, "uuid invalido");
@@ -39,6 +53,8 @@ const PayloadSchema = z
     sub: UuidSchema,
     tid: UuidSchema.nullable(),
     role: UserRoleSchema,
+    sid: UuidSchema,
+    aud: z.enum(["panel", "admin"]),
     mfa: z.literal(true).optional(),
     iss: z.string(),
     iat: z.number().int(),
@@ -48,8 +64,8 @@ const PayloadSchema = z
   .refine(
     (claims) =>
       claims.role === "superadmin"
-        ? claims.tid === null && claims.mfa === true
-        : claims.tid !== null && claims.mfa === undefined,
+        ? claims.tid === null && claims.mfa === true && claims.aud === "admin"
+        : claims.tid !== null && claims.mfa === undefined && claims.aud === "panel",
     "claims incoherentes con el rol",
   );
 
@@ -63,8 +79,11 @@ export interface JwtServiceOptions {
 
 export interface JwtService {
   sign(claims: SessionClaims): string;
-  /** Devuelve los claims de un token valido y vigente; `null` ante CUALQUIER problema (sin distinguir). */
-  verify(token: string): SessionClaims | null;
+  /**
+   * Devuelve los claims de un token valido y vigente; `null` ante CUALQUIER problema (sin distinguir).
+   * `aud` viaja en el resultado para que el middleware decida segun la superficie que protege.
+   */
+  verify(token: string): (SessionClaims & { aud: TokenAudience }) | null;
 }
 
 function hmac(secret: string, data: string): Buffer {
@@ -83,7 +102,8 @@ export function createJwtService(options: JwtServiceOptions): JwtService {
 
   return {
     sign(claims) {
-      const parsed = PayloadSchema.safeParse({ ...claims, iss: issuer, iat: 0, exp: 0 });
+      const aud = audienceForRole(claims.role);
+      const parsed = PayloadSchema.safeParse({ ...claims, aud, iss: issuer, iat: 0, exp: 0 });
       if (!parsed.success) throw new Error("Claims de sesion invalidos");
       const iat = Math.floor(clock.now().getTime() / 1000);
       const payload = Buffer.from(
@@ -91,6 +111,8 @@ export function createJwtService(options: JwtServiceOptions): JwtService {
           sub: claims.sub,
           tid: claims.tid,
           role: claims.role,
+          sid: claims.sid,
+          aud,
           ...(claims.mfa ? { mfa: true } : {}),
           iss: issuer,
           iat,
@@ -112,7 +134,12 @@ export function createJwtService(options: JwtServiceOptions): JwtService {
       // Solo el encabezado exacto que emitimos: rechaza `alg: none`, RS256, `kid`, etc.
       if (header !== HEADER) return null;
 
+      // Solo la codificacion canonica de la firma: base64url admite varias cadenas para los mismos
+      // bytes (bits sobrantes del ultimo caracter); aceptarlas daria variantes validas del mismo token.
+      if (!SIGNATURE_REGEX.test(signature)) return null;
       const given = Buffer.from(signature, "base64url");
+      if (given.toString("base64url") !== signature) return null;
+
       const signingInput = `${header}.${payload}`;
       let valid = false;
       for (const secret of secrets) {
@@ -142,6 +169,8 @@ export function createJwtService(options: JwtServiceOptions): JwtService {
         sub: claims.sub,
         tid: claims.tid,
         role: claims.role,
+        sid: claims.sid,
+        aud: claims.aud,
         ...(claims.mfa ? { mfa: true as const } : {}),
       };
     },

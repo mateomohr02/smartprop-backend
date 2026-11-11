@@ -13,6 +13,8 @@ export interface SessionLocals {
   /** Nulo solo para el superadmin. */
   tenantId: string | null;
   role: UserRole;
+  /** Sesion (familia de refresh tokens) a la que pertenece el access token; ya verificada viva. */
+  sid: string;
   /** Estado del tenant leido bajo contexto; nulo para el superadmin. */
   tenantStatus: TenantStatus | null;
 }
