@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import {
   ApiErrorResponseSchema,
   InviteUserSchema,
@@ -25,7 +25,7 @@ import {
   type RouteRegistry,
 } from "../../src/shared/http/route-registry.js";
 import { sendResponse } from "../../src/shared/http/sendResponse.js";
-import { createJwtService } from "../../src/shared/jwt/index.js";
+import { createChallengeService, createJwtService } from "../../src/shared/jwt/index.js";
 import { SITE_HEADERS, signSiteRequest } from "../../src/shared/middlewares/index.js";
 import { createRateLimiter } from "../../src/shared/ratelimit/index.js";
 import { requireTenantId } from "../../src/shared/tenancy/index.js";
@@ -33,6 +33,7 @@ import { catchAsync } from "../../src/shared/utils/catchAsync.js";
 import { connectSequelize } from "../../test-utils/migrations.js";
 import { startPostgres, type TestPostgres } from "../../test-utils/postgres.js";
 import { seedTwoTenants, type SeedResult } from "../../test-utils/seed.js";
+import { ensureSessions } from "../../test-utils/sessions.js";
 
 const JWT_SECRET = "j".repeat(40);
 const SITE_KEY_A = "site-key-a-0123456789abcdef";
@@ -57,8 +58,16 @@ describe("middlewares de L01 con Postgres real, rol app y RLS", () => {
     clock,
   });
 
+  /** Sesion viva de cada usuario sembrado (el `sid` de sus tokens). Los usuarios inexistentes llevan un sid al azar. */
+  let sessions = new Map<string, string>();
   const token = (userId: string, tenantId: string | null, role: UserRole) =>
-    jwt.sign({ sub: userId, tid: tenantId, role, ...(role === "superadmin" ? { mfa: true } : {}) });
+    jwt.sign({
+      sub: userId,
+      tid: tenantId,
+      role,
+      sid: sessions.get(userId) ?? randomUUID(),
+      ...(role === "superadmin" ? { mfa: true } : {}),
+    });
   const bearer = (value: string) => ({ Authorization: `Bearer ${value}` });
   const ownerA = () => bearer(token(seed.a.ownerId, seed.a.id, "owner"));
   const agentA = () => bearer(token(seed.a.agentId, seed.a.id, "agent"));
@@ -84,6 +93,7 @@ describe("middlewares de L01 con Postgres real, rol app y RLS", () => {
     pg = await startPostgres();
     migrator = await pg.connect("migrator");
     seed = await seedTwoTenants(migrator);
+    sessions = await ensureSessions(migrator);
     for (const [tenantId, key] of [
       [seed.a.id, SITE_KEY_A],
       [seed.b.id, SITE_KEY_B],
@@ -103,12 +113,19 @@ describe("middlewares de L01 con Postgres real, rol app y RLS", () => {
       clock,
       registry,
       rateLimiter: createRateLimiter({ sequelize, salt: "sal-de-prueba-0123456789", clock }),
-      security: { sequelize, jwt, cipher, siteSignatureToleranceSeconds: 60 },
+      security: {
+        sequelize,
+        jwt,
+        challenge: createChallengeService({ secrets: [JWT_SECRET], ttlSeconds: 300, clock }),
+        cipher,
+        rateLimitSalt: "sal-de-prueba-0123456789",
+        siteSignatureToleranceSeconds: 60,
+      },
       extraRoutes: (r) => {
         // Panel: listado y recurso por ID del tenant (el servicio filtra por el tenantId del contexto).
         r.defineRoute({
           method: "get",
-          path: "/api/v1/users",
+          path: "/api/v1/people",
           surface: "panel",
           lists: "User",
           handler: catchAsync(async (_req, res) => {
@@ -125,7 +142,7 @@ describe("middlewares de L01 con Postgres real, rol app y RLS", () => {
         });
         r.defineRoute({
           method: "get",
-          path: "/api/v1/users/:id",
+          path: "/api/v1/people/:id",
           surface: "panel",
           resource: { param: "id", model: "User" },
           handler: catchAsync(async (req, res) => {
@@ -139,7 +156,7 @@ describe("middlewares de L01 con Postgres real, rol app y RLS", () => {
         });
         r.defineRoute({
           method: "post",
-          path: "/api/v1/users/:id/deactivate",
+          path: "/api/v1/people/:id/deactivate",
           surface: "panel",
           roles: ["owner", "admin"],
           resource: { param: "id", model: "User" },
@@ -154,7 +171,7 @@ describe("middlewares de L01 con Postgres real, rol app y RLS", () => {
         });
         r.defineRoute({
           method: "post",
-          path: "/api/v1/users",
+          path: "/api/v1/people",
           surface: "panel",
           roles: ["owner", "admin"],
           body: InviteUserSchema,
@@ -194,6 +211,7 @@ describe("middlewares de L01 con Postgres real, rol app y RLS", () => {
           method: "get",
           path: "/api/v1/public/whoami",
           surface: "public",
+          rateLimit: { scope: "test:whoami", limit: 1000, windowMs: 60_000 },
           handler: catchAsync(async (_req, res) => {
             const tenantId = requireTenantId();
             const users = await UserModel.count({ where: { tenantId } });
@@ -204,6 +222,7 @@ describe("middlewares de L01 con Postgres real, rol app y RLS", () => {
           method: "post",
           path: "/api/v1/public/echo",
           surface: "public",
+          rateLimit: { scope: "test:echo", limit: 1000, windowMs: 60_000 },
           body: z.object({ text: z.string().min(1) }),
           handler: (req, res) => {
             sendResponse(res, 200, {
@@ -244,7 +263,7 @@ describe("middlewares de L01 con Postgres real, rol app y RLS", () => {
 
   describe("authenticate (panel)", () => {
     it("token valido: 200, sobre estandar y datos solo del tenant del token", async () => {
-      const res = await request(app).get("/api/v1/users").set(ownerA());
+      const res = await request(app).get("/api/v1/people").set(ownerA());
       expect(res.status).toBe(200);
       SuccessSchema.parse(res.body);
       const emails = (res.body.data as Array<{ email: string }>).map((user) => user.email).sort();
@@ -258,12 +277,17 @@ describe("middlewares de L01 con Postgres real, rol app y RLS", () => {
         issuer: "smartprop-api",
         ttlSeconds: 900,
         clock,
-      }).sign({ sub: seed.a.ownerId, tid: seed.a.id, role: "owner" });
+      }).sign({
+        sub: seed.a.ownerId,
+        tid: seed.a.id,
+        role: "owner",
+        sid: sessions.get(seed.a.ownerId)!,
+      });
       const responses = [
-        await request(app).get("/api/v1/users"),
-        await request(app).get("/api/v1/users").set("Authorization", "Basic abc"),
-        await request(app).get("/api/v1/users").set("Authorization", "Bearer basura"),
-        await request(app).get("/api/v1/users").set(bearer(forged)),
+        await request(app).get("/api/v1/people"),
+        await request(app).get("/api/v1/people").set("Authorization", "Basic abc"),
+        await request(app).get("/api/v1/people").set("Authorization", "Bearer basura"),
+        await request(app).get("/api/v1/people").set(bearer(forged)),
       ];
       for (const res of responses) {
         expectFail(res, 401, "UNAUTHORIZED");
@@ -274,33 +298,33 @@ describe("middlewares de L01 con Postgres real, rol app y RLS", () => {
     it("token vencido: 401 (la renovacion es del modulo auth)", async () => {
       const headers = ownerA();
       clock.advance(900_000);
-      expectFail(await request(app).get("/api/v1/users").set(headers), 401, "UNAUTHORIZED");
+      expectFail(await request(app).get("/api/v1/people").set(headers), 401, "UNAUTHORIZED");
     });
 
     it("usuario desactivado: sus tokens vigentes dejan de servir al instante", async () => {
       const headers = ownerA();
-      expect((await request(app).get("/api/v1/users").set(headers)).status).toBe(200);
+      expect((await request(app).get("/api/v1/people").set(headers)).status).toBe(200);
       await migrator.query(`UPDATE "User" SET "isActive" = false WHERE "id" = $1`, [
         seed.a.ownerId,
       ]);
-      expectFail(await request(app).get("/api/v1/users").set(headers), 401, "UNAUTHORIZED");
+      expectFail(await request(app).get("/api/v1/people").set(headers), 401, "UNAUTHORIZED");
     });
 
     it("usuario inexistente o tenant del token que no es el del usuario: 401", async () => {
       const ghost = bearer(token("99999999-9999-4999-8999-999999999999", seed.a.id, "owner"));
-      expectFail(await request(app).get("/api/v1/users").set(ghost), 401, "UNAUTHORIZED");
+      expectFail(await request(app).get("/api/v1/people").set(ghost), 401, "UNAUTHORIZED");
       // Usuario de A con tid de B (token firmado con el secreto correcto): no coincide con la DB.
       const crossed = bearer(token(seed.a.ownerId, seed.b.id, "owner"));
-      expectFail(await request(app).get("/api/v1/users").set(crossed), 401, "UNAUTHORIZED");
+      expectFail(await request(app).get("/api/v1/people").set(crossed), 401, "UNAUTHORIZED");
       // Y a la inversa: nunca devuelve datos de B.
-      const res = await request(app).get("/api/v1/users").set(crossed);
+      const res = await request(app).get("/api/v1/people").set(crossed);
       expect(JSON.stringify(res.body)).not.toContain(seed.b.ownerEmail);
     });
 
     it("el rol que manda es el de la DB, no el del token (token 'owner' de un agente: 403)", async () => {
       const inflated = bearer(token(seed.a.agentId, seed.a.id, "owner"));
       expectFail(
-        await request(app).post(`/api/v1/users/${seed.a.ownerId}/deactivate`).set(inflated),
+        await request(app).post(`/api/v1/people/${seed.a.ownerId}/deactivate`).set(inflated),
         403,
         "FORBIDDEN",
       );
@@ -311,13 +335,13 @@ describe("middlewares de L01 con Postgres real, rol app y RLS", () => {
     });
 
     it("token de superadmin en el panel y de tenant en admin: 403", async () => {
-      expectFail(await request(app).get("/api/v1/users").set(root()), 403, "FORBIDDEN");
+      expectFail(await request(app).get("/api/v1/people").set(root()), 403, "FORBIDDEN");
       expectFail(await request(app).get("/api/v1/admin/tenants").set(ownerA()), 403, "FORBIDDEN");
     });
 
     it("cabecera X-Tenant-Id y query tenantId no cambian el tenant", async () => {
       const res = await request(app)
-        .get(`/api/v1/users?tenantId=${seed.b.id}`)
+        .get(`/api/v1/people?tenantId=${seed.b.id}`)
         .set(ownerA())
         .set("X-Tenant-Id", seed.b.id);
       expect(res.status).toBe(200);
@@ -329,12 +353,12 @@ describe("middlewares de L01 con Postgres real, rol app y RLS", () => {
     it("un agente no puede invitar ni desactivar usuarios: 403", async () => {
       const invite = { email: "nuevo@example.com", name: "Nuevo Usuario", role: "agent" };
       expectFail(
-        await request(app).post("/api/v1/users").set(agentA()).send(invite),
+        await request(app).post("/api/v1/people").set(agentA()).send(invite),
         403,
         "FORBIDDEN",
       );
       expectFail(
-        await request(app).post(`/api/v1/users/${seed.a.ownerId}/deactivate`).set(agentA()),
+        await request(app).post(`/api/v1/people/${seed.a.ownerId}/deactivate`).set(agentA()),
         403,
         "FORBIDDEN",
       );
@@ -347,7 +371,7 @@ describe("middlewares de L01 con Postgres real, rol app y RLS", () => {
 
     it("owner si puede invitar (201) y el agente no ve la ruta de facturacion", async () => {
       const invite = { email: "nuevo@example.com", name: "Nuevo Usuario", role: "agent" };
-      const created = await request(app).post("/api/v1/users").set(ownerA()).send(invite);
+      const created = await request(app).post("/api/v1/people").set(ownerA()).send(invite);
       expect(created.status).toBe(201);
       SuccessSchema.parse(created.body);
       expectFail(
@@ -360,23 +384,23 @@ describe("middlewares de L01 con Postgres real, rol app y RLS", () => {
 
   describe("recurso de otro tenant -> 404, nunca 403 (SEC-01)", () => {
     it("el usuario de A pide un usuario de B por ID: 404 sin datos de B", async () => {
-      const own = await request(app).get(`/api/v1/users/${seed.a.agentId}`).set(ownerA());
+      const own = await request(app).get(`/api/v1/people/${seed.a.agentId}`).set(ownerA());
       expect(own.status).toBe(200);
-      const res = await request(app).get(`/api/v1/users/${seed.b.agentId}`).set(ownerA());
+      const res = await request(app).get(`/api/v1/people/${seed.b.agentId}`).set(ownerA());
       expectFail(res, 404, "NOT_FOUND");
       expect(JSON.stringify(res.body)).not.toContain(seed.b.agentEmail);
       // Mismo cuerpo que un ID inexistente y que un ID mal formado: no se distingue.
       const missing = await request(app)
-        .get("/api/v1/users/99999999-9999-4999-8999-999999999999")
+        .get("/api/v1/people/99999999-9999-4999-8999-999999999999")
         .set(ownerA());
-      const malformed = await request(app).get("/api/v1/users/no-es-uuid").set(ownerA());
+      const malformed = await request(app).get("/api/v1/people/no-es-uuid").set(ownerA());
       expect(res.body).toEqual(missing.body);
       expect(res.body).toEqual(malformed.body);
     });
 
     it("escribir sobre un recurso de B: 404 y B no cambia", async () => {
       const res = await request(app)
-        .post(`/api/v1/users/${seed.b.agentId}/deactivate`)
+        .post(`/api/v1/people/${seed.b.agentId}/deactivate`)
         .set(ownerA());
       expectFail(res, 404, "NOT_FOUND");
       const rows = await migrator.query(`SELECT "isActive" FROM "User" WHERE "id" = $1`, [
@@ -386,8 +410,8 @@ describe("middlewares de L01 con Postgres real, rol app y RLS", () => {
     });
 
     it("el listado de A nunca incluye filas de B, y viceversa", async () => {
-      const a = await request(app).get("/api/v1/users").set(ownerA());
-      const b = await request(app).get("/api/v1/users").set(ownerB());
+      const a = await request(app).get("/api/v1/people").set(ownerA());
+      const b = await request(app).get("/api/v1/people").set(ownerB());
       expect(JSON.stringify(a.body)).not.toContain(seed.b.ownerEmail);
       expect(JSON.stringify(b.body)).not.toContain(seed.a.ownerEmail);
       expect((b.body.data as unknown[]).length).toBe(2);
@@ -398,7 +422,7 @@ describe("middlewares de L01 con Postgres real, rol app y RLS", () => {
     it("tenant blocked: 403 SUBSCRIPTION_BLOCKED en el panel, pero facturacion sigue accesible", async () => {
       await setTenantStatus(seed.a.id, "blocked");
       expectFail(
-        await request(app).get("/api/v1/users").set(ownerA()),
+        await request(app).get("/api/v1/people").set(ownerA()),
         403,
         "SUBSCRIPTION_BLOCKED",
       );
@@ -406,13 +430,13 @@ describe("middlewares de L01 con Postgres real, rol app y RLS", () => {
       expect(billing.status).toBe(200);
       expect(billing.body.data).toEqual({ status: "blocked" });
       // El otro tenant no se ve afectado.
-      expect((await request(app).get("/api/v1/users").set(ownerB())).status).toBe(200);
+      expect((await request(app).get("/api/v1/people").set(ownerB())).status).toBe(200);
     });
 
     it.each(["site_suspended", "canceled"])("tenant %s: panel bloqueado", async (status) => {
       await setTenantStatus(seed.a.id, status);
       expectFail(
-        await request(app).get("/api/v1/users").set(ownerA()),
+        await request(app).get("/api/v1/people").set(ownerA()),
         403,
         "SUBSCRIPTION_BLOCKED",
       );
@@ -420,7 +444,7 @@ describe("middlewares de L01 con Postgres real, rol app y RLS", () => {
 
     it("past_due sigue operando; el superadmin no pasa por la suscripcion", async () => {
       await setTenantStatus(seed.a.id, "past_due");
-      expect((await request(app).get("/api/v1/users").set(ownerA())).status).toBe(200);
+      expect((await request(app).get("/api/v1/people").set(ownerA())).status).toBe(200);
       await setTenantStatus(seed.a.id, "blocked");
       expect((await request(app).get("/api/v1/admin/tenants").set(root())).status).toBe(200);
     });
@@ -437,7 +461,7 @@ describe("middlewares de L01 con Postgres real, rol app y RLS", () => {
   describe("validateBody", () => {
     it("422 con el detalle por campo y sin escribir nada", async () => {
       const res = await request(app)
-        .post("/api/v1/users")
+        .post("/api/v1/people")
         .set(ownerA())
         .send({ email: "no-es-un-email", name: "", role: "owner" });
       expectFail(res, 422, "VALIDATION_ERROR");
@@ -591,19 +615,20 @@ describe("middlewares de L01 con Postgres real, rol app y RLS", () => {
       const find = (method: string, path: string) =>
         routes.find((route) => route.method === method && route.path === path);
       expect(find("get", "/health")).toMatchObject({ surface: "internal" });
-      expect(find("get", "/api/v1/users/:id")).toMatchObject({
+      expect(find("get", "/api/v1/people/:id")).toMatchObject({
         surface: "panel",
         resources: [{ param: "id", model: "User" }],
       });
-      expect(find("get", "/api/v1/users")).toMatchObject({ lists: "User" });
-      expect(find("post", "/api/v1/users")).toMatchObject({
+      expect(find("get", "/api/v1/people")).toMatchObject({ lists: "User" });
+      expect(find("post", "/api/v1/people")).toMatchObject({
         roles: ["owner", "admin"],
         hasBody: true,
       });
       expect(find("get", "/api/v1/admin/tenants")).toMatchObject({ surface: "admin" });
       expect(find("get", "/api/v1/public/whoami")).toMatchObject({ surface: "public" });
       expect(find("get", "/limited")).toMatchObject({ rateLimited: true });
-      expect(routes).toHaveLength(11);
+      // 11 de prueba (incluye /health) + 7 de auth + 5 de usuarios.
+      expect(routes).toHaveLength(23);
       // Cada ruta de panel con :param tiene su recurso declarado.
       for (const route of routes.filter((r) => r.surface === "panel" && r.path.includes(":"))) {
         expect(route.resources.length).toBeGreaterThan(0);

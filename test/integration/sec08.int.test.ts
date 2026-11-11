@@ -75,7 +75,9 @@ describe("SEC-08 · ningun log, ErrorLog ni respuesta contiene datos personales 
     const responses: string[] = [];
 
     const app = createApp({
-      env: { NODE_ENV: "production", CORS_ORIGINS: [] },
+      // `createApp` rechaza `registerRoutes` en produccion; el manejador de errores trata "test" igual
+      // que produccion (solo "development" expone el stack).
+      env: { NODE_ENV: "test", CORS_ORIGINS: [] },
       logger,
       errorLog,
       registerRoutes: (server) => {

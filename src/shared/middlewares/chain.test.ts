@@ -39,6 +39,7 @@ const withSession =
       userId: USER,
       tenantId: role === "superadmin" ? null : TENANT,
       role,
+      sid: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
       tenantStatus,
     };
     next();
@@ -120,6 +121,20 @@ describe("validateSubscription (L01 A5-A6, L11)", () => {
       "/x/1",
     );
     expect(res.status).toBe(200);
+  });
+
+  it("lista blanca: un estado inesperado o ausente se bloquea (no falla abierto)", async () => {
+    for (const status of ["trial", "ACTIVE", "", "refunded"] as unknown as TenantStatus[]) {
+      const res = await request(build(withSession("owner", status), validateSubscription())).get(
+        "/x/1",
+      );
+      expect(res.status, String(status)).toBe(403);
+      expect(res.body.code).toBe("SUBSCRIPTION_BLOCKED");
+    }
+    const absent = await request(build(withSession("owner", null), validateSubscription())).get(
+      "/x/1",
+    );
+    expect(absent.status).toBe(403);
   });
 
   it("el superadmin no pasa por validateSubscription", async () => {
