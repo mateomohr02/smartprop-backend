@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { EnvError, loadEnv, loadMigratorEnv } from "./env.js";
+import { EnvError, loadBootstrapEnv, loadEnv, loadMigratorEnv } from "./env.js";
 
 const dbUrl = "postgresql://usuario:clave@localhost:5434/smartprop_test";
 const valid = { NODE_ENV: "development", PORT: "3001", DATABASE_URL: dbUrl };
@@ -55,5 +55,31 @@ describe("loadMigratorEnv", () => {
       MIGRATOR_DATABASE_URL: dbUrl,
     });
     expect(() => loadMigratorEnv({})).toThrow(/MIGRATOR_DATABASE_URL/);
+  });
+});
+
+describe("loadBootstrapEnv", () => {
+  const complete: Record<string, string> = {
+    BOOTSTRAP_DATABASE_URL: dbUrl,
+    MIGRATOR_DB_PASSWORD: "m".repeat(16),
+    APP_DB_PASSWORD: "a".repeat(16),
+    READONLY_DB_PASSWORD: "r".repeat(16),
+  };
+
+  it("parsea un entorno completo", () => {
+    expect(loadBootstrapEnv(complete)).toEqual(complete);
+  });
+
+  it("exige la URL del superusuario y las tres claves", () => {
+    for (const key of Object.keys(complete)) {
+      const rest = Object.fromEntries(Object.entries(complete).filter(([name]) => name !== key));
+      expect(() => loadBootstrapEnv(rest), key).toThrow(new RegExp(key));
+    }
+  });
+
+  it("rechaza claves de menos de 16 caracteres", () => {
+    expect(() => loadBootstrapEnv({ ...complete, APP_DB_PASSWORD: "corta" })).toThrow(
+      /APP_DB_PASSWORD/,
+    );
   });
 });
