@@ -10,6 +10,7 @@ import { migration as m008 } from "./008-auth-lookup-functions.js";
 import { migration as m009 } from "./009-user-name-and-error-fingerprint.js";
 import { migration as m010 } from "./010-system-worker-policies.js";
 import { migration as m011 } from "./011-auth-hardening.js";
+import { migration as m013 } from "./013-catalog.js";
 
 /** Registro explicito y ordenado: funciona igual con `tsx` y con `dist/` (sin globs de archivos). */
 export const MIGRATIONS: readonly Migration[] = [
@@ -24,4 +25,5 @@ export const MIGRATIONS: readonly Migration[] = [
   m009,
   m010,
   m011,
+  m013,
 ];

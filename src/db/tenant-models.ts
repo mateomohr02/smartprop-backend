@@ -6,7 +6,12 @@
  * - `tenant-column`: tabla con columna `tenantId`. El guard exige `tenantId` en el `where` y que
  *   coincida con el del contexto. Lleva RLS con politica `tenant_isolation`.
  * - `tenant-identity`: `Tenant` (sin `tenantId`; su identidad es `id`). Politica por `id = app.tenant_id`.
- * - `global`: infraestructura sin datos de tenant ni RLS (`LoginRateLimit`, solo hashes).
+ * - `global`: tabla sin `tenantId` (el guard no aplica). Sin `globalRls` no lleva RLS (`LoginRateLimit`,
+ *   solo hashes). Con `globalRls` es un catalogo global de D9 (migracion 013): SI lleva RLS con FORCE:
+ *   - `read-all`: SELECT para todos los roles; escritura solo del superadmin.
+ *   - `neighborhood`: `Neighborhood`; aprobados para todos, pendientes solo para su creador y el
+ *     superadmin (D9, ampliacion del 2026-11-12); el tenant solo inserta como `pending_review`.
+ *   Son las UNICAS tablas globales con datos de negocio.
  *
  * Permisos fuera de un tenant (D20 y su ampliacion; deben coincidir con las politicas de la migracion 007):
  * - `superadminRead`: el superadmin LEE toda la tabla (politica `superadmin_read`).
@@ -24,6 +29,7 @@ export interface ModelRegistration {
   readonly nullInsert?: true;
   readonly superadminAuditInsert?: true;
   readonly superadminSelf?: { readonly column: "id" | "userId"; readonly create: boolean };
+  readonly globalRls?: "read-all" | "neighborhood";
 }
 
 export const MODEL_REGISTRY = {
@@ -41,6 +47,14 @@ export const MODEL_REGISTRY = {
   ErrorLog: { scope: "tenant-column", superadminRead: true, nullInsert: true },
   OutboxJob: { scope: "tenant-column", superadminRead: true, nullInsert: true },
   LoginRateLimit: { scope: "global" },
+  Country: { scope: "global", globalRls: "read-all" },
+  Province: { scope: "global", globalRls: "read-all" },
+  Department: { scope: "global", globalRls: "read-all" },
+  Locality: { scope: "global", globalRls: "read-all" },
+  Neighborhood: { scope: "global", globalRls: "neighborhood" },
+  PropertyType: { scope: "global", globalRls: "read-all" },
+  Amenity: { scope: "global", globalRls: "read-all" },
+  RoomType: { scope: "global", globalRls: "read-all" },
 } as const satisfies Record<string, ModelRegistration>;
 
 export function getModelRegistration(tableName: string): ModelRegistration | undefined {

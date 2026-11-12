@@ -250,11 +250,37 @@ describe("bootstrap de roles · SCRAM, timeouts y base endurecida (Postgres real
       );
     });
 
+    it("sin las extensiones unaccent y pg_trgm, la 013 falla con un mensaje claro", async () => {
+      await withFreshDatabase(
+        "l3_sin_extensiones",
+        async (db) => {
+          await bootstrapRoles(db, pg.rolePasswords);
+        },
+        async (uri) => {
+          await expect(migrateAs(uri)).rejects.toThrow(/013-catalog/);
+          const sequelize = connectSequelize(uri);
+          try {
+            const [rows] = await sequelize.query(`SELECT name FROM "SequelizeMeta" ORDER BY name`);
+            // 001 a 011 quedaron aplicadas; la 013 no dejo nada a medias.
+            expect((rows as { name: string }[]).some((row) => row.name.startsWith("013"))).toBe(
+              false,
+            );
+          } finally {
+            await sequelize.close();
+          }
+        },
+      );
+    });
+
     it("con la base endurecida por bootstrapRoles, las migraciones pasan", async () => {
       await withFreshDatabase(
         "l3_endurecida",
         async (db) => {
           await bootstrapRoles(db, pg.rolePasswords);
+          // La 013 exige las extensiones de busqueda, que instala un superusuario (como infra/postgres/init).
+          await db.query(
+            `CREATE EXTENSION IF NOT EXISTS unaccent; CREATE EXTENSION IF NOT EXISTS pg_trgm;`,
+          );
         },
         async (uri) => {
           await expect(migrateAs(uri)).resolves.toBeUndefined();

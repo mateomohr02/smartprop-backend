@@ -9,6 +9,17 @@ import { seedTwoTenants, type SeedResult } from "../../test-utils/seed.js";
 const PII_TABLES = ["Contact", "Lead", "LeadActivity", "Visit", "Consent"];
 /** Unicas tablas donde D20 da acceso a superadmin (lectura; escritura solo en Tenant). */
 const SUPERADMIN_TABLES = ["AuditLog", "ErrorLog", "OutboxJob", "Tenant"];
+/** Catalogos globales de D9 (migracion 013): el superadmin los administra; son datos compartidos, no personales. */
+const CATALOG_ADMIN_TABLES = [
+  "Amenity",
+  "Country",
+  "Department",
+  "Locality",
+  "Neighborhood",
+  "PropertyType",
+  "Province",
+  "RoomType",
+];
 
 describe("aislamiento · roles, RLS y privilegios (Postgres real, rol app)", () => {
   let pg: TestPostgres;
@@ -370,7 +381,10 @@ describe("aislamiento · roles, RLS y privilegios (Postgres real, rol app)", () 
       const tables = [...new Set(rows.map((row) => row.tablename))].sort();
       for (const pii of PII_TABLES) expect(tables).not.toContain(pii);
       // Solo las tablas de D20 mas las filas propias del superadmin (ampliacion de D20).
-      expect(tables).toEqual([...SUPERADMIN_TABLES, "RefreshToken", "User"].sort());
+      // Y los catalogos globales de D9 (migracion 013), que el superadmin administra.
+      expect(tables).toEqual(
+        [...SUPERADMIN_TABLES, "RefreshToken", "User", ...CATALOG_ADMIN_TABLES].sort(),
+      );
       for (const table of ["User", "RefreshToken"]) {
         const { rows: self } = await migrator.query<{
           qual: string | null;
@@ -396,6 +410,7 @@ describe("aislamiento · roles, RLS y privilegios (Postgres real, rol app)", () 
       const summary = rows.map((policy) => `${policy.tablename}:${policy.cmd}`).sort();
       expect(summary).toEqual(
         [
+          ...CATALOG_ADMIN_TABLES.map((table) => `${table}:ALL`), // superadmin_write / superadmin_all (D9)
           "AuditLog:INSERT", // superadmin_audit_insert
           "AuditLog:SELECT",
           "ErrorLog:SELECT",
