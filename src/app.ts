@@ -6,6 +6,7 @@ import type { Logger } from "pino";
 import type { Sequelize } from "sequelize";
 import type { Env } from "./config/env.js";
 import { registerAuthRoutes, type AuthModuleDeps } from "./modules/auth/auth.routes.js";
+import { observeClientIp, type AuthObservability } from "./modules/auth/observability.js";
 import { registerUserRoutes } from "./modules/user/user.routes.js";
 import { createHealthService, type HealthCheck } from "./modules/health/health.service.js";
 import { registerHealthRoutes } from "./modules/health/health.routes.js";
@@ -90,10 +91,10 @@ export function registerModuleRoutes(
     corsOrigins: readonly string[];
     logger: Logger;
   },
-): void {
+): { observability: AuthObservability } | undefined {
   registerHealthRoutes(registry, createHealthService({ checks: deps.healthChecks ?? [] }));
   const { security, rateLimiter } = deps;
-  if (!security || !rateLimiter) return;
+  if (!security || !rateLimiter) return undefined;
   const auth = registerAuthRoutes(registry, {
     sequelize: security.sequelize,
     jwt: security.jwt,
@@ -115,6 +116,15 @@ export function registerModuleRoutes(
       maxPending: auth.config.maxPendingInvitations,
     },
   });
+  return { observability: auth.observability };
+}
+
+/** Cuenta (sin datos personales) las cabeceras de IP firmada presentes pero invalidas, si hay modulo de auth. */
+function observeIfAvailable(
+  resolver: ReturnType<typeof createClientIpResolver>,
+  observability: AuthObservability | undefined,
+): ReturnType<typeof createClientIpResolver> {
+  return observability ? observeClientIp(resolver, observability) : resolver;
 }
 
 /** Construye la app sin escuchar en un puerto (para Supertest). */
@@ -163,7 +173,7 @@ export function createApp({
   // Se conserva el cuerpo crudo: la firma HMAC del sitio cubre el hash de esos bytes.
   app.use(express.json({ limit: "100kb", verify: captureRawBody }));
 
-  registerModuleRoutes(registry, {
+  const moduleRoutes = registerModuleRoutes(registry, {
     healthChecks,
     security,
     rateLimiter,
@@ -177,10 +187,13 @@ export function createApp({
     featureGate: security?.featureGate ?? denyAllFeatureGate,
     ...(security?.smartpropServerSecrets?.length
       ? {
-          clientIp: createClientIpResolver({
-            secrets: security.smartpropServerSecrets,
-            clock,
-          }),
+          clientIp: observeIfAvailable(
+            createClientIpResolver({
+              secrets: security.smartpropServerSecrets,
+              clock,
+            }),
+            moduleRoutes?.observability,
+          ),
         }
       : {}),
     ...(security

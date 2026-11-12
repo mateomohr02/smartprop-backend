@@ -102,7 +102,10 @@ function main(): void {
 
   // M4 · bcrypt: tope de hashes simultaneos y hash ficticio calculado ANTES de recibir trafico (si no, el
   // primer login con un email inexistente pagaria el calculo y delataria la cuenta por tiempo).
-  configurePasswordHashing({ maxConcurrency: env.PASSWORD_HASH_CONCURRENCY });
+  configurePasswordHashing({
+    maxConcurrency: env.PASSWORD_HASH_CONCURRENCY,
+    maxQueue: env.PASSWORD_HASH_MAX_QUEUE,
+  });
   warmUpPasswordHashing().then(listen, (error: unknown) => {
     logger.error({ errorName: error instanceof Error ? error.name : "unknown" }, "warm-up failed");
     process.exit(1);
