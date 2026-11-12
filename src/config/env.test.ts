@@ -101,6 +101,8 @@ describe("loadEnv", () => {
     const b = "b".repeat(32);
     const c = "c".repeat(32);
     const d = "d".repeat(32);
+    const e = "e".repeat(32);
+    const f = "f".repeat(32);
     const salt = "s".repeat(16);
     const distinct = {
       ...valid,
@@ -109,18 +111,24 @@ describe("loadEnv", () => {
       DATA_ENCRYPTION_KEY: c,
       DATA_ENCRYPTION_KEY_PREVIOUS: d,
       RATE_LIMIT_HASH_SALT: salt,
-      SMARTPROP_SERVER_SECRET: "e".repeat(32),
-      SMARTPROP_SERVER_SECRET_PREVIOUS: "f".repeat(32),
+      SMARTPROP_SERVER_SECRET: e,
+      SMARTPROP_SERVER_SECRET_PREVIOUS: f,
     };
     expect(() => loadEnv(distinct)).not.toThrow();
-    const clashes: Array<[Record<string, string>, RegExp]> = [
-      [{ DATA_ENCRYPTION_KEY: a }, /JWT_ACCESS_SECRET = DATA_ENCRYPTION_KEY/],
-      [{ JWT_ACCESS_SECRET_PREVIOUS: a }, /JWT_ACCESS_SECRET = JWT_ACCESS_SECRET_PREVIOUS/],
-      [{ DATA_ENCRYPTION_KEY_PREVIOUS: c }, /DATA_ENCRYPTION_KEY = DATA_ENCRYPTION_KEY_PREVIOUS/],
-      [{ SMARTPROP_SERVER_SECRET_PREVIOUS: "e".repeat(32) }, /SMARTPROP_SERVER_SECRET = /],
-      [{ SMARTPROP_SERVER_SECRET: d }, /DATA_ENCRYPTION_KEY_PREVIOUS = SMARTPROP_SERVER_SECRET/],
+    // [valores que se pisan, variable que aparece primero en el error, variable repetida]
+    const clashes: Array<[Record<string, string>, string, string]> = [
+      [{ DATA_ENCRYPTION_KEY: a }, "JWT_ACCESS_SECRET", "DATA_ENCRYPTION_KEY"],
+      [{ JWT_ACCESS_SECRET_PREVIOUS: a }, "JWT_ACCESS_SECRET", "JWT_ACCESS_SECRET_PREVIOUS"],
+      [{ DATA_ENCRYPTION_KEY_PREVIOUS: c }, "DATA_ENCRYPTION_KEY", "DATA_ENCRYPTION_KEY_PREVIOUS"],
+      [
+        { SMARTPROP_SERVER_SECRET_PREVIOUS: e },
+        "SMARTPROP_SERVER_SECRET",
+        "SMARTPROP_SERVER_SECRET_PREVIOUS",
+      ],
+      [{ SMARTPROP_SERVER_SECRET: d }, "DATA_ENCRYPTION_KEY_PREVIOUS", "SMARTPROP_SERVER_SECRET"],
     ];
-    for (const [override, pattern] of clashes) {
+    for (const [override, first, second] of clashes) {
+      const pattern = new RegExp(`${first} = ${second}`);
       for (const nodeEnv of ["development", "test", "production"]) {
         const attempt = (): unknown =>
           loadEnv({ ...distinct, ...override, NODE_ENV: nodeEnv, TRUST_PROXY_HOPS: "1" });
@@ -130,7 +138,7 @@ describe("loadEnv", () => {
           attempt();
         } catch (error) {
           const message = (error as Error).message;
-          for (const secret of [a, b, c, d, salt, "e".repeat(32), "f".repeat(32)]) {
+          for (const secret of [a, b, c, d, e, f, salt]) {
             expect(message).not.toContain(secret);
           }
         }
