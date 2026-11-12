@@ -27,8 +27,65 @@ export interface ConsumeInput {
 export interface ConsumeResult {
   allowed: boolean;
   remaining: number;
-  /** Segundos hasta que se reinicia la ventana (> 0 siempre; util para `Retry-After`). */
+  /**
+   * Con `allowed = false`: segundos EXACTOS hasta que un pedido nuevo seria aceptado (sin otro trafico de por
+   * medio), minimo 1 y con tope en la ventana. Con `allowed = true`: segundos que faltan para que termine la
+   * ventana actual (solo informativo).
+   */
   retryAfter: number;
+}
+
+/** Entrada de la decision de ventana deslizante (D21.2). Todo en enteros: sin errores de coma flotante. */
+export interface SlidingInput {
+  limit: number;
+  windowMs: number;
+  /** Milisegundos transcurridos desde el inicio de la ventana actual (0 <= elapsedMs < windowMs). */
+  elapsedMs: number;
+  /** Intentos de la ventana actual, INCLUIDO el que se esta evaluando. */
+  current: number;
+  /** Intentos de la ventana anterior. */
+  previous: number;
+}
+
+/**
+ * Contador ponderado de dos ventanas (D21.2): `peso = actual + anterior x (1 - transcurrido / ventana)`.
+ * Se acepta si `peso <= limite`. Se compara multiplicando todo por la ventana (enteros).
+ *
+ * `retryAfter` (cuando se rechaza) es el primer instante en que un pedido NUEVO (que tambien suma 1 a su
+ * ventana) quedaria dentro del limite, suponiendo que nadie mas consume: dentro de la ventana actual si el
+ * peso de la anterior alcanza a bajar, o en la ventana siguiente (donde el contador actual es solo ese
+ * pedido y la actual pasa a ser la anterior). Los contadores se acotan en `limit + 1`, asi que dentro de la
+ * ventana actual un contador saturado no baja: la espera llega a la ventana siguiente. Tope: una ventana.
+ */
+export function evaluateSliding(input: SlidingInput): ConsumeResult {
+  const { limit, windowMs: w, elapsedMs: e, current, previous } = input;
+  const cap = limit + 1;
+  const scaled = current * w + previous * (w - e);
+  const allowed = scaled <= limit * w;
+  const windowEndSeconds = Math.max(1, Math.ceil((w - e) / 1000));
+  if (allowed) {
+    return {
+      allowed,
+      remaining: Math.floor((limit * w - scaled) / w),
+      retryAfter: windowEndSeconds,
+    };
+  }
+
+  let waitMs: number | undefined;
+  // (a) dentro de la ventana actual: el pedido nuevo sumaria uno mas (acotado) y la anterior pesa menos.
+  const next = Math.min(current + 1, cap);
+  if (previous > 0 && limit - next >= 0) {
+    const s = Math.max(0, w - e - Math.floor(((limit - next) * w) / previous));
+    if (s < w - e) waitMs = s;
+  }
+  // (b) en la ventana siguiente: el pedido nuevo es el unico de su ventana y la actual pasa a ser la anterior.
+  if (waitMs === undefined) {
+    const carried = Math.min(current, cap);
+    const x = Math.max(0, w - Math.floor(((limit - 1) * w) / carried));
+    waitMs = w - e + x;
+  }
+  const retryAfter = Math.min(Math.max(1, Math.ceil(waitMs / 1000)), Math.ceil(w / 1000));
+  return { allowed, remaining: 0, retryAfter };
 }
 
 export interface RateLimiter {
@@ -60,9 +117,12 @@ export function hashRateLimitKey(salt: string, scope: string, value: string): st
 }
 
 /**
- * Limitador de ventana fija sobre `LoginRateLimit` (tabla global sin RLS, solo hashes). El contador es
- * un UPSERT atomico: bajo concurrencia nunca se supera el limite. Escribe fuera de la transaccion del
- * request a proposito: un login fallido termina en rollback y no debe borrar su propio intento.
+ * Limitador de ventana deslizante (contador ponderado de dos ventanas, D21.2) sobre `LoginRateLimit` (tabla
+ * global sin RLS, solo hashes). Las ventanas estan alineadas al reloj, asi que la anterior es la fila
+ * `windowStart - windowMs`: no hace falta guardarla aparte. El contador es un UPSERT atomico (y la lectura de
+ * la ventana anterior va en la misma sentencia): bajo concurrencia nunca se supera el limite. Escribe fuera de
+ * la transaccion del request a proposito: un login fallido termina en rollback y no debe borrar su propio
+ * intento. La retencion de la limpieza (24 h) debe superar dos ventanas.
  */
 export function createRateLimiter(options: RateLimiterOptions): RateLimiter {
   const { salt } = options;
@@ -77,19 +137,21 @@ export function createRateLimiter(options: RateLimiterOptions): RateLimiter {
       }
       const now = clock.now();
       const windowStartMs = Math.floor(now.getTime() / windowMs) * windowMs;
-      // El contador se acota en limit + 1: un atacante no infla la tabla ni el entero.
-      const attempts = await repository.incrementAttempts({
+      // Cada contador se acota en limit + 1: un atacante no infla la tabla ni el entero.
+      const { current, previous } = await repository.incrementWindow({
         keyHash: hashRateLimitKey(salt, scope, value),
         windowStart: new Date(windowStartMs),
+        previousWindowStart: new Date(windowStartMs - windowMs),
         now,
         cap: limit + 1,
       });
-      const retryAfter = Math.max(1, Math.ceil((windowStartMs + windowMs - now.getTime()) / 1000));
-      return {
-        allowed: attempts <= limit,
-        remaining: Math.max(0, limit - attempts),
-        retryAfter,
-      };
+      return evaluateSliding({
+        limit,
+        windowMs,
+        elapsedMs: now.getTime() - windowStartMs,
+        current,
+        previous: Math.min(previous, limit + 1),
+      });
     },
 
     async reset(scope, value) {

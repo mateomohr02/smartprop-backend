@@ -73,12 +73,22 @@ Todas las respuestas usan el sobre `{ status, data, message? }` / `{ status, mes
 
 Errores relevantes: `401 UNAUTHORIZED` (credenciales / codigo / sesion invalidos: mensaje unico), `422
 VALIDATION_ERROR` (cuerpo, o token de invitacion / recuperacion no valido, vencido o ya usado), `429
-RATE_LIMITED` + `Retry-After` (bloqueo temporal del login: 10 intentos por email en 15 min; o bloqueo del 2FA),
-`409 CONFLICT` (email ya registrado al aceptar una invitacion).
+RATE_LIMITED` + `Retry-After` (bloqueo temporal del login: 10 intentos por email en una ventana deslizante de 15 min; o bloqueo del 2FA),
+`409 CONFLICT` (email que ya tiene cuenta al aceptar una invitacion; ver abajo).
 
 Contraseñas (aceptar invitacion y restablecer): **hasta 72 bytes en UTF-8** (no caracteres: una `ñ` ocupa 2 bytes
 y un emoji 4). Mas largas dan `422` sobre el campo `password`; bcrypt las truncaria en silencio. Un login con
 una contraseña de mas de 72 bytes da el `401` generico.
+
+**Rate limit de ventana deslizante (D21.2).** El limitador compartido (login, 2FA, invitaciones, IP...) usa un
+contador **ponderado de dos ventanas** sobre `LoginRateLimit`: `peso = actual + anterior × (1 − transcurrido /
+ventana)` y se acepta si `peso ≤ limite` (se cuenta tambien el intento que se evalua). Las ventanas estan alineadas
+al reloj, asi que la anterior es la fila `windowStart − ventana` (sin migracion). El borde de ventana ya no da hasta
+`2×limite − 1` intentos seguidos. `Retry-After` es **exacto**: segundos hasta el primer instante en que un pedido
+nuevo (que tambien suma 1) entraria sin otro trafico de por medio, minimo 1 y con **tope de una ventana**. Los
+intentos rechazados tambien cuentan (acotado en `limite + 1`), asi que tras un bloqueo la espera exacta puede ser
+mayor que una ventana; el tope la corta y el siguiente `429` trae la espera restante. La limpieza (24 h) debe
+mantenerse por encima de dos ventanas.
 
 ### Login de superadmin (L12)
 
@@ -89,11 +99,28 @@ una contraseña de mas de 72 bytes da el `401` generico.
      contraseña; repetir un desafio ya usado da `401` (y borra la cookie).
    - Cada codigo sirve una sola vez, y el paso TOTP tiene que ser **mayor** que el ultimo aceptado
      (`User.totpLastStep`): un codigo anterior al ultimo usado tampoco sirve, aunque este en la ventana de ±1 paso.
-   - Limites: 5 intentos por usuario y ventana de 5 min (`429`), y **10 fallos acumulados en 24 h** bloquean el
-     2FA del usuario **1 h** (`429` + `Retry-After`, aunque el codigo sea correcto). El 10.o fallo invalida el
-     desafio sin entregar otro: hay que volver a escribir la contraseña. Los exitos no reinician ese contador.
+   - Limites: 5 intentos por usuario y ventana deslizante de 5 min (`429`), y el **bloqueo progresivo y sin
+     reinicio** de D21.1 sobre los fallos de codigo **acumulados** (ver abajo).
+   - **Bloqueo progresivo (D21.1; reemplaza al reinicio de M1-04c).** Cada codigo incorrecto suma 1 a un contador
+     por usuario **sin ventana** (no vence con los dias ni lo borra la limpieza del worker). Al llegar a **10**
+     fallos acumulados: bloqueo de **1 h** (`TWO_FACTOR_LOCK_FIRST_MS`, 3.600.000). El contador **no se reinicia al
+     bloquear**: sigue en o sobre 10, asi que **cualquier fallo posterior** (apenas vence la hora) bloquea **24 h**
+     (`TWO_FACTOR_LOCK_REPEAT_MS`, 86.400.000), y los siguientes tambien 24 h. **Solo un 2FA exitoso vuelve el
+     contador a cero** (la racha siguiente empieza otra vez en 10 fallos / 1 h). Durante un bloqueo no se mira el
+     codigo (aunque sea correcto), no se cuentan fallos y la respuesta es `429` con `Retry-After` **exacto**
+     (segundos hasta el fin del bloqueo, redondeado hacia arriba). El fallo que bloquea invalida el desafio sin
+     entregar otro: hay que volver a escribir la contraseña. Los bloqueos se guardan como filas en
+     `LoginRateLimit` (hash del usuario; `windowStart` = inicio, `attempts` = nivel: 1 primero, 2 repetido).
+   - **Aviso al superadmin en cada bloqueo (D21.1).** En la misma transaccion del bloqueo se encola un `OutboxJob`
+     **sin tenant** (`type: "admin_alert"`, solo INSERT bajo el contexto `superadmin`, D20) con
+     `idempotencyKey = superadmin-2fa-locked:<userId>:<inicio del bloqueo en ms>` y payload
+     `{ template: "superadmin_2fa_locked", userId, kind: "lock_first" | "lock_repeat" }`. Sin email, IP ni codigo.
+     **El handler real del email no existe todavia** (hito posterior): el job queda `pending` y el runner lo
+     reintenta con backoff (`NoHandler`) hasta que se registre. Plantilla para quien lo implemente:
+     `superadmin_2fa_locked` → email a la cuenta del superadmin (`userId`) diciendo que su 2FA se bloqueo y por
+     cuanto tiempo (1 h si `kind = lock_first`, 24 h si `lock_repeat`), con el consejo de revisar la cuenta.
    - Queda `AuditLog` (sin tenant, solo IDs y una razon tecnica, nunca el codigo ni la contraseña):
-     `auth.2fa_failed`, `auth.2fa_locked`, `auth.2fa_succeeded`, `auth.superadmin_login` y, antes del 2FA,
+     `auth.2fa_failed`, `auth.2fa_locked` (con `after: { level: "first" | "repeat", lockSeconds }`), `auth.2fa_succeeded`, `auth.superadmin_login` y, antes del 2FA,
      `auth.superadmin_login_failed` (contraseña incorrecta de la cuenta de superadmin).
 3. Los tokens del superadmin son de la superficie `admin` (`aud: "admin"`): no sirven en el panel, y los del
    panel no sirven en `/api/v1/admin/**` (403). La sesion de superadmin lleva la marca `mfaVerifiedAt` (la
@@ -104,10 +131,20 @@ una contraseña de mas de 72 bytes da el `401` generico.
 | Ruta                              | Roles        | Cuerpo                                             | Respuesta `data`                             |
 | --------------------------------- | ------------ | -------------------------------------------------- | -------------------------------------------- |
 | `GET /users`                      | owner, admin | —                                                  | `UserDto[]`                                  |
-| `POST /users`                     | owner, admin | `InviteUserSchema` (429 / 409: ver abajo)          | 201 `{ id, email, name, role, expiresAt }`   |
+| `GET /users/invitations`          | owner, admin | —                                                  | `InvitationDto[]` (solo pendientes)          |
+| `POST /users`                     | owner, admin | `InviteUserSchema` (429 / 409: ver abajo)          | 201 `InvitationDto`                          |
 | `PUT /users/:id`                  | owner, admin | `UpdateUserSchema`                                 | `UserDto`                                    |
 | `POST /users/:id/deactivate`      | owner, admin | —                                                  | `UserDto` (revoca todas sus sesiones)        |
 | `POST /tenant/transfer-ownership` | owner        | `{ userId, password }` (schema local; ver reporte) | `{ owner: UserDto, previousOwner: UserDto }` |
+
+**Invitaciones pendientes y email ya existente (D21.4).** `POST /users` sigue respondiendo **201** aunque el email ya
+tenga cuenta en _otra_ inmobiliaria (no se revela). `GET /users/invitations` lista las invitaciones **pendientes** del
+tenant (sin aceptar ni vencer; las reemplazadas al reinvitar ya vencieron) como `InvitationDto`
+`{ id, email, name, role, status: "pending", expiresAt }`: nunca el token ni su hash. Si al aceptar el email ya tiene
+cuenta, `POST /auth/invitations/accept` responde **409 `CONFLICT`** con un mensaje unico para el invitado (« Ya existe
+una cuenta con este email. Pida que lo inviten con otro email o inicie sesion si ya tiene acceso. ») que no dice en que
+inmobiliaria esta la cuenta (igual si esta en la misma o en otra); la invitacion **no se consume** y quien invito la
+sigue viendo como "pendiente". `InvitationDto` es local (`user.schemas.ts`): falta en `@smartprop/shared`.
 
 Invitaciones (M7): cada `POST /users` consume cupo por inmobiliaria (30/h) y por usuario que invita (15/h)
 (`429 RATE_LIMITED` + `Retry-After`; `INVITE_RATE_LIMIT_TENANT_PER_HOUR` / `INVITE_RATE_LIMIT_USER_PER_HOUR`), y hay un
@@ -131,6 +168,8 @@ El outbox guarda solo IDs, asi que **el token en claro nunca esta en el outbox**
 | `password_changed`      | `{ userId }`       | solo avisa que la contraseña cambio (sin enlace)                                                        |
 | `ownership_transferred` | `{ kind, userId }` | avisa a `userId` que la titularidad se transfirio; `kind` = `previous_owner` o `new_owner` (sin enlace) |
 
+Ademas, el job global `admin_alert` con `template: superadmin_2fa_locked` (ver "Login de superadmin") espera su handler.
+
 `tenantId` sale de `job.tenantId`. Si el servicio devuelve `null` (invitacion usada / vencida, usuario inactivo)
 el handler no envia nada.
 
@@ -143,9 +182,21 @@ el handler no envia nada.
   (carrera de dos pedidos simultaneos del mismo navegador).
 - Los limites por IP usan la IP firmada por el servidor de SmartProp (`X-SP-Client-*`) cuando es valida; si no,
   la de la conexion. `TRUST_PROXY_HOPS` >= 1 es obligatorio en produccion.
-- Hashing: como mucho `PASSWORD_HASH_CONCURRENCY` (4) operaciones bcrypt a la vez por proceso; el hash ficticio del
-  login se calcula al arrancar (antes de escuchar). `forgot` hace trabajo equivalente para cuentas inexistentes y
-  rellena la respuesta hasta el p99 observado (piso 300 ms, techo 2 s).
+- Hashing: como mucho `PASSWORD_HASH_CONCURRENCY` (4) operaciones bcrypt a la vez por proceso y, en espera, como
+  mucho `PASSWORD_HASH_MAX_QUEUE` (64). Un pedido que llega con la cola llena **no espera**: recibe `429 RATE_LIMITED`
+  - `Retry-After` (login, aceptar invitacion, restablecer y transferir titularidad); no es "credenciales invalidas"
+    y no consume el enlace de invitacion ni de recuperacion. Los ya encolados completan. El hash ficticio del
+    login se calcula al arrancar (antes de escuchar). `forgot` hace trabajo equivalente para cuentas inexistentes y
+    rellena la respuesta hasta el p99 del **camino real** (solo las cuentas existentes alimentan la muestra; una
+    inundacion de emails inexistentes no la mueve), con piso 500 ms (`forgotMinDurationMs`; mantenerlo >= 300 ms) y techo 2 s.
+- Secretos: `JWT_ACCESS_SECRET`, `DATA_ENCRYPTION_KEY`, `RATE_LIMIT_HASH_SALT`, `SMARTPROP_SERVER_SECRET` y sus
+  `_PREVIOUS` deben ser **todos distintos entre si** (en cualquier entorno donde esten definidos); si dos coinciden la
+  API no arranca y el error nombra las variables, nunca los valores. El desafio de 2FA se firma con el secreto del
+  JWT derivando una clave por dominio (`DOMAIN` en `shared/jwt/challenge.ts`), no con una variable propia.
+- Observabilidad sin datos personales (`observability.ts`): conteos en memoria por proceso y una linea de log `info`
+  (solo `event` y `total`; la primera vez y cada 100) para `refresh.race` (por usuario, hasta 1000 usuarios) y para
+  pedidos con cabeceras `X-SP-Client-*` presentes pero invalidas (`observeClientIp` envuelve al resolvedor). Se leen
+  con `AuthModule.observability.snapshot()`. Nunca IP, email, tokens ni cabeceras.
 - **Riesgo aceptado (M6, bloqueo dirigido):** el bloqueo por email del login (10 intentos / 15 min) permite que un
   tercero mantenga bloqueada una cuenta ajena enviando intentos con su email. Se acepta en el MVP-A a cambio de
   frenar la fuerza bruta; la mitigacion (bloqueo por par IP+email o desafio CAPTCHA tras N fallos) queda fuera de esta tarea.
@@ -153,3 +204,18 @@ el handler no envia nada.
   contraseña invalida los access tokens ya emitidos en el siguiente request.
 - Contraseñas con bcrypt (costo 12). TOTP RFC 6238 (SHA-1, 6 digitos, 30 s, ±1 paso). El secreto TOTP se
   cifra con AES-GCM y el `userId` en minusculas como AAD.
+
+## Despliegue (notas para quien instala)
+
+- **Contraseñas de mas de 72 bytes creadas antes del endurecimiento (M1-04b):** bcrypt solo mira los primeros 72
+  bytes; desde ese cambio las contraseñas mas largas se rechazan al fijarlas y un login con una de mas de 72 bytes
+  da el `401` generico. Un usuario que ya tenia una contraseña mas larga **ya no puede entrar con ella**: debe usar
+  "olvide mi contraseña" (`/auth/password/forgot` → `reset`) y elegir una de hasta 72 bytes.
+- **IP firmada (`X-SP-Client-*`):** la API confia en la IP que firma el servidor de SmartProp; la firma prueba que
+  la mando ese servidor, **no** que la IP sea la del visitante. Si el servidor de SmartProp toma la IP de una
+  cabecera que el visitante puede escribir (p. ej. el primer valor de un `X-Forwarded-For` que llego del cliente), el
+  visitante elige su propia IP y esquiva los limites por IP. En Vercel hay que usar la cabecera que **fija la
+  plataforma** (`x-vercel-forwarded-for`; `x-real-ip` es equivalente) y nunca una cabecera reenviada por el cliente.
+- **Variables nuevas:** `PASSWORD_HASH_MAX_QUEUE` (por defecto 64). Todos los secretos deben ser distintos entre si.
+- **Migracion 011:** antes de crear el indice unico de titular verifica que ningun tenant tenga mas de un `owner`; si
+  lo hay, falla listando **solo ids de tenant** (corregir el dato a mano y repetir).

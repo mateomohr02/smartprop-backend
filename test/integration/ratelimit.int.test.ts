@@ -3,9 +3,14 @@ import type { Client } from "pg";
 import type { Sequelize } from "sequelize";
 import request from "supertest";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import {
+  createRateLimitRepository,
+  PERSISTENT_WINDOW_START,
+} from "../../src/db/repositories/rate-limit.repository.js";
 import { createErrorHandler } from "../../src/shared/middlewares/errorHandler.js";
 import {
   createRateLimiter,
+  hashRateLimitKey,
   ipKey,
   LOGIN_RATE_LIMIT_DEFAULTS,
   normalizeEmailKey,
@@ -50,15 +55,22 @@ describe("rate limit sobre LoginRateLimit (Postgres real, rol app)", () => {
     limiter = createRateLimiter({ sequelize, salt: SALT, clock });
   });
 
-  it("SEC-07: permite 10 intentos y bloquea el 11 con Retry-After hasta el fin de la ventana", async () => {
+  const at = (iso: string): void => {
+    current = new Date(iso);
+  };
+  const T_START = new Date("2026-11-11T12:00:00Z").getTime();
+
+  it("SEC-07: permite 10 intentos y bloquea el 11 con el Retry-After exacto de la ventana deslizante", async () => {
     const results = [];
     for (let i = 0; i < LIMIT; i += 1) results.push(await consume());
     expect(results.every((r) => r.allowed)).toBe(true);
     expect(results.map((r) => r.remaining)).toEqual([9, 8, 7, 6, 5, 4, 3, 2, 1, 0]);
 
-    current = new Date("2026-11-11T12:05:00Z"); // 5 min despues: faltan 10 min
+    // 5 min despues: el 11.o rechaza. Con el contador saturado en la ventana actual la espera llega a la
+    // ventana siguiente (600 s) mas los 164 s que tarda en bajar el peso de los 11 acumulados (D21.2).
+    at("2026-11-11T12:05:00Z");
     const blocked = await consume();
-    expect(blocked).toEqual({ allowed: false, remaining: 0, retryAfter: 600 });
+    expect(blocked).toEqual({ allowed: false, remaining: 0, retryAfter: 764 });
   });
 
   it("20 consumos paralelos no superan el limite (UPSERT atomico)", async () => {
@@ -73,25 +85,98 @@ describe("rate limit sobre LoginRateLimit (Postgres real, rol app)", () => {
     expect(rows[0]?.attempts).toBe(LIMIT + 1);
   });
 
-  it("la ventana se reinicia con el reloj", async () => {
-    for (let i = 0; i < LIMIT + 3; i += 1) await consume();
+  it("20 consumos paralelos con la ventana anterior llena: entran solo los que caben en el peso", async () => {
+    for (let i = 0; i < LIMIT; i += 1) await consume(); // ventana 0 llena
+    at("2026-11-11T12:15:00Z"); // inicio de la ventana 1: la anterior pesa entera
     expect((await consume()).allowed).toBe(false);
-    current = new Date(new Date("2026-11-11T12:00:00Z").getTime() + WINDOW); // proxima ventana
-    expect(await consume()).toEqual({
-      allowed: true,
-      remaining: LIMIT - 1,
-      retryAfter: WINDOW / 1000,
-    });
+    at("2026-11-11T12:22:30Z"); // mitad de la ventana: la anterior pesa 5
+    const results = await Promise.all(Array.from({ length: 20 }, () => consume()));
+    // Ya hay 1 intento propio (el rechazado): caben 4 mas hasta peso 10 (5 + 5 propios).
+    expect(results.filter((r) => r.allowed)).toHaveLength(4);
+    expect(results.filter((r) => !r.allowed)).toHaveLength(16);
   });
 
-  it("el ultimo segundo de la ventana sigue bloqueado; el siguiente no", async () => {
+  it("borde de ventana: 2 x limite - 1 ya no es posible (el ultimo segundo y el primero suman un limite)", async () => {
+    at("2026-11-11T12:14:59Z"); // ultimo segundo de la ventana 0
+    for (let i = 0; i < LIMIT; i += 1) expect((await consume()).allowed).toBe(true);
+    at("2026-11-11T12:15:00Z"); // primer instante de la ventana 1
+    let extra = 0;
+    for (let i = 0; i < LIMIT; i += 1) if ((await consume()).allowed) extra += 1;
+    expect(extra).toBe(0); // con ventana fija entraban otros 10 (19 o 20 en 2 s)
+  });
+
+  it("la ventana anterior se desvanece con el reloj: el peso baja de forma continua", async () => {
+    for (let i = 0; i < LIMIT; i += 1) await consume(); // 10 en la ventana 0
+    at("2026-11-11T12:22:30Z"); // mitad de la ventana 1: pesa 5
+    const first = await consume();
+    expect(first).toEqual({ allowed: true, remaining: 4, retryAfter: 450 });
+    at("2026-11-11T12:30:00Z"); // ventana 2: la 1 tiene 1 intento y la 0 ya no cuenta
+    expect(await consume()).toEqual({ allowed: true, remaining: LIMIT - 2, retryAfter: 900 });
+  });
+
+  /** Arma el escenario en una tabla limpia: `LIMIT` intentos al principio de la ventana 0 y uno en la 1. */
+  async function blockedInNextWindow(): Promise<{ retryAfter: number; blockedAtMs: number }> {
+    await migrator.query(`DELETE FROM "LoginRateLimit"`);
+    at("2026-11-11T12:00:00Z");
     for (let i = 0; i < LIMIT; i += 1) await consume();
-    current = new Date(new Date("2026-11-11T12:00:00Z").getTime() + WINDOW - 1);
+    at("2026-11-11T12:15:00Z");
+    const blocked = await consume();
+    expect(blocked.allowed).toBe(false);
+    return { retryAfter: blocked.retryAfter, blockedAtMs: current.getTime() };
+  }
+
+  it("Retry-After exacto con reloj falso: a r segundos entra y a r - 1 todavia no", async () => {
+    const { retryAfter, blockedAtMs } = await blockedInNextWindow();
+    expect(retryAfter).toBe(180);
+
+    current = new Date(blockedAtMs + retryAfter * 1000);
+    expect((await consume()).allowed).toBe(true);
+
+    await blockedInNextWindow();
+    current = new Date(blockedAtMs + (retryAfter - 1) * 1000);
+    expect((await consume()).allowed).toBe(false);
+  });
+
+  it("Retry-After exacto con el contador saturado: llega a la ventana siguiente", async () => {
+    at("2026-11-11T12:05:00Z");
+    for (let i = 0; i < LIMIT; i += 1) await consume();
+    const blocked = await consume();
+    expect(blocked.retryAfter).toBe(764);
+
+    // 764 s despues (12:17:44) entra; un segundo antes, no.
+    current = new Date(new Date("2026-11-11T12:05:00Z").getTime() + 764 * 1000);
+    expect((await consume()).allowed).toBe(true);
+    await migrator.query(`DELETE FROM "LoginRateLimit"`);
+    at("2026-11-11T12:05:00Z");
+    for (let i = 0; i <= LIMIT; i += 1) await consume();
+    current = new Date(new Date("2026-11-11T12:05:00Z").getTime() + 763 * 1000);
+    expect((await consume()).allowed).toBe(false);
+  });
+
+  it("Retry-After: minimo 1 s y tope de una ventana", async () => {
+    at("2026-11-11T12:14:59.999Z");
+    for (let i = 0; i < LIMIT; i += 1) await consume();
     const last = await consume();
     expect(last.allowed).toBe(false);
-    expect(last.retryAfter).toBe(1);
-    current = new Date(current.getTime() + 1);
-    expect((await consume()).allowed).toBe(true);
+    expect(last.retryAfter).toBeLessThanOrEqual(WINDOW / 1000);
+    expect(last.retryAfter).toBeGreaterThanOrEqual(1);
+    // Al principio de una ventana con el contador saturado la espera exacta supera la ventana: tope.
+    await migrator.query(`DELETE FROM "LoginRateLimit"`);
+    at("2026-11-11T12:00:00Z");
+    for (let i = 0; i <= LIMIT; i += 1) await consume();
+    expect((await consume()).retryAfter).toBe(WINDOW / 1000);
+  });
+
+  it("el limite de una ventana de 1 segundo se desliza igual (ventanas cortas)", async () => {
+    const run = (ms: number) => {
+      current = new Date(T_START + ms);
+      return consume(EMAIL, "contact:ip", 2, 1_000);
+    };
+    expect((await run(0)).allowed).toBe(true);
+    expect((await run(1)).allowed).toBe(true);
+    expect((await run(2)).allowed).toBe(false);
+    // En la ventana siguiente la anterior (acotada en 3) pesa casi entera.
+    expect((await run(1_000)).allowed).toBe(false);
   });
 
   it("claves y namespaces distintos tienen contadores independientes", async () => {
@@ -140,6 +225,36 @@ describe("rate limit sobre LoginRateLimit (Postgres real, rol app)", () => {
     expect(await limiter.cleanupExpired()).toBe(0);
     const { rows } = await migrator.query(`SELECT 1 FROM "LoginRateLimit"`);
     expect(rows).toHaveLength(1);
+  });
+
+  it("la limpieza conserva la ventana anterior (la retencion de 24 h supera dos ventanas) y no toca contadores persistentes", async () => {
+    const repository = createRateLimitRepository(sequelize);
+    const keyHash = hashRateLimitKey(SALT, "auth:2fa:failures", "usuario");
+    for (let i = 0; i < 3; i += 1) {
+      await repository.incrementAttempts({
+        keyHash,
+        windowStart: PERSISTENT_WINDOW_START,
+        now: current,
+        cap: 1_000_000,
+      });
+    }
+    for (let i = 0; i < LIMIT; i += 1) await consume(); // ventana 0 llena
+    current = new Date("2026-11-11T12:15:00Z");
+    expect(await limiter.cleanupExpired()).toBe(0); // nada vencio: la anterior sigue pesando
+    expect((await consume()).allowed).toBe(false);
+
+    // Semanas despues: se van las ventanas vencidas, no el contador acumulado.
+    current = new Date("2026-12-25T12:00:00Z");
+    expect(await limiter.cleanupExpired()).toBe(2);
+    const { rows } = await migrator.query<{ attempts: number; windowStart: Date }>(
+      `SELECT "attempts","windowStart" FROM "LoginRateLimit"`,
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ attempts: 3 });
+    expect(new Date(rows[0]!.windowStart).getTime()).toBe(0);
+    // Solo `reset` lo borra.
+    await limiter.reset("auth:2fa:failures", "usuario");
+    expect((await migrator.query(`SELECT 1 FROM "LoginRateLimit"`)).rows).toHaveLength(0);
   });
 
   it("rechaza parametros invalidos y una sal corta", async () => {
@@ -204,6 +319,7 @@ describe("rate limit sobre LoginRateLimit (Postgres real, rol app)", () => {
       const blocked = await attempt(app, "existe@example.com", "correcta");
       expect(blocked.status).toBe(429);
       expect(blocked.body).toMatchObject({ status: "fail", code: "RATE_LIMITED" });
+      // 10 intentos en la ventana (contador de 11 con el rechazado): la espera exacta supera la ventana y se topa en ella.
       expect(blocked.headers["retry-after"]).toBe(String(WINDOW / 1000));
       expect(lookups()).toBe(LIMIT);
     });

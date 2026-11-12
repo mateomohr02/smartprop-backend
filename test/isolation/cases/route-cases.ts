@@ -35,6 +35,10 @@ export const ROUTE_CASES: Record<string, RouteCase> = {
     kind: "panel",
     expectOwnMarkers: (world) => [world.seed.a.ownerEmail],
   },
+  "GET /api/v1/users/invitations": {
+    kind: "panel",
+    expectOwnMarkers: () => ["invitado-a@example.com"],
+  },
   "POST /api/v1/users": {
     kind: "panel",
     body: { email: "nuevo-usuario-a@example.com", name: "Nuevo Usuario", role: "agent" },

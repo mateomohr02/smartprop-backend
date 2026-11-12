@@ -75,6 +75,8 @@ function main(): void {
         accessTtlSeconds: env.JWT_ACCESS_TTL_SECONDS,
         invitationTtlDays: env.INVITATION_TTL_DAYS,
         refreshReuseGraceSeconds: env.REFRESH_REUSE_GRACE_SECONDS,
+        twoFactorLockFirstMs: env.TWO_FACTOR_LOCK_FIRST_MS,
+        twoFactorLockRepeatMs: env.TWO_FACTOR_LOCK_REPEAT_MS,
         invitePerTenantPerHour: env.INVITE_RATE_LIMIT_TENANT_PER_HOUR,
         invitePerUserPerHour: env.INVITE_RATE_LIMIT_USER_PER_HOUR,
         maxPendingInvitations: env.MAX_PENDING_INVITATIONS,

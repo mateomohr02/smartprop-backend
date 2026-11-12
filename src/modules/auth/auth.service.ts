@@ -5,6 +5,10 @@ import { RefreshTokenModel } from "../../db/models/refresh-token.model.js";
 import { TenantModel } from "../../db/models/tenant.model.js";
 import { UserModel } from "../../db/models/user.model.js";
 import { createLookups, type Lookups } from "../../db/lookups/index.js";
+import {
+  createRateLimitRepository,
+  PERSISTENT_WINDOW_START,
+} from "../../db/repositories/rate-limit.repository.js";
 import type { Clock } from "../../shared/clock/index.js";
 import {
   decodeBase32,
@@ -17,6 +21,7 @@ import {
 } from "../../shared/crypto/index.js";
 import { CodedError, unauthorized } from "../../shared/http/errors.js";
 import type { ChallengeService, JwtService } from "../../shared/jwt/index.js";
+import { enqueue } from "../../shared/outbox/index.js";
 import {
   hashRateLimitKey,
   normalizeEmailKey,
@@ -34,6 +39,7 @@ import {
 } from "../../shared/tenancy/index.js";
 import { writeAudit } from "./audit.js";
 import { SCOPES, type AuthConfig } from "./auth.config.js";
+import type { AuthObservability } from "./observability.js";
 import { toSessionDto } from "./session.mapper.js";
 import {
   insertRefreshToken,
@@ -45,6 +51,11 @@ import {
 } from "./session.repository.js";
 
 const DAY_MS = 86_400_000;
+/** Cota del contador acumulado de fallos de 2FA: el entero no crece sin limite bajo ataque. */
+const TWO_FACTOR_FAILURES_CAP = 1_000_000;
+
+/** D21.1 · nivel del bloqueo del 2FA: el primero (1 h por defecto) y los repetidos (24 h por defecto). */
+type LockLevel = "first" | "repeat";
 
 /** El mismo error ante credenciales invalidas, usuario inexistente, inactivo o codigo incorrecto (T7, SEC-14). */
 export const invalidCredentials = (): CodedError =>
@@ -84,6 +95,8 @@ export interface AuthServiceDeps {
   /** Misma sal del rate limiter: se usa para marcar los codigos TOTP ya usados. */
   rateLimitSalt: string;
   config: AuthConfig;
+  /** Conteos tecnicos sin datos personales (carreras de refresh). Opcional. */
+  observability?: Pick<AuthObservability, "recordRefreshRace">;
   /** Solo pruebas. */
   lookups?: Lookups;
 }
@@ -113,6 +126,19 @@ export interface AuthService {
 export function createAuthService(deps: AuthServiceDeps): AuthService {
   const { sequelize, jwt, challenge, cipher, clock, limiter, config } = deps;
   const lookups = deps.lookups ?? createLookups(sequelize);
+  const rateLimitRepository = createRateLimitRepository(sequelize);
+
+  /**
+   * D21.1 · suma 1 al contador de fallos de 2FA del usuario, SIN ventana (fila de `windowStart` fijo que la
+   * limpieza no borra): solo `limiter.reset` lo vuelve a cero. UPSERT atomico y acotado.
+   */
+  const countTwoFactorFailure = (userId: string): Promise<number> =>
+    rateLimitRepository.incrementAttempts({
+      keyHash: hashRateLimitKey(deps.rateLimitSalt, SCOPES.twoFactorFailures, userId),
+      windowStart: PERSISTENT_WINDOW_START,
+      now: clock.now(),
+      cap: TWO_FACTOR_FAILURES_CAP,
+    });
 
   /** Abre el contexto que corresponde: el del tenant, o el del superadmin ya autenticado con 2FA. */
   function inPrincipalContext<T>(
@@ -190,36 +216,45 @@ export function createAuthService(deps: AuthServiceDeps): AuthService {
   const lockKeyHash = (userId: string): string =>
     hashRateLimitKey(deps.rateLimitSalt, SCOPES.twoFactorLock, userId);
 
-  /** Segundos que faltan para que termine el bloqueo del 2FA del usuario; 0 si no esta bloqueado. */
+  const lockDurationMs = (level: LockLevel): number =>
+    level === "first" ? config.twoFactorLockFirstMs : config.twoFactorLockRepeatMs;
+
+  /**
+   * Segundos EXACTOS que faltan para que termine el bloqueo del 2FA del usuario; 0 si no esta bloqueado. El
+   * nivel del bloqueo (D21.1) esta en `attempts` de la fila: 1 = primero, 2 = repetido. Los niveles solo
+   * suben, asi que la fila mas reciente es la que manda.
+   */
   async function twoFactorLockRemaining(userId: string): Promise<number> {
     const now = clock.now().getTime();
+    const longest = Math.max(config.twoFactorLockFirstMs, config.twoFactorLockRepeatMs);
     const lock = await LoginRateLimitModel.findOne({
       where: {
         keyHash: lockKeyHash(userId),
-        windowStart: { [Op.gt]: new Date(now - config.twoFactorLockMs) },
+        windowStart: { [Op.gt]: new Date(now - longest) },
       },
       order: [["windowStart", "DESC"]],
     });
     if (!lock) return 0;
-    return Math.max(
-      1,
-      Math.ceil((lock.windowStart.getTime() + config.twoFactorLockMs - now) / 1000),
-    );
+    const duration = lockDurationMs(lock.attempts >= 2 ? "repeat" : "first");
+    const remainingMs = lock.windowStart.getTime() + duration - now;
+    return remainingMs > 0 ? Math.max(1, Math.ceil(remainingMs / 1000)) : 0;
   }
 
-  async function placeTwoFactorLock(userId: string): Promise<void> {
+  /** Coloca el bloqueo y devuelve el instante (ms) en que empezo: identifica al bloqueo para su aviso. */
+  async function placeTwoFactorLock(userId: string, level: LockLevel): Promise<number> {
     const now = clock.now();
     try {
       await LoginRateLimitModel.create({
         keyHash: lockKeyHash(userId),
         windowStart: now,
-        attempts: 1,
+        attempts: level === "first" ? 1 : 2,
         createdAt: now,
         updatedAt: now,
       });
     } catch (error) {
       if (!isUniqueViolation(error)) throw error;
     }
+    return now.getTime();
   }
 
   /**
@@ -292,7 +327,7 @@ export function createAuthService(deps: AuthServiceDeps): AuthService {
       if (!verified) throw invalidCredentials();
       const { userId, nonce, expiresAt } = verified;
 
-      // M2 · bloqueo vigente (10 fallos acumulados en 24 h): ni se mira el codigo. El desafio no se
+      // M2/D21.1 · bloqueo vigente (10 fallos acumulados: 1 h; los siguientes: 24 h): ni se mira el codigo. El desafio no se
       // consume; ademas ya no hay forma de obtener otro sin volver a escribir la contrasena.
       const lockedFor = await twoFactorLockRemaining(userId);
       if (lockedFor > 0) throw new RateLimitedError(lockedFor);
@@ -337,7 +372,7 @@ export function createAuthService(deps: AuthServiceDeps): AuthService {
               expiresAt: new Date(now.getTime() + config.refreshTtlDays * DAY_MS),
             });
             // B3 · la sesion nace con la marca de 2FA; la rotacion la hereda y `authenticate` la exige.
-            await markSessionMfa(sequelize, refresh.id, now);
+            await markSessionMfa(sequelize, refresh.id, user.id, now);
             await writeAudit({
               userId: user.id,
               entity: "User",
@@ -352,6 +387,8 @@ export function createAuthService(deps: AuthServiceDeps): AuthService {
               after: { mfa: true },
             });
             await limiter.reset(SCOPES.loginEmail, normalizeEmailKey(user.emailNorm));
+            // D21.1 · un 2FA exitoso es lo UNICO que reinicia el contador de fallos acumulados (README, "2FA").
+            await limiter.reset(SCOPES.twoFactorFailures, user.id);
             return { kind: "ok", issued: buildIssued(user, null, refresh) };
           }
 
@@ -363,21 +400,40 @@ export function createAuthService(deps: AuthServiceDeps): AuthService {
             action: "auth.2fa_failed",
             after: { reason: step === null ? "invalid_code" : "code_reused" },
           });
-          const failures = await limiter.consume({
-            scope: SCOPES.twoFactorFailures,
-            value: user.id,
-            limit: config.twoFactorDailyMaxFailures,
-            windowMs: config.twoFactorDailyWindowMs,
-          });
-          const locked = !failures.allowed || failures.remaining === 0;
-          if (locked) {
-            await placeTwoFactorLock(user.id);
+          // D21.1 · contador acumulado SIN ventana y SIN reinicio al bloquear: al llegar al umbral se bloquea la
+          // primera vez; como el contador sigue en o sobre el umbral, cualquier fallo posterior bloquea de nuevo
+          // (nivel repetido). Solo un 2FA exitoso lo vuelve a cero.
+          const failures = await countTwoFactorFailure(user.id);
+          const level: LockLevel | null =
+            failures < config.twoFactorMaxFailures
+              ? null
+              : failures === config.twoFactorMaxFailures
+                ? "first"
+                : "repeat";
+          const locked = level !== null;
+          if (level !== null) {
+            const startedAtMs = await placeTwoFactorLock(user.id, level);
             await writeAudit({
               userId: user.id,
               entity: "User",
               entityId: user.id,
               action: "auth.2fa_locked",
+              after: { level, lockSeconds: Math.round(lockDurationMs(level) / 1000) },
             });
+            // Aviso al superadmin por email: OutboxJob SIN tenant (`admin_alert`, D20: este contexto solo
+            // INSERTA). Solo IDs y etiquetas; el handler del email llega en otro hito. Un bloqueo, un aviso.
+            await enqueue(
+              {
+                type: "admin_alert",
+                idempotencyKey: `superadmin-2fa-locked:${user.id}:${startedAtMs}`,
+                payload: {
+                  template: "superadmin_2fa_locked",
+                  userId: user.id,
+                  kind: `lock_${level}`,
+                },
+              },
+              clock,
+            );
           }
           return { kind: "wrong", locked };
         },
@@ -458,7 +514,7 @@ export function createAuthService(deps: AuthServiceDeps): AuthService {
         // tras validar el codigo, y cada rotacion la hereda. Una sesion de superadmin sin ella (fila
         // anomala) no se renueva.
         const mfaVerifiedAt =
-          principal.tenantId === null ? await readSessionMfa(sequelize, row.id) : null;
+          principal.tenantId === null ? await readSessionMfa(sequelize, row.id, row.userId) : null;
         if (principal.tenantId === null && !mfaVerifiedAt) return { kind: "rejected" };
 
         // Rotacion: el nuevo conserva la familia y el vencimiento ABSOLUTO de la sesion (no se alarga
@@ -470,11 +526,14 @@ export function createAuthService(deps: AuthServiceDeps): AuthService {
         row.revokedAt = now;
         row.replacedBy = next.id;
         await row.save();
-        if (mfaVerifiedAt) await markSessionMfa(sequelize, next.id, mfaVerifiedAt);
+        if (mfaVerifiedAt) await markSessionMfa(sequelize, next.id, user.id, mfaVerifiedAt);
         return { kind: "ok", issued: buildIssued(user, tenant, next) };
       });
 
-      if (outcome.kind === "race") throw new RefreshRaceError();
+      if (outcome.kind === "race") {
+        deps.observability?.recordRefreshRace(found.userId);
+        throw new RefreshRaceError();
+      }
       if (outcome.kind === "rejected") throw unauthorized();
       return outcome.issued;
     },

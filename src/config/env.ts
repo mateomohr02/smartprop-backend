@@ -74,8 +74,13 @@ const EnvSchema = z.object({
   REFRESH_REUSE_GRACE_SECONDS: z.coerce.number().int().min(0).max(60).default(10),
   /** Vida del desafio de 2FA del superadmin (segundos). */
   TWO_FACTOR_CHALLENGE_TTL_SECONDS: z.coerce.number().int().min(60).max(600).default(300),
+  /** D21.1 · primer bloqueo del 2FA del superadmin (ms; por defecto 1 h) y bloqueos siguientes (por defecto 24 h). */
+  TWO_FACTOR_LOCK_FIRST_MS: z.coerce.number().int().min(1000).default(3_600_000),
+  TWO_FACTOR_LOCK_REPEAT_MS: z.coerce.number().int().min(1000).default(86_400_000),
   /** Hashes/comparaciones bcrypt simultaneas por proceso (el resto espera en cola). */
   PASSWORD_HASH_CONCURRENCY: z.coerce.number().int().min(1).max(64).default(4),
+  /** Pedidos de bcrypt que pueden esperar turno por proceso; el siguiente recibe 429 con `Retry-After`. */
+  PASSWORD_HASH_MAX_QUEUE: z.coerce.number().int().min(0).max(10_000).default(64),
   /** Invitaciones por hora: por inmobiliaria y por usuario que invita. */
   INVITE_RATE_LIMIT_TENANT_PER_HOUR: z.coerce.number().int().min(1).default(30),
   INVITE_RATE_LIMIT_USER_PER_HOUR: z.coerce.number().int().min(1).default(15),
@@ -106,6 +111,37 @@ function parseOrThrow<T extends z.ZodType>(
   return parsed.data;
 }
 
+/**
+ * Todos los secretos definidos (vigentes y anteriores) deben ser DISTINTOS entre si, en cualquier entorno:
+ * reutilizar uno para dos fines convierte la filtracion de uno en la de ambos (y una rotacion a medias que
+ * deja el "anterior" igual al vigente de otro fin pasaria sin avisar). El error nombra las VARIABLES, nunca
+ * imprime los valores.
+ */
+function assertDistinctSecrets(env: Env): void {
+  const named: Array<[string, string | undefined]> = [
+    ["JWT_ACCESS_SECRET", env.JWT_ACCESS_SECRET],
+    ["JWT_ACCESS_SECRET_PREVIOUS", env.JWT_ACCESS_SECRET_PREVIOUS],
+    ["DATA_ENCRYPTION_KEY", env.DATA_ENCRYPTION_KEY],
+    ["DATA_ENCRYPTION_KEY_PREVIOUS", env.DATA_ENCRYPTION_KEY_PREVIOUS],
+    ["RATE_LIMIT_HASH_SALT", env.RATE_LIMIT_HASH_SALT],
+    ["SMARTPROP_SERVER_SECRET", env.SMARTPROP_SERVER_SECRET],
+    ["SMARTPROP_SERVER_SECRET_PREVIOUS", env.SMARTPROP_SERVER_SECRET_PREVIOUS],
+  ];
+  const seen = new Map<string, string>();
+  const clashes: string[] = [];
+  for (const [name, value] of named) {
+    if (!value) continue;
+    const first = seen.get(value);
+    if (first) clashes.push(`${first} = ${name}`);
+    else seen.set(value, name);
+  }
+  if (clashes.length > 0) {
+    throw new EnvError(
+      `Configuracion de entorno invalida: los secretos deben ser todos distintos entre si (JWT, cifrado, sal del rate limit y clave del servidor de SmartProp, vigentes y anteriores); repetidos: ${clashes.join(", ")}`,
+    );
+  }
+}
+
 /** Valida y tipa las variables de entorno. Lanza EnvError con un mensaje claro si son invalidas. */
 export function loadEnv(source: Record<string, string | undefined> = process.env): Env {
   const env = parseOrThrow(EnvSchema, source);
@@ -131,21 +167,7 @@ export function loadEnv(source: Record<string, string | undefined> = process.env
       "Configuracion de entorno invalida: SMARTPROP_SERVER_SECRET: es obligatoria en produccion",
     );
   }
-  const serverSecrets = [env.SMARTPROP_SERVER_SECRET, env.SMARTPROP_SERVER_SECRET_PREVIOUS].filter(
-    (value): value is string => !!value,
-  );
-  const otherSecrets = [
-    env.JWT_ACCESS_SECRET,
-    env.JWT_ACCESS_SECRET_PREVIOUS,
-    env.DATA_ENCRYPTION_KEY,
-    env.DATA_ENCRYPTION_KEY_PREVIOUS,
-    env.RATE_LIMIT_HASH_SALT,
-  ].filter((value): value is string => !!value);
-  if (serverSecrets.some((secret) => otherSecrets.includes(secret))) {
-    throw new EnvError(
-      "Configuracion de entorno invalida: SMARTPROP_SERVER_SECRET: debe ser distinta de los secretos del JWT, del cifrado y del rate limit",
-    );
-  }
+  assertDistinctSecrets(env);
   if (env.NODE_ENV === "production" && !env.RATE_LIMIT_HASH_SALT) {
     throw new EnvError(
       "Configuracion de entorno invalida: RATE_LIMIT_HASH_SALT: es obligatoria en produccion",

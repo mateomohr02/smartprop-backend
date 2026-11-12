@@ -15,11 +15,17 @@ export const TransferOwnershipSchema = z.object({
 });
 export type TransferOwnershipInput = z.infer<typeof TransferOwnershipSchema>;
 
-/** Invitacion pendiente tal como sale de `POST /users`. DTO LOCAL (no hay uno en `packages/shared`). */
-export interface InvitationDto {
-  id: string;
-  email: string;
-  name: string;
-  role: "admin" | "agent";
-  expiresAt: string;
-}
+/**
+ * Invitacion tal como sale de `POST /users` y de `GET /users/invitations` (D21.4). DTO LOCAL (no hay uno en
+ * `packages/shared`; propuesta para el orquestador: `InvitationDtoSchema` + `InvitationDto`). Nunca lleva el
+ * token ni su hash. Hoy solo se listan las PENDIENTES (sin aceptar ni vencer), con `status: "pending"`.
+ */
+export const InvitationDtoSchema = z.object({
+  id: z.uuid(),
+  email: z.string(),
+  name: z.string(),
+  role: z.enum(["admin", "agent"]),
+  status: z.literal("pending"),
+  expiresAt: z.iso.datetime(),
+});
+export type InvitationDto = z.infer<typeof InvitationDtoSchema>;

@@ -38,6 +38,16 @@ export function registerUserRoutes(registry: RouteRegistry, deps: UserModuleDeps
       }),
     })
     .defineRoute({
+      method: "get",
+      path: "/api/v1/users/invitations",
+      surface: "panel",
+      roles: ["owner", "admin"],
+      lists: "Invitation",
+      handler: catchAsync(async (_req, res) => {
+        sendResponse(res, 200, await service.listInvitations());
+      }),
+    })
+    .defineRoute({
       method: "post",
       path: "/api/v1/users",
       surface: "panel",

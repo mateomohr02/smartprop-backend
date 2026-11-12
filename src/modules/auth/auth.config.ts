@@ -24,7 +24,10 @@ export interface AuthConfig {
   totpWindow: number;
   /** Origenes que pueden llamar a los endpoints que leen cookies (el resto: 403). */
   allowedOrigins: readonly string[];
-  /** Duracion minima de `POST /auth/password/forgot` (tiempo parejo exista o no la cuenta). */
+  /**
+   * Piso de `POST /auth/password/forgot` (tiempo parejo exista o no la cuenta). Holgado a proposito (>= 300 ms
+   * en produccion): el p99 del camino real solo lo sube, y con pocas muestras manda el piso.
+   */
   forgotMinDurationMs: number;
   /** Costo de bcrypt. En produccion siempre `BCRYPT_COST` (12); las pruebas pueden bajarlo. */
   bcryptCost: number;
@@ -36,11 +39,15 @@ export interface AuthConfig {
    * reutilizacion (posible robo) y revoca la familia. 0 = sin gracia.
    */
   refreshReuseGraceSeconds: number;
-  /** M2: fallos de codigo TOTP acumulados por usuario y ventana que bloquean el 2FA. */
-  twoFactorDailyMaxFailures: number;
-  twoFactorDailyWindowMs: number;
-  /** M2: duracion del bloqueo del 2FA al superar `twoFactorDailyMaxFailures`. */
-  twoFactorLockMs: number;
+  /**
+   * D21.1 · fallos de codigo TOTP ACUMULADOS (sin ventana y sin reinicio salvo un 2FA exitoso) a partir de los
+   * cuales se bloquea el 2FA del usuario.
+   */
+  twoFactorMaxFailures: number;
+  /** D21.1 · primer bloqueo (al llegar a `twoFactorMaxFailures` fallos): 1 h. */
+  twoFactorLockFirstMs: number;
+  /** D21.1 · bloqueos siguientes (cualquier fallo con el contador ya en o sobre el umbral): 24 h. */
+  twoFactorLockRepeatMs: number;
   /** M7: invitaciones por hora por inmobiliaria y por usuario que invita, y tope de pendientes. */
   invitePerTenantPerHour: number;
   invitePerUserPerHour: number;
@@ -60,13 +67,13 @@ export const DEFAULT_AUTH_CONFIG: AuthConfig = {
   twoFactorWindowMs: 5 * 60 * 1000,
   totpWindow: 1,
   allowedOrigins: [],
-  forgotMinDurationMs: 300,
+  forgotMinDurationMs: 500,
   bcryptCost: BCRYPT_COST,
   forgotMaxDurationMs: 2_000,
   refreshReuseGraceSeconds: 10,
-  twoFactorDailyMaxFailures: 10,
-  twoFactorDailyWindowMs: 24 * 60 * 60 * 1000,
-  twoFactorLockMs: 60 * 60 * 1000,
+  twoFactorMaxFailures: 10,
+  twoFactorLockFirstMs: 60 * 60 * 1000,
+  twoFactorLockRepeatMs: 24 * 60 * 60 * 1000,
   invitePerTenantPerHour: 30,
   invitePerUserPerHour: 15,
   maxPendingInvitations: 50,
@@ -84,9 +91,9 @@ export function resolveAuthConfig(overrides: Partial<AuthConfig> = {}): AuthConf
     throw new RangeError("refreshReuseGraceSeconds fuera de rango (0 a 60)");
   }
   for (const key of [
-    "twoFactorDailyMaxFailures",
-    "twoFactorDailyWindowMs",
-    "twoFactorLockMs",
+    "twoFactorMaxFailures",
+    "twoFactorLockFirstMs",
+    "twoFactorLockRepeatMs",
     "invitePerTenantPerHour",
     "invitePerUserPerHour",
     "maxPendingInvitations",
@@ -112,9 +119,12 @@ export const SCOPES = {
   resetIp: "auth:reset:ip",
   /** Nonce del desafio de 2FA ya consumido (un solo uso). */
   twoFactorNonce: "auth:2fa:nonce",
-  /** Fallos de codigo TOTP acumulados por usuario (ventana larga). */
+  /** Fallos de codigo TOTP acumulados por usuario (contador persistente: solo un 2FA exitoso lo reinicia). */
   twoFactorFailures: "auth:2fa:failures",
-  /** Bloqueo del 2FA de un usuario (una fila por bloqueo; la ventana es el instante en que empezo). */
+  /**
+   * Bloqueo del 2FA de un usuario: una fila por bloqueo (`windowStart` = instante en que empezo; `attempts` =
+   * nivel: 1 = primer bloqueo, 2 = repetido).
+   */
   twoFactorLock: "auth:2fa:lock",
   inviteTenant: "tenant:invite:tenant",
   inviteUser: "tenant:invite:user",

@@ -2,6 +2,7 @@ import { ApiErrorResponseSchema, ForgotPasswordResponseSchema } from "@smartprop
 import { FORGOT_PASSWORD_MESSAGE } from "@smartprop/shared";
 import request from "supertest";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { EMAIL_ALREADY_REGISTERED_MESSAGE } from "../../src/modules/auth/credentials.service.js";
 import { hashToken } from "../../src/shared/crypto/index.js";
 import {
   loginBody,
@@ -183,6 +184,46 @@ describe("invitaciones, recuperacion y cambio de contrasena (T8, SEC-14)", () =>
       expect(row.acceptedAt).toBeNull();
       // El usuario de B sigue igual.
       expect(await loginStatus(h.seed.b.ownerEmail, h.passwords.ownerB.password)).toBe(200);
+    });
+
+    it("D21.4 · el 409 es un mensaje de contrato claro y NO revela en que inmobiliaria existe la cuenta", async () => {
+      // La cuenta esta en OTRO tenant (B)...
+      const other = await invite(h.seed.a.id, h.seed.b.ownerEmail);
+      const crossTenant = await post("/invitations/accept", {
+        token: other.token,
+        password: NEW_PASSWORD,
+      });
+      // ...o en el MISMO tenant de la invitacion (A): para el invitado es indistinguible.
+      const same = await invite(h.seed.a.id, h.seed.a.ownerEmail);
+      const sameTenant = await post("/invitations/accept", {
+        token: same.token,
+        password: NEW_PASSWORD,
+      });
+      for (const res of [crossTenant, sameTenant]) {
+        fail(res, 409, "CONFLICT");
+        expect(ApiErrorResponseSchema.parse(res.body).message).toBe(
+          EMAIL_ALREADY_REGISTERED_MESSAGE,
+        );
+      }
+      expect(crossTenant.body).toEqual(sameTenant.body);
+      const text = JSON.stringify(crossTenant.body);
+      for (const secret of [
+        h.seed.a.id,
+        h.seed.b.id,
+        h.seed.a.slug,
+        h.seed.b.slug,
+        h.seed.b.ownerEmail,
+        h.seed.a.ownerEmail,
+        h.seed.b.ownerId,
+      ]) {
+        expect(text).not.toContain(secret);
+      }
+      // Las dos invitaciones NO se consumieron: siguen pendientes y vigentes.
+      const rows = await q(`SELECT "acceptedAt" FROM "Invitation" WHERE "id" = ANY($1)`, [
+        [other.id, same.id],
+      ]);
+      expect(rows).toHaveLength(2);
+      expect(rows.every((row) => row.acceptedAt === null)).toBe(true);
     });
 
     it("dos aceptaciones simultaneas: solo una crea el usuario", async () => {

@@ -208,8 +208,14 @@ describe("POST /auth/login y /auth/login/2fa (L12, T7, SEC-07, SEC-14)", () => {
       expect(blocked.headers["set-cookie"]).toBeUndefined();
       // Otro email no se ve afectado.
       expect((await login(loginBody(h.passwords.ownerB))).status).toBe(200);
-      // La ventana pasa: vuelve a poder entrar.
+      // D21.2 · ventana deslizante: pasada la ventana fija todavia pesan los 11 intentos acumulados. La
+      // espera la dice `Retry-After` (exacto): un segundo antes sigue el 429 y a tiempo entra.
       h.clock.advance(15 * 60 * 1000);
+      const still = await login(loginBody(h.passwords.ownerA));
+      fail(still, 429, "RATE_LIMITED");
+      const wait = Number(still.headers["retry-after"]);
+      expect(wait).toBe(246);
+      h.clock.advance(wait * 1000);
       expect((await login(loginBody(h.passwords.ownerA))).status).toBe(200);
     });
 

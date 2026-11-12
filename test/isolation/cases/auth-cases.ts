@@ -295,6 +295,60 @@ const twoFactor: CustomCase = {
       );
     }
 
+    // D21.1 · el bloqueo del 2FA (10 fallos acumulados) deja un aviso GLOBAL (OutboxJob sin tenant) que ningun
+    // tenant ve, y no toca a A ni a B. Un 2FA exitoso (arriba) dejo el contador en cero.
+    const wrong = world.harness.totp(5);
+    const loginChallenge = async (): Promise<string | undefined> =>
+      parseSetCookies(await post(world, PATHS.login, loginBody(world.passwords.root))).sp_2fa
+        ?.value;
+    let challengeValue = await loginChallenge();
+    let lastFailure: Awaited<ReturnType<typeof post>> | undefined;
+    for (let attempt = 1; attempt <= 10 && challengeValue; attempt += 1) {
+      if (attempt === 6) {
+        world.clock.advance(10 * 60_000); // el limite de 5 intentos por ventana corre aparte
+        challengeValue = await loginChallenge();
+      }
+      lastFailure = await post(
+        world,
+        PATHS.twoFactor,
+        { code: wrong },
+        cookieHeader({ challenge: challengeValue ?? "" }),
+      );
+      challengeValue = parseSetCookies(lastFailure).sp_2fa?.value || undefined;
+    }
+    if (!lastFailure || challengeValue) {
+      out.push("el 10.o fallo de 2FA no invalido el desafio (debia bloquear)");
+    }
+    const lockedChallenge = await loginChallenge();
+    const locked = await post(
+      world,
+      PATHS.twoFactor,
+      { code: world.harness.totp() },
+      cookieHeader({ challenge: lockedChallenge ?? "" }),
+    );
+    if (
+      locked.status !== 429 ||
+      !locked.headers["retry-after"] ||
+      parseSetCookies(locked).sp_access
+    ) {
+      out.push(`2FA bloqueado con el codigo correcto: respondio ${locked.status}, se esperaba 429`);
+    }
+    const alerts = (
+      await world.migrator.query(
+        `SELECT "tenantId","payload" FROM "OutboxJob" WHERE "payload"->>'template' = 'superadmin_2fa_locked'`,
+      )
+    ).rows;
+    if (alerts.length !== 1 || alerts[0].tenantId !== null) {
+      out.push("el bloqueo del 2FA debia dejar UN aviso admin_alert sin tenant");
+    }
+    for (const tenantId of [world.seed.a.id, world.seed.b.id]) {
+      await inContext(world.appClient, { tenantId }, async (client) => {
+        const rows = (await client.query(`SELECT 1 FROM "OutboxJob" WHERE "tenantId" IS NULL`))
+          .rows;
+        if (rows.length > 0) out.push(`un tenant (${tenantId}) ve los avisos globales del outbox`);
+      });
+    }
+
     const changedA = diffSnapshots(beforeA, await snapshotTenant(world.migrator, world.seed.a.id));
     const changedB = diffSnapshots(beforeB, await bState(world));
     if (changedA.length + changedB.length > 0) {

@@ -237,6 +237,10 @@ describe("limites de invitaciones por tenant y por usuario (M7)", () => {
     await invite(owner, 1);
     await invite(owner, 2);
     fail(await invite(owner, 3), 429, "RATE_LIMITED");
+    // D21.2 · ventana deslizante: una hora despues la ventana anterior (con el rechazado, 3) todavia pesa y
+    // el cupo no esta renovado; con el reloj dos horas adelante ya no queda peso y vuelve a entrar.
+    h.clock.advance(HOUR_MS + 1_000);
+    fail(await invite(await signIn(h.passwords.ownerA), 3), 429, "RATE_LIMITED");
     h.clock.advance(HOUR_MS + 1_000);
     // El access token vencio (15 min): se vuelve a entrar.
     const again = await signIn(h.passwords.ownerA);

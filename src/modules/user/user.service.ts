@@ -64,7 +64,36 @@ export function createUserService({
     return user;
   }
 
+  const toInvitationDto = (invitation: InvitationModel): InvitationDto => ({
+    id: invitation.id,
+    email: invitation.emailNorm,
+    name: invitation.name,
+    role: invitation.role,
+    status: "pending",
+    expiresAt: invitation.expiresAt.toISOString(),
+  });
+
   return {
+    /**
+     * D21.4 · invitaciones PENDIENTES del tenant (sin aceptar ni vencer; las reemplazadas por una nueva al
+     * reinvitar ya vencieron). El panel las muestra como "pendientes". Nunca el token ni su hash.
+     */
+    async listInvitations(): Promise<InvitationDto[]> {
+      const invitations = await InvitationModel.findAll({
+        where: {
+          tenantId: requireTenantId(),
+          acceptedAt: null,
+          expiresAt: { [Op.gt]: clock.now() },
+        },
+        order: [
+          ["createdAt", "ASC"],
+          ["id", "ASC"],
+        ],
+        limit: MAX_LISTED_USERS,
+      });
+      return invitations.map(toInvitationDto);
+    },
+
     async list(): Promise<UserDto[]> {
       const users = await UserModel.findAll({
         where: { tenantId: requireTenantId() },
@@ -136,13 +165,7 @@ export function createUserService({
         action: "user.invited",
         after: { role: invitation.role },
       });
-      return {
-        id: invitation.id,
-        email: invitation.emailNorm,
-        name: invitation.name,
-        role: invitation.role,
-        expiresAt: invitation.expiresAt.toISOString(),
-      };
+      return toInvitationDto(invitation);
     },
 
     async update(actor: SessionLocals, id: string, input: UpdateUserInput): Promise<UserDto> {

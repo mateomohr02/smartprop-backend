@@ -2,6 +2,7 @@ import { ApiErrorResponseSchema, UserDtoSchema, apiSuccessSchema } from "@smartp
 import request from "supertest";
 import { z } from "zod";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { InvitationDtoSchema } from "../../src/modules/user/user.schemas.js";
 import {
   loginBody,
   parseSetCookies,
@@ -12,13 +13,7 @@ import {
 
 const UsersEnvelope = apiSuccessSchema(z.array(UserDtoSchema));
 const UserEnvelope = apiSuccessSchema(UserDtoSchema);
-const InvitationDtoSchema = z.object({
-  id: z.uuid(),
-  email: z.email(),
-  name: z.string(),
-  role: z.enum(["admin", "agent"]),
-  expiresAt: z.iso.datetime(),
-});
+const InvitationsEnvelope = apiSuccessSchema(z.array(InvitationDtoSchema));
 
 describe("modulo user: GET/POST /users, PUT /users/:id, deactivate y transfer-ownership (D10)", () => {
   let h: AuthHarness;
@@ -212,6 +207,106 @@ describe("modulo user: GET/POST /users, PUT /users/:id, deactivate y transfer-ow
         res.body.data.id,
       ]);
       expect(row.tenantId).toBe(h.seed.a.id);
+    });
+  });
+
+  describe("GET /users/invitations · invitaciones pendientes (D21.4)", () => {
+    const list = (access: string) =>
+      request(h.app).get("/api/v1/users/invitations").set(as(access));
+
+    it("lista solo las PENDIENTES del tenant, con status pending y sin token ni hash", async () => {
+      const owner = await signIn(h.passwords.ownerA);
+      const created = await request(h.app)
+        .post("/api/v1/users")
+        .set(as(owner.access))
+        .send({ email: "nuevo@example.com", name: "Nuevo Usuario", role: "admin" });
+      expect(created.status).toBe(201);
+      expect(InvitationDtoSchema.parse(created.body.data).status).toBe("pending");
+      // Una aceptada, una vencida y una reemplazada por la reinvitacion no son pendientes.
+      await q(
+        `INSERT INTO "Invitation" ("tenantId","emailNorm","name","role","tokenHash","expiresAt","acceptedAt")
+         VALUES ($1,'aceptada@example.com','Aceptada','agent','h-aceptada', $2, $3),
+                ($1,'vencida@example.com','Vencida','agent','h-vencida', $3, NULL)`,
+        [
+          h.seed.a.id,
+          new Date(h.clock.now().getTime() + 86_400_000),
+          new Date(h.clock.now().getTime() - 1000),
+        ],
+      );
+      h.clock.advance(60_000);
+      await request(h.app)
+        .post("/api/v1/users")
+        .set(as((await signIn(h.passwords.ownerA)).access))
+        .send({ email: "nuevo@example.com", name: "Nuevo Usuario", role: "admin" });
+
+      const res = await list(owner.access);
+      expect(res.status).toBe(200);
+      const invitations = InvitationsEnvelope.parse(res.body).data!;
+      // La sembrada de A y UNA de nuevo@ (la reinvitacion reemplazo a la primera).
+      expect(invitations.map((inv) => inv.email).sort()).toEqual([
+        "invitado-a@example.com",
+        "nuevo@example.com",
+      ]);
+      expect(invitations.every((inv) => inv.status === "pending")).toBe(true);
+      expect(invitations.find((inv) => inv.email === "nuevo@example.com")).toMatchObject({
+        name: "Nuevo Usuario",
+        role: "admin",
+      });
+      const text = JSON.stringify(res.body);
+      expect(text).not.toMatch(/token/i);
+      expect(text).not.toContain(h.seed.a.invitationHash);
+      expect(text).not.toMatch(/h-aceptada|h-vencida|[0-9a-f]{64}/);
+      expect(res.headers["cache-control"]).toBe("private, no-store");
+    });
+
+    it("una invitacion que vence deja de listarse (el reloj manda)", async () => {
+      const owner = await signIn(h.passwords.ownerA);
+      expect(InvitationsEnvelope.parse((await list(owner.access)).body).data).toHaveLength(1);
+      h.clock.advance(30 * 86_400_000);
+      const again = await signIn(h.passwords.ownerA);
+      expect(InvitationsEnvelope.parse((await list(again.access)).body).data).toHaveLength(0);
+    });
+
+    it("aislamiento: cada tenant ve las suyas, nunca las del otro (ni su token ni su email)", async () => {
+      const a = await signIn(h.passwords.ownerA);
+      const b = await signIn(h.passwords.ownerB);
+      const textA = JSON.stringify((await list(a.access)).body);
+      const textB = JSON.stringify((await list(b.access)).body);
+      expect(textA).toContain("invitado-a@example.com");
+      expect(textA).not.toContain("invitado-b@example.com");
+      expect(textA).not.toContain(h.seed.b.invitationHash);
+      expect(textB).toContain("invitado-b@example.com");
+      expect(textB).not.toContain("invitado-a@example.com");
+      // El id de una invitacion de B no abre nada en A: no hay ruta por id (404 de ruta inexistente).
+      const probe = await request(h.app)
+        .get(`/api/v1/users/invitations/${h.seed.b.invitationId}`)
+        .set(as(a.access));
+      expect(probe.status).toBe(404);
+      expect(JSON.stringify(probe.body)).not.toContain("invitado-b");
+    });
+
+    it("401 sin token, 403 al agente; la invitacion que el aceptar rechazo por 409 sigue pendiente", async () => {
+      fail(await request(h.app).get("/api/v1/users/invitations"), 401, "UNAUTHORIZED");
+      const agent = await signIn(h.passwords.agentA);
+      fail(await list(agent.access), 403, "FORBIDDEN");
+
+      const owner = await signIn(h.passwords.ownerA);
+      const email = h.seed.b.ownerEmail; // ya tiene cuenta en otra inmobiliaria: el POST /users responde 201
+      const created = await request(h.app)
+        .post("/api/v1/users")
+        .set(as(owner.access))
+        .send({ email, name: "Ya Existe", role: "agent" });
+      expect(created.status).toBe(201);
+      const issued = await h.credentials.issueInvitationToken({
+        tenantId: h.seed.a.id,
+        invitationId: created.body.data.id,
+      });
+      const accept = await request(h.app)
+        .post("/api/v1/auth/invitations/accept")
+        .send({ token: issued!.token, password: ["Nueva", "clave", "segura", "2026"].join("-") });
+      fail(accept, 409, "CONFLICT");
+      const pending = InvitationsEnvelope.parse((await list(owner.access)).body).data!;
+      expect(pending.map((inv) => inv.email)).toContain(email);
     });
   });
 
