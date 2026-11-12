@@ -1,6 +1,7 @@
 import type { IsolationWorld } from "../../../test-utils/isolation-world.js";
 import type { RouteCase } from "../engine/cases.js";
 import { AUTH_CASES } from "./auth-cases.js";
+import { CATALOG_CASES } from "./catalog-cases.js";
 
 /**
  * REGISTRO DE COBERTURA DE RUTAS (SEC-01, SEC-02, SEC-11, SEC-14, SEC-15).
@@ -31,6 +32,7 @@ const userParams = async (world: IsolationWorld) => ({
 
 export const ROUTE_CASES: Record<string, RouteCase> = {
   ...AUTH_CASES,
+  ...CATALOG_CASES,
   "GET /api/v1/users": {
     kind: "panel",
     expectOwnMarkers: (world) => [world.seed.a.ownerEmail],

@@ -41,7 +41,34 @@ describe("loadEnv", () => {
       INVITE_RATE_LIMIT_TENANT_PER_HOUR: 30,
       INVITE_RATE_LIMIT_USER_PER_HOUR: 15,
       MAX_PENDING_INVITATIONS: 50,
+      CATALOG_MAX_PENDING_PER_TENANT: 50,
+      CATALOG_NEIGHBORHOOD_RATE_LIMIT_TENANT_PER_HOUR: 20,
+      CATALOG_NEIGHBORHOOD_RATE_LIMIT_USER_PER_HOUR: 10,
+      CATALOG_SEARCH_RATE_LIMIT_TENANT_PER_MINUTE: 600,
+      CATALOG_SEARCH_RATE_LIMIT_USER_PER_MINUTE: 120,
+      CATALOG_SEARCH_MIN_SIMILARITY: 0.3,
+      CATALOG_SEARCH_MIN_WORD_SIMILARITY: 0.6,
     });
+  });
+
+  it("catalogo: los limites y umbrales son configurables y se validan", () => {
+    const env = loadEnv({
+      ...valid,
+      CATALOG_MAX_PENDING_PER_TENANT: "5",
+      CATALOG_SEARCH_MIN_SIMILARITY: "0.45",
+    });
+    expect(env).toMatchObject({
+      CATALOG_MAX_PENDING_PER_TENANT: 5,
+      CATALOG_SEARCH_MIN_SIMILARITY: 0.45,
+    });
+    for (const bad of [
+      { CATALOG_MAX_PENDING_PER_TENANT: "0" },
+      { CATALOG_NEIGHBORHOOD_RATE_LIMIT_USER_PER_HOUR: "0" },
+      { CATALOG_SEARCH_MIN_SIMILARITY: "0.05" },
+      { CATALOG_SEARCH_MIN_WORD_SIMILARITY: "1.5" },
+    ]) {
+      expect(() => loadEnv({ ...valid, ...bad })).toThrow(Object.keys(bad)[0]!);
+    }
   });
 
   it("produccion: TRUST_PROXY_HOPS es obligatoria, explicita y >= 1 (hay un proxy delante)", () => {

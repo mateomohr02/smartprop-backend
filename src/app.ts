@@ -7,6 +7,8 @@ import type { Sequelize } from "sequelize";
 import type { Env } from "./config/env.js";
 import { registerAuthRoutes, type AuthModuleDeps } from "./modules/auth/auth.routes.js";
 import { observeClientIp, type AuthObservability } from "./modules/auth/observability.js";
+import type { CatalogConfig } from "./modules/catalog/catalog.config.js";
+import { registerCatalogRoutes } from "./modules/catalog/catalog.routes.js";
 import { registerUserRoutes } from "./modules/user/user.routes.js";
 import { createHealthService, type HealthCheck } from "./modules/health/health.service.js";
 import { registerHealthRoutes } from "./modules/health/health.routes.js";
@@ -37,6 +39,8 @@ export interface SecurityDeps {
   rateLimitSalt: string;
   /** Ajustes del modulo `auth` (limites de login, vida de la sesion, etc.). */
   auth?: AuthModuleDeps["config"];
+  /** Ajustes del modulo `catalog` (cuota de barrios, rate limits, umbrales de busqueda). */
+  catalog?: Partial<CatalogConfig>;
   /** Vida de las invitaciones (dias). */
   invitationTtlDays?: number;
   /**
@@ -115,6 +119,12 @@ export function registerModuleRoutes(
       perUserPerHour: auth.config.invitePerUserPerHour,
       maxPending: auth.config.maxPendingInvitations,
     },
+  });
+  registerCatalogRoutes(registry, {
+    sequelize: security.sequelize,
+    clock: deps.clock,
+    limiter: rateLimiter,
+    ...(security.catalog ? { config: security.catalog } : {}),
   });
   return { observability: auth.observability };
 }
