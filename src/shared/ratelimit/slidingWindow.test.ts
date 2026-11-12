@@ -95,7 +95,7 @@ describe("evaluateSliding (funcion pura)", () => {
     }
   });
 
-  it("Retry-After: minimo 1 s y tope de una ventana", () => {
+  it("Retry-After: minimo 1 s y sin tope de una ventana", () => {
     const blocked = evaluateSliding({
       limit: 10,
       windowMs: W,
@@ -105,7 +105,7 @@ describe("evaluateSliding (funcion pura)", () => {
     });
     expect(blocked.allowed).toBe(false);
     expect(blocked.retryAfter).toBeGreaterThanOrEqual(1);
-    expect(blocked.retryAfter).toBeLessThanOrEqual(W / 1000);
+    expect(blocked.retryAfter).toBe(164); // 1 ms de ventana restante + 163,637 s de ponderacion
     const saturated = evaluateSliding({
       limit: 10,
       windowMs: W,
@@ -113,7 +113,7 @@ describe("evaluateSliding (funcion pura)", () => {
       current: 11,
       previous: 11,
     });
-    expect(saturated.retryAfter).toBe(W / 1000);
+    expect(saturated.retryAfter).toBe(1064); // 900 s + 163,637 s: supera la ventana y NO se topa
   });
 });
 
@@ -162,7 +162,6 @@ describe("limitador de ventana deslizante con reloj falso", () => {
     expect(blocked, "el plan debe terminar en un rechazo").toBeDefined();
     const { retryAfter, at, repo } = blocked!;
     expect(retryAfter).toBeGreaterThanOrEqual(1);
-    expect(retryAfter).toBeLessThanOrEqual(W / 1000);
 
     // r - 1 segundos: sigue rechazado.
     if (retryAfter > 1) {
@@ -175,8 +174,8 @@ describe("limitador de ventana deslizante con reloj falso", () => {
       });
       expect(result.allowed, `a ${retryAfter - 1} s todavia no deberia entrar`).toBe(false);
     }
-    // r segundos: entra (salvo que la espera exacta supere el tope de una ventana).
-    if (retryAfter < W / 1000) {
+    // r segundos: entra (la espera es exacta, tambien cuando supera una ventana).
+    {
       const onTime = { value: at + retryAfter * 1000 };
       const result = await build(repo.clone(), onTime).consume({
         scope: "s",
@@ -218,8 +217,8 @@ describe("limitador de ventana deslizante con reloj falso", () => {
     }
   });
 
-  it("limite 1: tras el primer intento rechazado, la espera termina en la ventana subsiguiente o antes", async () => {
+  it("limite 1: tras el primer intento rechazado, la espera llega a la ventana subsiguiente (2 ventanas)", async () => {
     const r = await expectExactRetryAfter(1, [{ atMs: 0, count: 2 }]);
-    expect(r).toBe(W / 1000); // tope de una ventana
+    expect(r).toBe((2 * W) / 1000); // exacto, sin tope
   });
 });

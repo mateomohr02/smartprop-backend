@@ -153,18 +153,27 @@ describe("rate limit sobre LoginRateLimit (Postgres real, rol app)", () => {
     expect((await consume()).allowed).toBe(false);
   });
 
-  it("Retry-After: minimo 1 s y tope de una ventana", async () => {
+  it("Retry-After: minimo 1 s y exacto aunque supere una ventana (sin tope)", async () => {
     at("2026-11-11T12:14:59.999Z");
     for (let i = 0; i < LIMIT; i += 1) await consume();
     const last = await consume();
     expect(last.allowed).toBe(false);
-    expect(last.retryAfter).toBeLessThanOrEqual(WINDOW / 1000);
-    expect(last.retryAfter).toBeGreaterThanOrEqual(1);
-    // Al principio de una ventana con el contador saturado la espera exacta supera la ventana: tope.
+    expect(last.retryAfter).toBe(164);
+    // Al principio de una ventana con el contador saturado la espera exacta supera la ventana: 1064 s.
     await migrator.query(`DELETE FROM "LoginRateLimit"`);
     at("2026-11-11T12:00:00Z");
     for (let i = 0; i <= LIMIT; i += 1) await consume();
-    expect((await consume()).retryAfter).toBe(WINDOW / 1000);
+    const saturated = await consume();
+    expect(saturated.retryAfter).toBe(1064);
+    // A 1064 s entra; a 1063 s todavia no (exacto aunque supere la ventana).
+    const base = current.getTime();
+    current = new Date(base + 1064 * 1000);
+    expect((await consume()).allowed).toBe(true);
+    await migrator.query(`DELETE FROM "LoginRateLimit"`);
+    current = new Date(base);
+    for (let i = 0; i <= LIMIT + 1; i += 1) await consume();
+    current = new Date(base + 1063 * 1000);
+    expect((await consume()).allowed).toBe(false);
   });
 
   it("el limite de una ventana de 1 segundo se desliza igual (ventanas cortas)", async () => {
@@ -319,8 +328,8 @@ describe("rate limit sobre LoginRateLimit (Postgres real, rol app)", () => {
       const blocked = await attempt(app, "existe@example.com", "correcta");
       expect(blocked.status).toBe(429);
       expect(blocked.body).toMatchObject({ status: "fail", code: "RATE_LIMITED" });
-      // 10 intentos en la ventana (contador de 11 con el rechazado): la espera exacta supera la ventana y se topa en ella.
-      expect(blocked.headers["retry-after"]).toBe(String(WINDOW / 1000));
+      // 10 intentos en la ventana (contador de 11 con el rechazado): la espera exacta supera la ventana (1064 s).
+      expect(blocked.headers["retry-after"]).toBe("1064");
       expect(lookups()).toBe(LIMIT);
     });
 

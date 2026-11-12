@@ -85,9 +85,11 @@ contador **ponderado de dos ventanas** sobre `LoginRateLimit`: `peso = actual + 
 ventana)` y se acepta si `peso ≤ limite` (se cuenta tambien el intento que se evalua). Las ventanas estan alineadas
 al reloj, asi que la anterior es la fila `windowStart − ventana` (sin migracion). El borde de ventana ya no da hasta
 `2×limite − 1` intentos seguidos. `Retry-After` es **exacto**: segundos hasta el primer instante en que un pedido
-nuevo (que tambien suma 1) entraria sin otro trafico de por medio, minimo 1 y con **tope de una ventana**. Los
+nuevo (que tambien suma 1) entraria sin otro trafico de por medio, minimo 1 y **sin tope** (puede superar una ventana). Los
 intentos rechazados tambien cuentan (acotado en `limite + 1`), asi que tras un bloqueo la espera exacta puede ser
-mayor que una ventana; el tope la corta y el siguiente `429` trae la espera restante. La limpieza (24 h) debe
+mayor que una ventana (p. ej. 1064 s con 11 intentos al inicio de una ventana de 900 s); el header dice esa
+espera real. Es exacto respecto del **estado guardado** (contadores acotados en `limite + 1`): a `r` segundos
+entra y a `r − 1` no, si nadie mas consume. La limpieza (24 h) debe
 mantenerse por encima de dos ventanas.
 
 ### Login de superadmin (L12)

@@ -29,7 +29,7 @@ export interface ConsumeResult {
   remaining: number;
   /**
    * Con `allowed = false`: segundos EXACTOS hasta que un pedido nuevo seria aceptado (sin otro trafico de por
-   * medio), minimo 1 y con tope en la ventana. Con `allowed = true`: segundos que faltan para que termine la
+   * medio), minimo 1 y SIN tope (puede superar una ventana). Con `allowed = true`: segundos que faltan para que termine la
    * ventana actual (solo informativo).
    */
   retryAfter: number;
@@ -55,7 +55,8 @@ export interface SlidingInput {
  * ventana) quedaria dentro del limite, suponiendo que nadie mas consume: dentro de la ventana actual si el
  * peso de la anterior alcanza a bajar, o en la ventana siguiente (donde el contador actual es solo ese
  * pedido y la actual pasa a ser la anterior). Los contadores se acotan en `limit + 1`, asi que dentro de la
- * ventana actual un contador saturado no baja: la espera llega a la ventana siguiente. Tope: una ventana.
+ * ventana actual un contador saturado no baja: la espera llega a la ventana siguiente. Es exacto respecto del estado guardado (contadores acotados en
+ * `limit + 1`) y no se topa: puede superar una ventana.
  */
 export function evaluateSliding(input: SlidingInput): ConsumeResult {
   const { limit, windowMs: w, elapsedMs: e, current, previous } = input;
@@ -84,7 +85,7 @@ export function evaluateSliding(input: SlidingInput): ConsumeResult {
     const x = Math.max(0, w - Math.floor(((limit - 1) * w) / carried));
     waitMs = w - e + x;
   }
-  const retryAfter = Math.min(Math.max(1, Math.ceil(waitMs / 1000)), Math.ceil(w / 1000));
+  const retryAfter = Math.max(1, Math.ceil(waitMs / 1000));
   return { allowed, remaining: 0, retryAfter };
 }
 
