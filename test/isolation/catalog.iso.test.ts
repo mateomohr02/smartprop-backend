@@ -11,6 +11,22 @@ import { startIsolationWorld } from "../../test-utils/isolation-world.js";
 const world = await startIsolationWorld();
 const REGISTRY = MODEL_REGISTRY as Record<string, ModelRegistration>;
 const PII_TABLES = ["Contact", "Lead", "LeadActivity", "Visit", "Consent"];
+/**
+ * Tablas GLOBALES con RLS (D9 y su ampliacion del 2026-11-12): las unicas tablas sin `tenantId` que
+ * guardan datos de negocio. Cada una lleva el MOTIVO de por que es global.
+ */
+const GLOBAL_TABLES: Record<string, string> = {
+  Country: "ubicaciones oficiales compartidas (seed Georef/IBGE); solo lectura para tenants",
+  Province: "ubicaciones oficiales compartidas (seed Georef/IBGE); solo lectura para tenants",
+  Department: "ubicaciones oficiales compartidas (seed Georef/IBGE); solo lectura para tenants",
+  Locality: "ubicaciones oficiales compartidas (seed Georef/IBGE); solo lectura para tenants",
+  Neighborhood:
+    "barrios compartidos; los pendientes solo los ven su creador y el superadmin (D9, 2026-11-12)",
+  PropertyType: "catalogo global (filtros coherentes); lo administra el superadmin",
+  Amenity: "catalogo global (filtros coherentes); lo administra el superadmin",
+  RoomType: "catalogo global (filtros coherentes); lo administra el superadmin",
+};
+const READ_ALL_TABLES = Object.keys(GLOBAL_TABLES).filter((table) => table !== "Neighborhood");
 const FIVE_LOOKUPS = [
   "auth_lookup_invitation",
   "auth_lookup_password_reset",
@@ -67,7 +83,13 @@ describe("catalogo · modelos registrados vs tablas reales", () => {
     expect(Object.keys(REGISTRY).filter((table) => !real.includes(table))).toEqual([]);
   });
 
-  it("las tablas 'global' no tienen tenantId ni RLS, y 'tenant-identity' es solo Tenant", async () => {
+  it("las tablas 'global' no tienen tenantId; solo los catalogos de D9 (GLOBAL_TABLES) llevan RLS, y 'tenant-identity' es solo Tenant", async () => {
+    // La lista de globales con RLS es EXPLICITA: una tabla global nueva obliga a decidir aca y en el registro.
+    expect(
+      registered("global")
+        .filter((table) => REGISTRY[table]?.globalRls)
+        .sort(),
+    ).toEqual(Object.keys(GLOBAL_TABLES).sort());
     for (const table of registered("global")) {
       expect(await tablesWithTenantId()).not.toContain(table);
       const [row] = (
@@ -76,7 +98,13 @@ describe("catalogo · modelos registrados vs tablas reales", () => {
           [table],
         )
       ).rows;
-      expect(row?.relrowsecurity, `${table} es global: no lleva RLS`).toBe(false);
+      const expectsRls = table in GLOBAL_TABLES;
+      expect(
+        row?.relrowsecurity,
+        expectsRls
+          ? `${table} es un catalogo global: lleva RLS (${GLOBAL_TABLES[table]})`
+          : `${table} es global sin catalogo: no lleva RLS`,
+      ).toBe(expectsRls);
     }
     expect(registered("tenant-identity")).toEqual(["Tenant"]);
   });
@@ -138,6 +166,97 @@ describe("catalogo · RLS habilitado, forzado y con politica tenant_isolation", 
   });
 });
 
+describe("catalogo · tablas globales de D9: RLS forzado y politicas exactas", () => {
+  const policiesOf = async (table: string) => {
+    const { rows } = await world.migrator.query<{
+      policyname: string;
+      cmd: string;
+      qual: string | null;
+      with_check: string | null;
+    }>(
+      `SELECT policyname, cmd, qual, with_check FROM pg_policies
+       WHERE schemaname = 'public' AND tablename = $1 ORDER BY policyname`,
+      [table],
+    );
+    return rows;
+  };
+
+  it("toda tabla de GLOBAL_TABLES tiene RLS habilitado y FORCE", async () => {
+    for (const table of Object.keys(GLOBAL_TABLES)) {
+      const { rows } = await world.migrator.query<{ rls: boolean; force: boolean }>(
+        `SELECT relrowsecurity AS rls, relforcerowsecurity AS force FROM pg_class
+         WHERE relname = $1 AND relkind = 'r'`,
+        [table],
+      );
+      expect(rows[0], table).toEqual({ rls: true, force: true });
+    }
+  });
+
+  it("ubicaciones y catalogos: exactamente `read_all` (SELECT, true) y `superadmin_write` (ALL, solo superadmin)", async () => {
+    for (const table of READ_ALL_TABLES) {
+      const policies = await policiesOf(table);
+      expect(
+        policies.map((p) => [p.policyname, p.cmd]),
+        table,
+      ).toEqual([
+        ["read_all", "SELECT"],
+        ["superadmin_write", "ALL"],
+      ]);
+      const [readAll, write] = policies;
+      expect(readAll?.qual, `${table}.read_all`).toBe("true");
+      for (const expr of [write?.qual, write?.with_check]) {
+        expect(expr, `${table}.superadmin_write`).toContain("app.role");
+        expect(expr, `${table}.superadmin_write`).toContain("'superadmin'");
+      }
+    }
+  });
+
+  it("Neighborhood: exactamente aprobados, pendientes del creador, insercion pendiente del tenant y superadmin", async () => {
+    const policies = await policiesOf("Neighborhood");
+    expect(policies.map((p) => [p.policyname, p.cmd])).toEqual([
+      ["approved_read", "SELECT"],
+      ["creator_insert_pending", "INSERT"],
+      ["creator_read_pending", "SELECT"],
+      ["superadmin_all", "ALL"],
+    ]);
+    const byName = Object.fromEntries(policies.map((p) => [p.policyname, p]));
+    expect(byName.approved_read?.qual).toContain("approved");
+    expect(byName.approved_read?.qual).not.toContain("app.");
+    // Pendientes: solo el creador, en contexto de tenant plano (excluye superadmin/system) y fallando cerrado.
+    for (const expr of [
+      byName.creator_read_pending?.qual,
+      byName.creator_insert_pending?.with_check,
+    ]) {
+      expect(expr).toContain("createdByTenantId");
+      expect(expr).toContain("pending_review");
+      expect(expr).toContain("app.tenant_id");
+      expect(expr).toContain("app.role");
+      expect(expr).toContain("NULLIF");
+    }
+    // El tenant no puede insertar aprobados ni alias.
+    expect(byName.creator_insert_pending?.with_check).toContain("aliasOfId");
+    // El tenant no tiene politica de UPDATE ni DELETE.
+    expect(policies.filter((p) => ["UPDATE", "DELETE"].includes(p.cmd))).toEqual([]);
+    expect(byName.superadmin_all?.qual).toContain("'superadmin'");
+  });
+
+  it("el rol app no tiene TRUNCATE, DROP ni REFERENCES sobre los catalogos; readonly no tiene acceso", async () => {
+    for (const table of Object.keys(GLOBAL_TABLES)) {
+      const { rows } = await world.migrator.query<{ priv: string; who: string; has: boolean }>(
+        `SELECT p AS priv, r AS who, has_table_privilege(r, $1::regclass, p) AS has
+         FROM unnest(ARRAY['TRUNCATE','REFERENCES','TRIGGER']) AS p, unnest(ARRAY['app']) AS r
+         UNION ALL
+         SELECT 'SELECT', 'readonly', has_table_privilege('readonly', $1::regclass, 'SELECT')`,
+        [`"${table}"`],
+      );
+      expect(
+        rows.filter((row) => row.has),
+        table,
+      ).toEqual([]);
+    }
+  });
+});
+
 describe("catalogo · funciones SECURITY DEFINER (SEC-13)", () => {
   it("son exactamente las cinco de D20 ampliada y ninguna es ejecutable por PUBLIC", async () => {
     expect(
@@ -166,6 +285,7 @@ describe("catalogo · politicas de superadmin y system (D20)", () => {
     const allowed = new Set<string>(["Tenant"]);
     for (const [table, entry] of Object.entries(REGISTRY)) {
       if (
+        entry.globalRls ||
         entry.superadminRead ||
         entry.nullInsert ||
         entry.superadminAuditInsert ||

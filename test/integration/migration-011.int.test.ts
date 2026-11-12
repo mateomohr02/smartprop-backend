@@ -80,12 +80,13 @@ describe("migracion 011 · titular unico, paso TOTP y marca de 2FA de la sesion 
 
   it("`down` quita columnas e indice; `up` los restaura y marca las sesiones de superadmin existentes", async () => {
     const api = createMigrator(sequelize);
-    const reverted = await api.down({ step: 1 });
-    expect(reverted.map((m) => m.name)).toEqual(["011-auth-hardening"]);
+    // La 013 (catalogos) va encima de la 011: se revierte primero.
+    const reverted = await api.down({ step: 2 });
+    expect(reverted.map((m) => m.name)).toEqual(["013-catalog", "011-auth-hardening"]);
     expect(await columns()).toEqual([]);
     expect(await ownerIndex()).toEqual([]);
     // Sin el indice, la base admite dos titulares (lo que la 011 corrige).
-    await insertUser(tenantB, "owner", "b-owner-dup@example.com");
+    const dupId = (await insertUser(tenantB, "owner", "b-owner-dup@example.com")).rows[0]!.id;
 
     // Sesiones previas a la 011: una de superadmin (todas nacieron de login/2fa) y una de tenant.
     const root = (await insertUser(null, "superadmin", "root2@example.com")).rows[0]!.id;
@@ -97,11 +98,25 @@ describe("migracion 011 · titular unico, paso TOTP y marca de 2FA de la sesion 
       [root, agent, tenantA],
     );
     // Con un titular duplicado el `up` falla ruidosamente (no se corrompe en silencio)...
-    await expect(api.up()).rejects.toThrow();
+    const failure = await api.up().then(
+      () => null,
+      (error: unknown) => error as Error,
+    );
+    expect(failure, "el up debe fallar con titulares duplicados").not.toBeNull();
+    const message = failure!.message;
+    // Mensaje claro, con SOLO el id del tenant que tiene el problema: ni otros tenants, ni usuarios, ni emails.
+    expect(message).toMatch(/mas de un titular/);
+    expect(message).toContain(tenantB);
+    expect(message).not.toContain(tenantA);
+    expect(message).not.toContain(dupId);
+    expect(message).not.toMatch(/@example\.com/);
+    // Y no dejo nada a medias: ni columnas ni indice.
+    expect(await columns()).toEqual([]);
+    expect(await ownerIndex()).toEqual([]);
     // ...se corrige el dato y vuelve a subir.
     await migrator.query(`DELETE FROM "User" WHERE "emailNorm" = 'b-owner-dup@example.com'`);
     const applied = await api.up();
-    expect(applied.map((m) => m.name)).toEqual(["011-auth-hardening"]);
+    expect(applied.map((m) => m.name)).toEqual(["011-auth-hardening", "013-catalog"]);
     expect(await columns()).toEqual(["RefreshToken.mfaVerifiedAt", "User.totpLastStep"]);
     expect(await ownerIndex()).toHaveLength(1);
 

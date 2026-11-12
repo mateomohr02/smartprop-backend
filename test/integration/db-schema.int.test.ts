@@ -31,13 +31,21 @@ import { withSuperadminContext, withTenantContext } from "../../src/shared/tenan
 import { startPostgres, type TestPostgres } from "../../test-utils/postgres.js";
 
 const EXPECTED_TABLES = [
+  "Amenity",
   "AuditLog",
+  "Country",
+  "Department",
   "ErrorLog",
   "Invitation",
+  "Locality",
   "LoginRateLimit",
+  "Neighborhood",
   "OutboxJob",
   "PasswordResetToken",
+  "PropertyType",
+  "Province",
   "RefreshToken",
+  "RoomType",
   "Tenant",
   "User",
 ];
