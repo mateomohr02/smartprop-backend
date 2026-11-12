@@ -86,6 +86,17 @@ const EnvSchema = z.object({
   INVITE_RATE_LIMIT_USER_PER_HOUR: z.coerce.number().int().min(1).default(15),
   /** Tope de invitaciones pendientes (sin aceptar ni vencer) por inmobiliaria. */
   MAX_PENDING_INVITATIONS: z.coerce.number().int().min(1).default(50),
+  /** Catalogo (M2-04): barrios pendientes de revision que puede acumular una inmobiliaria. */
+  CATALOG_MAX_PENDING_PER_TENANT: z.coerce.number().int().min(1).default(50),
+  /** Altas de barrios por hora: por inmobiliaria y por usuario. */
+  CATALOG_NEIGHBORHOOD_RATE_LIMIT_TENANT_PER_HOUR: z.coerce.number().int().min(1).default(20),
+  CATALOG_NEIGHBORHOOD_RATE_LIMIT_USER_PER_HOUR: z.coerce.number().int().min(1).default(10),
+  /** Busquedas de ubicaciones por minuto (autocompletado: generoso): por inmobiliaria y por usuario. */
+  CATALOG_SEARCH_RATE_LIMIT_TENANT_PER_MINUTE: z.coerce.number().int().min(1).default(600),
+  CATALOG_SEARCH_RATE_LIMIT_USER_PER_MINUTE: z.coerce.number().int().min(1).default(120),
+  /** Umbrales de pg_trgm (0.1 a 1): similarity (typos) y word_similarity (autocompletado por prefijo). */
+  CATALOG_SEARCH_MIN_SIMILARITY: z.coerce.number().min(0.1).max(1).default(0.3),
+  CATALOG_SEARCH_MIN_WORD_SIMILARITY: z.coerce.number().min(0.1).max(1).default(0.6),
 });
 
 export type Env = z.infer<typeof EnvSchema>;

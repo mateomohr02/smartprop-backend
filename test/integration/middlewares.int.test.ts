@@ -627,8 +627,8 @@ describe("middlewares de L01 con Postgres real, rol app y RLS", () => {
       expect(find("get", "/api/v1/admin/tenants")).toMatchObject({ surface: "admin" });
       expect(find("get", "/api/v1/public/whoami")).toMatchObject({ surface: "public" });
       expect(find("get", "/limited")).toMatchObject({ rateLimited: true });
-      // 11 de prueba (incluye /health) + 7 de auth + 5 de usuarios.
-      expect(routes).toHaveLength(24);
+      // 11 de prueba (incluye /health) + 7 de auth + 5 de usuarios + 5 de catalogo.
+      expect(routes).toHaveLength(29);
       // Cada ruta de panel con :param tiene su recurso declarado.
       for (const route of routes.filter((r) => r.surface === "panel" && r.path.includes(":"))) {
         expect(route.resources.length).toBeGreaterThan(0);
