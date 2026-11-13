@@ -621,7 +621,7 @@ describe("migracion 015 · inventario (Postgres real)", () => {
       ).toBeNull();
     });
 
-    it("una cerrada con agente: la baja del usuario puede anular agentId (FK), pero no reasignarlo", async () => {
+    it("una cerrada con agente: la baja del usuario anula agentId por la FK (el rechazo de reasignarlo lo cubre el test de congelamiento)", async () => {
       const own = await newUser(tenantA, "agente-cerrada@example.com");
       const draft = await newListing(tenantA, await newProperty(tenantA), { price: 10 });
       await migrator.query(`UPDATE "Listing" SET "agentId" = $2 WHERE "id" = $1`, [draft, own]);
@@ -884,6 +884,9 @@ describe("migracion 015 · inventario (Postgres real)", () => {
         '{"es":""}',
         '{"es":"   "}',
         `{"es":"${"a".repeat(201)}"}`,
+        // El tope se mide sobre el largo bruto: el relleno de espacios o saltos no lo evade.
+        JSON.stringify({ es: " ".repeat(10_000) + "a" }),
+        JSON.stringify({ es: "a" + "\n".repeat(10_000) }),
       ]) {
         expect((await media(p, 0, { alt }))?.constraint, alt).toBe(
           "PropertyMedia_altByLocale_check",
@@ -910,6 +913,9 @@ describe("migracion 015 · inventario (Postgres real)", () => {
         `smartprop/${tenantB}/${propertyB}/sin-properties`,
         `${own}/../${propertyA}/x`,
         `${own}//x`,
+        `${own}/./x`, // segmento solo de puntos
+        `${own}/.`,
+        `${own}/.../x`,
         `${own}/x\u0001y`,
         `${own}`,
         `${own}/`,

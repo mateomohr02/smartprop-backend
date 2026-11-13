@@ -66,6 +66,8 @@ import { type Migration, sqlList } from "../sql.js";
  * - 6: ignorar `id` y todo campo no declarado del body al crear o duplicar.
  * - 7: privacidad de la ubicacion exacta (`showExactLocation`) en los DTO publicos; el panel ve todo.
  * - 8: validar `agentId` del body contra los usuarios activos del tenant (la FK solo garantiza el tenant).
+ * - M3-03: no permitir escribir `agentId` (ni ningun otro campo) en una publicacion cerrada: la base la congela
+ *   y solo admite que la baja del usuario anule `agentId` por la FK.
  * - M3-04: construir el prefijo de Cloudinary desde la sesion y firmar la subida restringida a esa carpeta.
  * - Duplicar o importar una publicacion: crear el borrador y publicar con la transicion.
  */
@@ -120,7 +122,8 @@ export const migration: Migration = {
             SELECT 1 FROM jsonb_each(alt) AS e
             WHERE e.key <> ALL (ARRAY[${sqlList(LISTING_LOCALES)}])
               OR jsonb_typeof(e.value) <> 'string'
-              OR char_length(btrim(e.value #>> '{}')) NOT BETWEEN 1 AND ${ALT_TEXT_MAX}
+              OR char_length(e.value #>> '{}') > ${ALT_TEXT_MAX}
+              OR char_length(btrim(e.value #>> '{}')) < 1
           ) ELSE false END
         $fn$;
       ALTER FUNCTION property_media_alt_valid(jsonb) OWNER TO migrator;
@@ -223,7 +226,7 @@ export const migration: Migration = {
         -- M3-04 arma el prefijo desde la sesion y firma la subida restringida a esa carpeta.
         CONSTRAINT "PropertyMedia_cloudinaryId_folder_check" CHECK (
           "cloudinaryId" LIKE ('${CLOUDINARY_ROOT_FOLDER}/' || "tenantId"::text || '/properties/' || "propertyId"::text || '/%')
-          AND "cloudinaryId" !~ '[.][.]' AND "cloudinaryId" !~ '//' AND "cloudinaryId" !~ '[[:cntrl:]]'
+          AND "cloudinaryId" !~ '[.][.]' AND "cloudinaryId" !~ '(^|/)[.]+(/|$)' AND "cloudinaryId" !~ '//' AND "cloudinaryId" !~ '[[:cntrl:]]'
         ),
         CONSTRAINT "PropertyMedia_cloudinaryId_check"
           CHECK (char_length("cloudinaryId") <= 255 AND "cloudinaryId" ~ '${pgRegex(CLOUDINARY_ID_REGEX)}'),
