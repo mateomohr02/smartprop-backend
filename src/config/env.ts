@@ -120,6 +120,9 @@ const EnvSchema = z.object({
   /** Firmas de subida y registros por hora: por inmobiliaria y por usuario. */
   MEDIA_RATE_LIMIT_TENANT_PER_HOUR: z.coerce.number().int().min(1).default(600),
   MEDIA_RATE_LIMIT_USER_PER_HOUR: z.coerce.number().int().min(1).default(200),
+  /** Inventario (M3-03): escrituras (alta, edicion, baja, duplicar, transiciones) por minuto, por inmobiliaria y por usuario. */
+  INVENTORY_WRITE_RATE_LIMIT_TENANT_PER_MINUTE: z.coerce.number().int().min(1).default(600),
+  INVENTORY_WRITE_RATE_LIMIT_USER_PER_MINUTE: z.coerce.number().int().min(1).default(120),
 });
 
 export type Env = z.infer<typeof EnvSchema>;

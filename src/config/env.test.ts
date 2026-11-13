@@ -57,6 +57,8 @@ describe("loadEnv", () => {
       MEDIA_MAX_PER_PROPERTY: 60,
       MEDIA_RATE_LIMIT_TENANT_PER_HOUR: 600,
       MEDIA_RATE_LIMIT_USER_PER_HOUR: 200,
+      INVENTORY_WRITE_RATE_LIMIT_TENANT_PER_MINUTE: 600,
+      INVENTORY_WRITE_RATE_LIMIT_USER_PER_MINUTE: 120,
     });
   });
 
@@ -557,5 +559,23 @@ describe("loadBootstrapEnv", () => {
     expect(() => loadBootstrapEnv({ ...complete, APP_DB_PASSWORD: "corta" })).toThrow(
       /APP_DB_PASSWORD/,
     );
+  });
+
+  it("inventario: los limites de escritura son configurables y se validan", () => {
+    const env = loadEnv({
+      ...valid,
+      INVENTORY_WRITE_RATE_LIMIT_TENANT_PER_MINUTE: "50",
+      INVENTORY_WRITE_RATE_LIMIT_USER_PER_MINUTE: "10",
+    });
+    expect(env).toMatchObject({
+      INVENTORY_WRITE_RATE_LIMIT_TENANT_PER_MINUTE: 50,
+      INVENTORY_WRITE_RATE_LIMIT_USER_PER_MINUTE: 10,
+    });
+    for (const bad of [
+      { INVENTORY_WRITE_RATE_LIMIT_TENANT_PER_MINUTE: "0" },
+      { INVENTORY_WRITE_RATE_LIMIT_USER_PER_MINUTE: "1.5" },
+    ]) {
+      expect(() => loadEnv({ ...valid, ...bad })).toThrow(Object.keys(bad)[0]!);
+    }
   });
 });

@@ -3,7 +3,7 @@ import type { Client } from "pg";
 import { pino } from "pino";
 import type { Sequelize } from "sequelize";
 import type request from "supertest";
-import { createApp } from "../src/app.js";
+import { createApp, type SecurityDeps } from "../src/app.js";
 import { initModels } from "../src/db/models/index.js";
 import { resolveAuthConfig, type AuthConfig } from "../src/modules/auth/auth.config.js";
 import { COOKIE_NAMES } from "../src/modules/auth/cookies.js";
@@ -80,6 +80,7 @@ export interface AuthHarness {
   build(
     env?: { TRUST_PROXY_HOPS?: number },
     moreRoutes?: (registry: RouteRegistry) => void,
+    securityExtra?: Partial<SecurityDeps>,
   ): {
     app: ReturnType<typeof createApp>;
     registry: RouteRegistry;
@@ -154,6 +155,7 @@ export async function startAuthHarness(
   const build = (
     envExtra: { TRUST_PROXY_HOPS?: number } = {},
     moreRoutes?: (registry: RouteRegistry) => void,
+    securityExtra: Partial<SecurityDeps> = {},
   ) => {
     const registry = createRouteRegistry();
     const app = createApp({
@@ -170,6 +172,7 @@ export async function startAuthHarness(
         rateLimitSalt: salt,
         auth: config,
         media: { storage: mediaStorage, ...(options.media ? { config: options.media } : {}) },
+        ...securityExtra,
       },
       // Rutas de sondeo para probar `authenticate` (sesion viva, rol, audiencia) de punta a punta.
       extraRoutes: (r) => {

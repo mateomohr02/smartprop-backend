@@ -105,6 +105,10 @@ function main(): void {
           ratePerUserPerHour: env.MEDIA_RATE_LIMIT_USER_PER_HOUR,
         },
       },
+      inventory: {
+        writePerTenantPerMinute: env.INVENTORY_WRITE_RATE_LIMIT_TENANT_PER_MINUTE,
+        writePerUserPerMinute: env.INVENTORY_WRITE_RATE_LIMIT_USER_PER_MINUTE,
+      },
       invitationTtlDays: env.INVITATION_TTL_DAYS,
       siteSignatureToleranceSeconds: env.SITE_SIGNATURE_TOLERANCE_SECONDS,
       smartpropServerSecrets: secrets.smartpropServerSecrets,

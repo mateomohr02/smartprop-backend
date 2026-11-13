@@ -14,6 +14,9 @@ import { registerCatalogRoutes } from "./modules/catalog/catalog.routes.js";
 import type { MediaStorage } from "./integrations/cloudinary/index.js";
 import type { MediaConfig } from "./modules/media/media.config.js";
 import { registerMediaRoutes } from "./modules/media/media.routes.js";
+import type { InventoryConfig } from "./modules/listing/listing.config.js";
+import { registerListingRoutes } from "./modules/listing/listing.routes.js";
+import { registerPropertyRoutes } from "./modules/property/property.routes.js";
 import { registerUserRoutes } from "./modules/user/user.routes.js";
 import { createHealthService, type HealthCheck } from "./modules/health/health.service.js";
 import { registerHealthRoutes } from "./modules/health/health.routes.js";
@@ -56,6 +59,8 @@ export interface SecurityDeps {
    * medios no se registran (los arneses que no las prueban); `server.ts` siempre lo pasa.
    */
   media?: { storage: MediaStorage; config?: Partial<MediaConfig> };
+  /** Ajustes de los modulos `property` y `listing` (limites de escritura, base de las URLs de medios). */
+  inventory?: Partial<InventoryConfig>;
   /** Vida de las invitaciones (dias). */
   invitationTtlDays?: number;
   /**
@@ -157,6 +162,14 @@ export function registerModuleRoutes(
       ...(security.media.config ? { config: security.media.config } : {}),
     });
   }
+  const inventory = {
+    sequelize: security.sequelize,
+    clock: deps.clock,
+    limiter: rateLimiter,
+    config: security.inventory,
+  };
+  registerListingRoutes(registry, inventory);
+  registerPropertyRoutes(registry, inventory);
   return { observability: auth.observability };
 }
 
