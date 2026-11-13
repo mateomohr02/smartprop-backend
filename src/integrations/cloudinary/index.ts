@@ -25,7 +25,13 @@ export { buildDeliveryUrls, signCloudinaryParams } from "./signing.js";
 /** Credenciales de la cuenta, ya validadas por `config/env.ts`. Sin ellas se usa la implementacion falsa. */
 export type CloudinaryCredentials = Pick<
   CloudinaryStorageOptions,
-  "cloudName" | "apiKey" | "apiSecret" | "apiBaseUrl" | "deliveryBaseUrl"
+  | "cloudName"
+  | "apiKey"
+  | "apiSecret"
+  | "apiBaseUrl"
+  | "deliveryBaseUrl"
+  | "uploadPreset"
+  | "verifyBudgetMs"
 >;
 
 /** Real con credenciales; falsa en memoria sin ellas (solo el arnes de pruebas: `requireSecurityEnv` lo restringe). */

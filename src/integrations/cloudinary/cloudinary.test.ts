@@ -86,6 +86,52 @@ describe("CloudinaryStorage.signUpload", () => {
     expect(JSON.stringify(signed)).not.toContain(SECRET);
   });
 
+  it("firma allowed_formats (jpg,png,webp / mp4) y lo devuelve para que el navegador lo envie igual", () => {
+    const image = storage.signUpload({
+      folder: "f",
+      resourceType: "image",
+      timestamp: 7,
+      allowedFormats: ["jpg", "png", "webp"],
+    });
+    expect(image.allowedFormats).toBe("jpg,png,webp");
+    expect(image.signature).toBe(
+      signCloudinaryParams({ folder: "f", timestamp: 7, allowed_formats: "jpg,png,webp" }, SECRET),
+    );
+    // La firma depende de los formatos: otra lista, otra firma (no se puede reusar para raw/auto con otros tipos).
+    const video = storage.signUpload({
+      folder: "f",
+      resourceType: "video",
+      timestamp: 7,
+      allowedFormats: ["mp4"],
+    });
+    expect(video.signature).not.toBe(image.signature);
+    expect(
+      storage.signUpload({ folder: "f", resourceType: "image", timestamp: 7 }).signature,
+    ).not.toBe(image.signature);
+  });
+
+  it("con upload_preset configurado lo firma y lo devuelve", () => {
+    const withPreset = new CloudinaryStorage({
+      cloudName: "n",
+      apiKey: API_KEY,
+      apiSecret: SECRET,
+      uploadPreset: "mi-preset",
+    });
+    const signed = withPreset.signUpload({
+      folder: "f",
+      resourceType: "image",
+      timestamp: 9,
+      allowedFormats: ["jpg"],
+    });
+    expect(signed.uploadPreset).toBe("mi-preset");
+    expect(signed.signature).toBe(
+      signCloudinaryParams(
+        { folder: "f", timestamp: 9, allowed_formats: "jpg", upload_preset: "mi-preset" },
+        SECRET,
+      ),
+    );
+  });
+
   it("si hay publicId lo incluye en la firma", () => {
     const signed = storage.signUpload({
       folder: "f",
@@ -169,7 +215,7 @@ describe("CloudinaryStorage (HTTP con fetch inyectado)", () => {
       apiSecret: SECRET,
       fetchImpl,
       sleep,
-      maxRetries: 2,
+      verifyMaxRetries: 2,
       retryBaseDelayMs: 100,
     });
     await expect(storage.verifyUploaded("a/b", "image")).rejects.toMatchObject({
@@ -202,7 +248,8 @@ describe("CloudinaryStorage (HTTP con fetch inyectado)", () => {
     expect(error).toBeInstanceOf(MediaStorageError);
     expect((error as MediaStorageError).code).toBe("unavailable");
     expect(String((error as Error).message)).not.toContain(SECRET);
-    expect(fetchImpl).toHaveBeenCalledTimes(3);
+    // verifyUploaded corre dentro de la transaccion del request: un solo reintento por defecto.
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
   });
 
   it("4xx (credenciales o parametros) NO se reintenta: `rejected`, sin filtrar el secreto ni el cuerpo", async () => {
@@ -267,6 +314,34 @@ describe("CloudinaryStorage (HTTP con fetch inyectado)", () => {
     await expect(
       make(vi.fn<typeof fetch>().mockResolvedValue(json(500, {}))).destroy("a/b", "image"),
     ).rejects.toMatchObject({ code: "unavailable", operation: "destroy" });
+  });
+});
+
+describe("CloudinaryStorage.verifyUploaded: presupuesto total corto", () => {
+  it("un proveedor que no responde corta cada intento con el presupuesto y no pasa del total (1 reintento)", async () => {
+    const signals: AbortSignal[] = [];
+    const fetchImpl = vi.fn<typeof fetch>().mockImplementation((_url, init) => {
+      signals.push(init?.signal as AbortSignal);
+      return new Promise<Response>((_resolve, reject) => {
+        (init?.signal as AbortSignal).addEventListener("abort", () => reject(new Error("aborted")));
+      });
+    });
+    const storage = new CloudinaryStorage({
+      cloudName: "c",
+      apiKey: API_KEY,
+      apiSecret: SECRET,
+      fetchImpl,
+      verifyBudgetMs: 400,
+      timeoutMs: 8000,
+      retryBaseDelayMs: 1,
+    });
+    const startedAt = Date.now();
+    const error = await storage.verifyUploaded("a/b", "image").catch((e: unknown) => e);
+    const elapsed = Date.now() - startedAt;
+    expect(error).toMatchObject({ code: "unavailable", operation: "verify" });
+    // Un solo reintento (2 intentos) y bastante menos que el timeout de 8 s por intento.
+    expect(fetchImpl.mock.calls.length).toBeLessThanOrEqual(2);
+    expect(elapsed).toBeLessThan(1500);
   });
 });
 

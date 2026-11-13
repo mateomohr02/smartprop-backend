@@ -15,6 +15,11 @@ export interface SignUploadInput {
   resourceType: CloudinaryResourceType;
   /** Segundos desde epoch (del `Clock`). Cloudinary rechaza firmas con mas de una hora. */
   timestamp: number;
+  /**
+   * Formatos que Cloudinary acepta en esta subida (`allowed_formats`). Va FIRMADO: el `resource_type` viaja en la
+   * URL y no se firma, asi que esta restriccion es lo que impide reusar la firma para subir otro tipo de archivo.
+   */
+  allowedFormats?: readonly string[];
 }
 
 /** Lo que recibe el navegador para subir directo. NUNCA incluye el secreto. */
@@ -26,6 +31,10 @@ export interface SignedUpload {
   signature: string;
   folder: string;
   publicId?: string;
+  /** `allowed_formats` firmado (separado por comas): el navegador DEBE enviarlo igual para que la firma valga. */
+  allowedFormats?: string;
+  /** `upload_preset` firmado, si la cuenta tiene uno configurado (maximo de tamano y formatos del lado de Cloudinary). */
+  uploadPreset?: string;
   resourceType: CloudinaryResourceType;
 }
 

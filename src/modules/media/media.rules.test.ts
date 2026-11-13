@@ -135,6 +135,6 @@ describe("resolveMediaConfig", () => {
     expect(resolveMediaConfig().maxPerProperty).toBe(60);
     expect(resolveMediaConfig({ maxPerProperty: 500 }).maxPerProperty).toBe(60);
     expect(resolveMediaConfig({ maxPerProperty: 30 }).maxPerProperty).toBe(30);
-    expect(new Set(Object.values(MEDIA_SCOPES)).size).toBe(4);
+    expect(new Set(Object.values(MEDIA_SCOPES)).size).toBe(5);
   });
 });

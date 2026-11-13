@@ -21,7 +21,7 @@ import {
   totpStep,
   type Cipher,
 } from "../src/shared/crypto/index.js";
-import { FakeMediaStorage } from "../src/integrations/cloudinary/index.js";
+import { FakeMediaStorage, type MediaStorage } from "../src/integrations/cloudinary/index.js";
 import type { MediaConfig } from "../src/modules/media/media.config.js";
 import { requireSession } from "../src/shared/http/locals.js";
 import { createRouteRegistry, type RouteRegistry } from "../src/shared/http/route-registry.js";
@@ -121,6 +121,8 @@ export async function startAuthHarness(
     challengeTtlSeconds?: number;
     /** Ajustes del modulo de medios (tope por inmueble, rate limits). */
     media?: Partial<MediaConfig>;
+    /** Reemplaza el almacen de medios que usa la API (por defecto, el falso en memoria). `mediaStorage` sigue siendo el falso. */
+    storage?: MediaStorage;
   } = {},
 ): Promise<AuthHarness> {
   const pg = await startPostgres();
@@ -169,7 +171,10 @@ export async function startAuthHarness(
         cipher,
         rateLimitSalt: salt,
         auth: config,
-        media: { storage: mediaStorage, ...(options.media ? { config: options.media } : {}) },
+        media: {
+          storage: options.storage ?? mediaStorage,
+          ...(options.media ? { config: options.media } : {}),
+        },
       },
       // Rutas de sondeo para probar `authenticate` (sesion viva, rol, audiencia) de punta a punta.
       extraRoutes: (r) => {

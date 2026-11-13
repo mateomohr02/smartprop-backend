@@ -120,6 +120,19 @@ const EnvSchema = z.object({
   /** Firmas de subida y registros por hora: por inmobiliaria y por usuario. */
   MEDIA_RATE_LIMIT_TENANT_PER_HOUR: z.coerce.number().int().min(1).default(600),
   MEDIA_RATE_LIMIT_USER_PER_HOUR: z.coerce.number().int().min(1).default(200),
+  /** Registros por hora de TODA la API contra la Admin API de Cloudinary (cuota de la cuenta). */
+  MEDIA_GLOBAL_RATE_LIMIT_PER_HOUR: z.coerce.number().int().min(1).default(1500),
+  /** Verificaciones simultaneas contra Cloudinary por proceso (retienen una conexion del pool; sin cola). */
+  MEDIA_VERIFY_CONCURRENCY: z.coerce.number().int().min(1).max(32).default(4),
+  /** Presupuesto TOTAL (ms, reintento incluido) de la verificacion contra Cloudinary dentro del request. */
+  MEDIA_VERIFY_BUDGET_MS: z.coerce.number().int().min(500).max(10_000).default(3_000),
+  /** `upload_preset` firmado de la cuenta (maximo de tamano y formatos del lado de Cloudinary). Opcional. */
+  CLOUDINARY_UPLOAD_PRESET: z.string().min(1).optional(),
+  /**
+   * `fake`: almacen de medios en memoria, sin Cloudinary. Solo con una base de datos de loopback y NUNCA en
+   * produccion. Es la unica forma (junto con `NODE_ENV=test`) de arrancar sin las claves de Cloudinary.
+   */
+  MEDIA_STORAGE: z.enum(["fake"]).optional(),
 });
 
 export type Env = z.infer<typeof EnvSchema>;
@@ -228,7 +241,39 @@ export function loadEnv(source: Record<string, string | undefined> = process.env
       "Configuracion de entorno invalida: CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY y CLOUDINARY_API_SECRET: son obligatorias en produccion",
     );
   }
+  if (env.NODE_ENV === "production") {
+    if (env.MEDIA_STORAGE) {
+      throw new EnvError(
+        "Configuracion de entorno invalida: MEDIA_STORAGE: no se admite en produccion (usa Cloudinary real)",
+      );
+    }
+    // Las claves firman pedidos HTTP: en produccion solo pueden apuntar a Cloudinary, por https.
+    for (const name of ["CLOUDINARY_API_BASE_URL", "CLOUDINARY_DELIVERY_BASE_URL"] as const) {
+      const value = env[name];
+      if (value && !isCloudinaryHttpsUrl(value)) {
+        throw new EnvError(
+          `Configuracion de entorno invalida: ${name}: en produccion debe ser https y de un host *.cloudinary.com`,
+        );
+      }
+    }
+  }
   return env;
+}
+
+/** `https:` y host `cloudinary.com` o `*.cloudinary.com`, sin credenciales ni puerto en la URL. */
+function isCloudinaryHttpsUrl(value: string): boolean {
+  try {
+    const url = new URL(value);
+    return (
+      url.protocol === "https:" &&
+      url.username === "" &&
+      url.password === "" &&
+      url.port === "" &&
+      /^([a-z0-9-]+\.)*cloudinary\.com$/.test(url.hostname)
+    );
+  } catch {
+    return false;
+  }
 }
 
 /** Secretos que el servidor HTTP necesita siempre (en cualquier entorno): falla claro si faltan. */
@@ -250,6 +295,9 @@ export interface CloudinarySettings {
   apiSecret: string;
   apiBaseUrl?: string;
   deliveryBaseUrl?: string;
+  uploadPreset?: string;
+  /** Presupuesto total de la verificacion dentro del request (ms). */
+  verifyBudgetMs: number;
 }
 
 function cloudinarySettings(env: Env): CloudinarySettings | undefined {
@@ -264,6 +312,8 @@ function cloudinarySettings(env: Env): CloudinarySettings | undefined {
     ...(env.CLOUDINARY_DELIVERY_BASE_URL
       ? { deliveryBaseUrl: env.CLOUDINARY_DELIVERY_BASE_URL }
       : {}),
+    ...(env.CLOUDINARY_UPLOAD_PRESET ? { uploadPreset: env.CLOUDINARY_UPLOAD_PRESET } : {}),
+    verifyBudgetMs: env.MEDIA_VERIFY_BUDGET_MS,
   };
 }
 
@@ -307,6 +357,20 @@ export function requireSecurityEnv(env: Env): SecurityEnv {
       `Configuracion de entorno invalida: ${missing.join(", ")}: obligatoria para arrancar la API`,
     );
   }
+  // Almacen de medios: sin claves de Cloudinary solo se usa el falso en memoria si se pide explicito
+  // (`MEDIA_STORAGE=fake`) o es `NODE_ENV=test`, y siempre con una base de loopback. Si no, no se arranca.
+  const cloudinary = env.MEDIA_STORAGE === "fake" ? undefined : cloudinarySettings(env);
+  if (!cloudinary) {
+    const fakeAllowed =
+      (env.NODE_ENV === "test" || env.MEDIA_STORAGE === "fake") &&
+      env.NODE_ENV !== "production" &&
+      isLoopbackDatabaseUrl(env.DATABASE_URL);
+    if (!fakeAllowed) {
+      throw new EnvError(
+        "Configuracion de entorno invalida: CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY y CLOUDINARY_API_SECRET: obligatorias para arrancar la API (el almacen falso solo se admite con NODE_ENV=test o MEDIA_STORAGE=fake y una base de datos local)",
+      );
+    }
+  }
   const secrets = (current: string | undefined, previous: string | undefined): string[] =>
     [current, previous].filter((value): value is string => !!value);
   return {
@@ -316,7 +380,7 @@ export function requireSecurityEnv(env: Env): SecurityEnv {
       env.SMARTPROP_SERVER_SECRET,
       env.SMARTPROP_SERVER_SECRET_PREVIOUS,
     ),
-    cloudinary: cloudinarySettings(env),
+    cloudinary,
   };
 }
 

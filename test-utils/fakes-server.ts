@@ -15,6 +15,8 @@ export interface FakesServer {
   readonly ibgeBaseUrl: string;
   /** Raiz de la API de Cloudinary falsa (`<origen>/cloudinary`; el cliente agrega `/v1_1/...`). */
   readonly cloudinaryBaseUrl: string;
+  /** Modo de carpetas de la cuenta de Cloudinary falsa: `fixed` (por defecto) o `dynamic` (el public_id NO lleva la carpeta). */
+  setCloudinaryFolderMode(mode: "fixed" | "dynamic"): Promise<void>;
   /** Subidas, borrados, consultas y rechazos que registro el fake de Cloudinary. */
   inspectCloudinary(): Promise<{
     uploads: { public_id: string; bytes: number; format: string; resource_type: string }[];
@@ -103,6 +105,9 @@ export async function startFakesServer(): Promise<FakesServer> {
     georefBaseUrl: `${origin}/georef/api`,
     ibgeBaseUrl: `${origin}/ibge/api/v1/localidades`,
     cloudinaryBaseUrl: `${origin}/cloudinary`,
+    async setCloudinaryFolderMode(mode) {
+      await call("POST", "/__control/cloudinary/folder-mode", { mode });
+    },
     async inspectCloudinary() {
       const res = await call("GET", "/__inspect/cloudinary");
       return (await res.json()) as Awaited<ReturnType<FakesServer["inspectCloudinary"]>>;

@@ -31,6 +31,17 @@ export function isOwnMediaId(tenantId: string, propertyId: string, cloudinaryId:
   return FILE_SEGMENT.test(cloudinaryId.slice(prefix.length));
 }
 
+/**
+ * `allowed_formats` que se FIRMA en cada subida (nombres de formato de Cloudinary): el navegador debe enviarlo
+ * igual. Es lo que impide reusar la firma contra `/raw/upload` o `/auto/upload` para subir html, svg o archivos
+ * que no son medios (el `resource_type` va en la URL y no se firma).
+ */
+export const SIGNED_ALLOWED_FORMATS: Record<UploadableMediaType, readonly string[]> = {
+  image: ["jpg", "png", "webp"],
+  floorplan: ["jpg", "png", "webp"],
+  video: ["mp4"],
+};
+
 /** Formatos que Cloudinary informa para cada tipo de medio (D16: jpg, png, webp y mp4). */
 const FORMATS: Record<UploadableMediaType, readonly string[]> = {
   image: ["jpg", "jpeg", "png", "webp"],
