@@ -13,14 +13,29 @@ export interface FakesServer {
   readonly georefBaseUrl: string;
   /** Base de la API de Localidades del IBGE falsa. */
   readonly ibgeBaseUrl: string;
+  /** Raiz de la API de Cloudinary falsa (`<origen>/cloudinary`; el cliente agrega `/v1_1/...`). */
+  readonly cloudinaryBaseUrl: string;
+  /** Subidas, borrados, consultas y rechazos que registro el fake de Cloudinary. */
+  inspectCloudinary(): Promise<{
+    uploads: { public_id: string; bytes: number; format: string; resource_type: string }[];
+    destroyed: { public_id: string; resource_type: string; result: string }[];
+    lookups: { public_id: string; resource_type: string; found: boolean }[];
+    rejected: { reason: string }[];
+  }>;
   /** Falla las proximas `times` respuestas del servicio con `status` (0 = hasta limpiar). */
-  injectFault(service: "georef" | "ibge", status: number, times?: number): Promise<void>;
+  injectFault(
+    service: "georef" | "ibge" | "cloudinary",
+    status: number,
+    times?: number,
+  ): Promise<void>;
   /** Agrega latencia a cada respuesta del servicio (0 la quita). */
-  setLatency(service: "georef" | "ibge", ms: number): Promise<void>;
+  setLatency(service: "georef" | "ibge" | "cloudinary", ms: number): Promise<void>;
   /** Vacia las fallas y la latencia inyectadas. */
   reset(): Promise<void>;
   /** Pedidos que recibio el servicio (del registro del fake). */
-  requests(service: "georef" | "ibge"): Promise<{ method: string; path: string; status: number }[]>;
+  requests(
+    service: "georef" | "ibge" | "cloudinary",
+  ): Promise<{ method: string; path: string; status: number }[]>;
   stop(): Promise<void>;
 }
 
@@ -87,6 +102,11 @@ export async function startFakesServer(): Promise<FakesServer> {
     origin,
     georefBaseUrl: `${origin}/georef/api`,
     ibgeBaseUrl: `${origin}/ibge/api/v1/localidades`,
+    cloudinaryBaseUrl: `${origin}/cloudinary`,
+    async inspectCloudinary() {
+      const res = await call("GET", "/__inspect/cloudinary");
+      return (await res.json()) as Awaited<ReturnType<FakesServer["inspectCloudinary"]>>;
+    },
     async injectFault(service, status, times) {
       await call("POST", "/__control/faults", { service, status, ...(times ? { times } : {}) });
     },
@@ -97,6 +117,7 @@ export async function startFakesServer(): Promise<FakesServer> {
       await call("DELETE", "/__control/faults");
       await call("POST", "/__control/latency", { service: "georef", ms: 0 });
       await call("POST", "/__control/latency", { service: "ibge", ms: 0 });
+      await call("POST", "/__control/latency", { service: "cloudinary", ms: 0 });
       await call("POST", "/__control/reset");
     },
     async requests(service) {

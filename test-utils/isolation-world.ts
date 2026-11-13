@@ -124,6 +124,7 @@ export async function startIsolationWorld(): Promise<IsolationWorld> {
         auth: authConfig,
         siteSignatureToleranceSeconds: 60,
         featureGate: ALLOW_ALL_FEATURES,
+        media: { storage: harness.mediaStorage },
       },
       ...(extraRoutes ? { extraRoutes } : {}),
     });

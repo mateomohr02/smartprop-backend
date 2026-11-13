@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import { MAX_MEDIA_PER_PROPERTY } from "@smartprop/shared";
 import { z } from "zod";
 
 const PostgresUrl = z
@@ -97,6 +98,28 @@ const EnvSchema = z.object({
   /** Umbrales de pg_trgm (0.1 a 1): similarity (typos) y word_similarity (autocompletado por prefijo). */
   CATALOG_SEARCH_MIN_SIMILARITY: z.coerce.number().min(0.1).max(1).default(0.3),
   CATALOG_SEARCH_MIN_WORD_SIMILARITY: z.coerce.number().min(0.1).max(1).default(0.6),
+  /**
+   * Cloudinary (M3-04). Las tres son obligatorias en produccion (y van juntas fuera de ella: o estan las
+   * tres o ninguna). Sin ellas, fuera de produccion, la API usa un almacen de medios FALSO en memoria.
+   * El secreto solo firma y autentica pedidos del servidor: nunca sale en respuestas, logs ni errores.
+   */
+  CLOUDINARY_CLOUD_NAME: z.string().min(1).optional(),
+  CLOUDINARY_API_KEY: z.string().min(1).optional(),
+  CLOUDINARY_API_SECRET: z.string().min(1).optional(),
+  /** Raiz de la API de Cloudinary (por defecto la real). Solo para apuntar al servidor de fakes. */
+  CLOUDINARY_API_BASE_URL: z.url().optional(),
+  /** Raiz de las URLs de entrega (por defecto `https://res.cloudinary.com`). */
+  CLOUDINARY_DELIVERY_BASE_URL: z.url().optional(),
+  /** Tope de medios por inmueble (1 a `MAX_MEDIA_PER_PROPERTY`: es el maximo del contrato de orden). */
+  MEDIA_MAX_PER_PROPERTY: z.coerce
+    .number()
+    .int()
+    .min(1)
+    .max(MAX_MEDIA_PER_PROPERTY)
+    .default(MAX_MEDIA_PER_PROPERTY),
+  /** Firmas de subida y registros por hora: por inmobiliaria y por usuario. */
+  MEDIA_RATE_LIMIT_TENANT_PER_HOUR: z.coerce.number().int().min(1).default(600),
+  MEDIA_RATE_LIMIT_USER_PER_HOUR: z.coerce.number().int().min(1).default(200),
 });
 
 export type Env = z.infer<typeof EnvSchema>;
@@ -137,6 +160,7 @@ function assertDistinctSecrets(env: Env): void {
     ["RATE_LIMIT_HASH_SALT", env.RATE_LIMIT_HASH_SALT],
     ["SMARTPROP_SERVER_SECRET", env.SMARTPROP_SERVER_SECRET],
     ["SMARTPROP_SERVER_SECRET_PREVIOUS", env.SMARTPROP_SERVER_SECRET_PREVIOUS],
+    ["CLOUDINARY_API_SECRET", env.CLOUDINARY_API_SECRET],
   ];
   const seen = new Map<string, string>();
   const clashes: string[] = [];
@@ -148,7 +172,7 @@ function assertDistinctSecrets(env: Env): void {
   }
   if (clashes.length > 0) {
     throw new EnvError(
-      `Configuracion de entorno invalida: los secretos deben ser todos distintos entre si (JWT, cifrado, sal del rate limit y clave del servidor de SmartProp, vigentes y anteriores); repetidos: ${clashes.join(", ")}`,
+      `Configuracion de entorno invalida: los secretos deben ser todos distintos entre si (JWT, cifrado, sal del rate limit, clave del servidor de SmartProp y secreto de Cloudinary, vigentes y anteriores); repetidos: ${clashes.join(", ")}`,
     );
   }
 }
@@ -179,6 +203,12 @@ export function loadEnv(source: Record<string, string | undefined> = process.env
     );
   }
   assertDistinctSecrets(env);
+  const cloudinary = [env.CLOUDINARY_CLOUD_NAME, env.CLOUDINARY_API_KEY, env.CLOUDINARY_API_SECRET];
+  if (cloudinary.some(Boolean) && !cloudinary.every(Boolean)) {
+    throw new EnvError(
+      "Configuracion de entorno invalida: CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY y CLOUDINARY_API_SECRET deben definirse juntas",
+    );
+  }
   if (env.NODE_ENV === "production" && !env.RATE_LIMIT_HASH_SALT) {
     throw new EnvError(
       "Configuracion de entorno invalida: RATE_LIMIT_HASH_SALT: es obligatoria en produccion",
@@ -193,6 +223,11 @@ export function loadEnv(source: Record<string, string | undefined> = process.env
       }
     }
   }
+  if (env.NODE_ENV === "production" && !env.CLOUDINARY_API_SECRET) {
+    throw new EnvError(
+      "Configuracion de entorno invalida: CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY y CLOUDINARY_API_SECRET: son obligatorias en produccion",
+    );
+  }
   return env;
 }
 
@@ -202,6 +237,34 @@ export interface SecurityEnv {
   encryptionKeys: string[];
   /** Claves que verifican la IP firmada del servidor de SmartProp (vigente primero). Vacio = no se acepta. */
   smartpropServerSecrets: string[];
+  /**
+   * Cuenta de Cloudinary. `undefined` solo fuera de produccion (`loadEnv` la exige alli): la API usa
+   * entonces el almacen de medios falso en memoria.
+   */
+  cloudinary: CloudinarySettings | undefined;
+}
+
+export interface CloudinarySettings {
+  cloudName: string;
+  apiKey: string;
+  apiSecret: string;
+  apiBaseUrl?: string;
+  deliveryBaseUrl?: string;
+}
+
+function cloudinarySettings(env: Env): CloudinarySettings | undefined {
+  if (!env.CLOUDINARY_CLOUD_NAME || !env.CLOUDINARY_API_KEY || !env.CLOUDINARY_API_SECRET) {
+    return undefined;
+  }
+  return {
+    cloudName: env.CLOUDINARY_CLOUD_NAME,
+    apiKey: env.CLOUDINARY_API_KEY,
+    apiSecret: env.CLOUDINARY_API_SECRET,
+    ...(env.CLOUDINARY_API_BASE_URL ? { apiBaseUrl: env.CLOUDINARY_API_BASE_URL } : {}),
+    ...(env.CLOUDINARY_DELIVERY_BASE_URL
+      ? { deliveryBaseUrl: env.CLOUDINARY_DELIVERY_BASE_URL }
+      : {}),
+  };
 }
 
 /** `true` si la URL de Postgres apunta a esta misma maquina (localhost, 127.0.0.0/8 o ::1). */
@@ -253,6 +316,7 @@ export function requireSecurityEnv(env: Env): SecurityEnv {
       env.SMARTPROP_SERVER_SECRET,
       env.SMARTPROP_SERVER_SECRET_PREVIOUS,
     ),
+    cloudinary: cloudinarySettings(env),
   };
 }
 

@@ -21,6 +21,8 @@ import {
   totpStep,
   type Cipher,
 } from "../src/shared/crypto/index.js";
+import { FakeMediaStorage } from "../src/integrations/cloudinary/index.js";
+import type { MediaConfig } from "../src/modules/media/media.config.js";
 import { requireSession } from "../src/shared/http/locals.js";
 import { createRouteRegistry, type RouteRegistry } from "../src/shared/http/route-registry.js";
 import { sendResponse } from "../src/shared/http/sendResponse.js";
@@ -88,6 +90,8 @@ export interface AuthHarness {
   jwt: JwtService;
   challenge: ChallengeService;
   limiter: RateLimiter;
+  /** Cloudinary falso en memoria que usan las rutas de medios (M3-04). `reset()` lo vacia. */
+  mediaStorage: FakeMediaStorage;
   credentials: CredentialsService;
   seed: SeedResult;
   /** Contrasenas en claro de los usuarios sembrados (generadas en cada corrida). */
@@ -115,6 +119,8 @@ export async function startAuthHarness(
     rateLimitSalt?: string;
     /** Vida del desafio de 2FA (por defecto 300 s, como en produccion). */
     challengeTtlSeconds?: number;
+    /** Ajustes del modulo de medios (tope por inmueble, rate limits). */
+    media?: Partial<MediaConfig>;
   } = {},
 ): Promise<AuthHarness> {
   const pg = await startPostgres();
@@ -133,6 +139,7 @@ export async function startAuthHarness(
     clock,
   });
   const limiter = createRateLimiter({ sequelize, salt, clock });
+  const mediaStorage = new FakeMediaStorage();
   const config: Partial<AuthConfig> = {
     bcryptCost: TEST_BCRYPT_COST,
     forgotMinDurationMs: 0,
@@ -162,6 +169,7 @@ export async function startAuthHarness(
         cipher,
         rateLimitSalt: salt,
         auth: config,
+        media: { storage: mediaStorage, ...(options.media ? { config: options.media } : {}) },
       },
       // Rutas de sondeo para probar `authenticate` (sesion viva, rol, audiencia) de punta a punta.
       extraRoutes: (r) => {
@@ -203,12 +211,14 @@ export async function startAuthHarness(
     jwt,
     challenge,
     limiter,
+    mediaStorage,
     credentials,
     totpSecret,
     totp: (offsetSteps = 0) => totpCode(totpSecret, totpStep(clock.now().getTime()) + offsetSteps),
   } as AuthHarness;
 
   harness.reset = async () => {
+    mediaStorage.reset();
     await migrator.query(TRUNCATE);
     harness.seed = await seedTwoTenants(migrator);
     // Clean slate de sesiones: ningun refresh sembrado (sus valores en claro no se conocen).

@@ -10,6 +10,7 @@ import {
   createAesGcmCipher,
   warmUpPasswordHashing,
 } from "./shared/crypto/index.js";
+import { createMediaStorage } from "./integrations/cloudinary/index.js";
 import { createErrorLogService } from "./shared/errorlog/index.js";
 import { createChallengeService, createJwtService } from "./shared/jwt/index.js";
 import { createRateLimiter } from "./shared/ratelimit/index.js";
@@ -30,6 +31,11 @@ function main(): void {
 
   const logger = pino({ level: env.LOG_LEVEL });
   const clock = new SystemClock();
+  if (!secrets.cloudinary) {
+    logger.warn(
+      "Cloudinary sin configurar: se usa el almacen de medios falso en memoria (solo desarrollo)",
+    );
+  }
 
   // Conexion del rol `app` (RLS activo). Los modelos instalan el guard del ORM.
   const sequelize = createSequelize(env.DATABASE_URL);
@@ -89,6 +95,15 @@ function main(): void {
         searchPerUserPerMinute: env.CATALOG_SEARCH_RATE_LIMIT_USER_PER_MINUTE,
         similarityThreshold: env.CATALOG_SEARCH_MIN_SIMILARITY,
         wordSimilarityThreshold: env.CATALOG_SEARCH_MIN_WORD_SIMILARITY,
+      },
+      media: {
+        // Sin credenciales (solo fuera de produccion, `loadEnv` las exige alli): almacen falso en memoria.
+        storage: createMediaStorage(secrets.cloudinary),
+        config: {
+          maxPerProperty: env.MEDIA_MAX_PER_PROPERTY,
+          ratePerTenantPerHour: env.MEDIA_RATE_LIMIT_TENANT_PER_HOUR,
+          ratePerUserPerHour: env.MEDIA_RATE_LIMIT_USER_PER_HOUR,
+        },
       },
       invitationTtlDays: env.INVITATION_TTL_DAYS,
       siteSignatureToleranceSeconds: env.SITE_SIGNATURE_TOLERANCE_SECONDS,

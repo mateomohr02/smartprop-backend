@@ -13,6 +13,12 @@ const valid = { NODE_ENV: "development", PORT: "3001", DATABASE_URL: dbUrl };
 /** Valores de prueba armados en runtime (no son secretos reales). */
 const serverSecret = "ss".repeat(20);
 const secretsOnly = { JWT_ACCESS_SECRET: "j".repeat(32), DATA_ENCRYPTION_KEY: "clave" };
+/** Cuenta de Cloudinary de prueba (obligatoria en produccion), armada en runtime. */
+const cloudProd = {
+  CLOUDINARY_CLOUD_NAME: "nube-de-prueba",
+  CLOUDINARY_API_KEY: "1".repeat(15),
+  CLOUDINARY_API_SECRET: ["cs", "k".repeat(24)].join("-"),
+};
 
 describe("loadEnv", () => {
   it("parsea un entorno valido y aplica defaults", () => {
@@ -48,6 +54,85 @@ describe("loadEnv", () => {
       CATALOG_SEARCH_RATE_LIMIT_USER_PER_MINUTE: 120,
       CATALOG_SEARCH_MIN_SIMILARITY: 0.3,
       CATALOG_SEARCH_MIN_WORD_SIMILARITY: 0.6,
+      MEDIA_MAX_PER_PROPERTY: 60,
+      MEDIA_RATE_LIMIT_TENANT_PER_HOUR: 600,
+      MEDIA_RATE_LIMIT_USER_PER_HOUR: 200,
+    });
+  });
+
+  describe("Cloudinary y medios (M3-04)", () => {
+    const cloud = cloudProd;
+    const prod = {
+      ...valid,
+      NODE_ENV: "production",
+      TRUST_PROXY_HOPS: "1",
+      SMARTPROP_SERVER_SECRET: serverSecret,
+      RATE_LIMIT_HASH_SALT: "s".repeat(16),
+      ...secretsOnly,
+    };
+
+    it("es obligatoria en produccion (nombra las variables, no valores)", () => {
+      expect(() => loadEnv(prod)).toThrow(/CLOUDINARY_API_SECRET.*obligatorias en produccion/);
+      expect(() => loadEnv({ ...prod, ...cloud })).not.toThrow();
+    });
+
+    it("las tres van juntas: una sola o dos fallan en cualquier entorno", () => {
+      expect(() => loadEnv({ ...valid, CLOUDINARY_API_KEY: cloud.CLOUDINARY_API_KEY })).toThrow(
+        /deben definirse juntas/,
+      );
+      expect(() =>
+        loadEnv({
+          ...valid,
+          CLOUDINARY_CLOUD_NAME: cloud.CLOUDINARY_CLOUD_NAME,
+          CLOUDINARY_API_KEY: cloud.CLOUDINARY_API_KEY,
+        }),
+      ).toThrow(/deben definirse juntas/);
+      expect(() => loadEnv({ ...valid, ...cloud })).not.toThrow();
+    });
+
+    it("su secreto debe ser distinto de los demas secretos, sin imprimir el valor", () => {
+      const clash = {
+        ...valid,
+        ...cloud,
+        JWT_ACCESS_SECRET: cloud.CLOUDINARY_API_SECRET.padEnd(32, "z"),
+      };
+      expect(() => loadEnv({ ...clash, DATA_ENCRYPTION_KEY: "clave" })).not.toThrow();
+      const same = cloud.CLOUDINARY_API_SECRET.padEnd(32, "z");
+      const attempt = (): unknown =>
+        loadEnv({ ...valid, ...cloud, CLOUDINARY_API_SECRET: same, JWT_ACCESS_SECRET: same });
+      expect(attempt).toThrow(/JWT_ACCESS_SECRET = CLOUDINARY_API_SECRET/);
+      try {
+        attempt();
+      } catch (error) {
+        expect((error as Error).message).not.toContain(same);
+      }
+    });
+
+    it("requireSecurityEnv: con credenciales las entrega; sin ellas fuera de produccion es undefined (almacen falso)", () => {
+      const withCloud = requireSecurityEnv(
+        loadEnv({
+          ...valid,
+          ...secretsOnly,
+          ...cloud,
+          CLOUDINARY_API_BASE_URL: "http://127.0.0.1:9/cloudinary",
+        }),
+      );
+      expect(withCloud.cloudinary).toEqual({
+        cloudName: cloud.CLOUDINARY_CLOUD_NAME,
+        apiKey: cloud.CLOUDINARY_API_KEY,
+        apiSecret: cloud.CLOUDINARY_API_SECRET,
+        apiBaseUrl: "http://127.0.0.1:9/cloudinary",
+      });
+      expect(requireSecurityEnv(loadEnv({ ...valid, ...secretsOnly })).cloudinary).toBeUndefined();
+    });
+
+    it("el tope de medios por inmueble se acota al maximo del contrato", () => {
+      expect(loadEnv({ ...valid, MEDIA_MAX_PER_PROPERTY: "30" }).MEDIA_MAX_PER_PROPERTY).toBe(30);
+      for (const bad of ["0", "61"]) {
+        expect(() => loadEnv({ ...valid, MEDIA_MAX_PER_PROPERTY: bad })).toThrow(
+          /MEDIA_MAX_PER_PROPERTY/,
+        );
+      }
     });
   });
 
@@ -79,6 +164,7 @@ describe("loadEnv", () => {
       JWT_ACCESS_SECRET: "j".repeat(32),
       DATA_ENCRYPTION_KEY: "clave",
       SMARTPROP_SERVER_SECRET: serverSecret,
+      ...cloudProd,
     };
     expect(() => loadEnv(prod)).toThrow(/TRUST_PROXY_HOPS.*obligatoria en produccion/);
     expect(() => loadEnv({ ...prod, TRUST_PROXY_HOPS: "" })).toThrow(/TRUST_PROXY_HOPS/);
@@ -98,6 +184,7 @@ describe("loadEnv", () => {
       TRUST_PROXY_HOPS: "1",
       RATE_LIMIT_HASH_SALT: "x".repeat(16),
       ...secretsOnly,
+      ...cloudProd,
     };
     expect(() => loadEnv(prod)).toThrow(/SMARTPROP_SERVER_SECRET.*obligatoria en produccion/);
     expect(() => loadEnv({ ...prod, SMARTPROP_SERVER_SECRET: "corta" })).toThrow(
@@ -275,6 +362,7 @@ describe("loadEnv", () => {
           RATE_LIMIT_HASH_SALT: "x".repeat(16),
           JWT_ACCESS_SECRET: nodeEnv === "production" ? "j".repeat(32) : undefined,
           DATA_ENCRYPTION_KEY: nodeEnv === "production" ? "clave" : undefined,
+          ...(nodeEnv === "production" ? cloudProd : {}),
         });
         if (nodeEnv === "development") {
           expect(() => requireSecurityEnv(env)).toThrow(/JWT_ACCESS_SECRET/);
@@ -405,6 +493,7 @@ describe("loadEnv", () => {
       RATE_LIMIT_HASH_SALT: "x".repeat(16),
       JWT_ACCESS_SECRET: "j".repeat(32),
       DATA_ENCRYPTION_KEY: "clave",
+      ...cloudProd,
     });
     expect(prod.RATE_LIMIT_HASH_SALT).toHaveLength(16);
   });
