@@ -97,6 +97,62 @@ const freshBareProperties = async (world: IsolationWorld): Promise<ParamFixtures
   return { id: { own: await bare("a"), foreign: await bare("b") } };
 };
 
+/**
+ * Inmueble y publicacion PUBLICADA y publicable (matricula del tenant, foto de portada con texto alternativo,
+ * titulo y descripcion largos, localidad y precio). Editar un inmueble o una publicacion publicados corre
+ * `validatePublishable`: el sembrado de M3-02 (sin matricula ni foto con texto) no lo cumple, asi que estos
+ * casos usan los suyos. Se crean como `migrator`; la publicacion nace borrador y se publica con UPDATE.
+ */
+async function freshPublished(
+  world: IsolationWorld,
+  tenant: TenantKey,
+): Promise<{ propertyId: string; listingId: string }> {
+  await ensureCatalog(world);
+  const tenantId = world.seed[tenant].id;
+  await world.migrator.query(`UPDATE "Tenant" SET "brokerLicense" = 'CPI 9999' WHERE "id" = $1`, [
+    tenantId,
+  ]);
+  const { rows: property } = await world.migrator.query<Row>(
+    `INSERT INTO "Property" ("tenantId","propertyTypeId","localityId","address") VALUES ($1,$2,$3,$4) RETURNING "id"`,
+    [
+      tenantId,
+      world.seed.catalog.propertyTypeId,
+      ISO_LOCALITY_ID,
+      `Calle Publicada ${randomUUID().slice(0, 8)}`,
+    ],
+  );
+  const propertyId = property[0]!.id;
+  await world.migrator.query(
+    `INSERT INTO "PropertyMedia" ("tenantId","propertyId","type","cloudinaryId","position","altByLocale")
+     VALUES ($1,$2,'image',$3,0,'{"es":"Frente de la casa"}'::jsonb)`,
+    [tenantId, propertyId, `smartprop/${tenantId}/properties/${propertyId}/foto_1`],
+  );
+  const { rows: listing } = await world.migrator.query<Row>(
+    `INSERT INTO "Listing" ("tenantId","propertyId","operation","status","priceAmount","priceCurrency")
+     VALUES ($1,$2,'sale','draft',14500000,'USD') RETURNING "id"`,
+    [tenantId, propertyId],
+  );
+  const listingId = listing[0]!.id;
+  await world.migrator.query(
+    `INSERT INTO "ListingTranslation" ("tenantId","listingId","locale","slug","title","description")
+     VALUES ($1,$2,'es',$3,'Casa publicada de aislamiento','Una descripcion lo bastante larga para cumplir el minimo de publicacion del sitio.')`,
+    [tenantId, listingId, `casa-aislamiento-${randomUUID().slice(0, 8)}`],
+  );
+  await world.migrator.query(
+    `UPDATE "Listing" SET "status" = 'published', "publishedAt" = now() WHERE "id" = $1`,
+    [listingId],
+  );
+  return { propertyId, listingId };
+}
+
+const publishedParams =
+  (key: "propertyId" | "listingId") =>
+  async (world: IsolationWorld): Promise<ParamFixtures> => {
+    const own = await freshPublished(world, "a");
+    const foreign = await freshPublished(world, "b");
+    return { id: { own: own[key], foreign: foreign[key] } };
+  };
+
 const LISTING_UPDATE = {
   priceAmount: 15_000_000,
   priceCurrency: "USD",
@@ -202,7 +258,7 @@ export const INVENTORY_CASES: Record<string, PanelCase | CustomCase> = {
   "GET /api/v1/properties/:id": { kind: "panel", params: propertyParams },
   "PUT /api/v1/properties/:id": {
     kind: "panel",
-    params: propertyParams,
+    params: publishedParams("propertyId"),
     body: PROPERTY_BODY,
     ownStatus: [200],
   },
@@ -226,7 +282,7 @@ export const INVENTORY_CASES: Record<string, PanelCase | CustomCase> = {
   },
   "PUT /api/v1/listings/:id": {
     kind: "panel",
-    params: async (world) => seeded(world, "listingId"),
+    params: publishedParams("listingId"),
     body: LISTING_UPDATE,
     ownStatus: [200],
   },

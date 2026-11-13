@@ -10,7 +10,7 @@ import {
 import { ROUTE_CASES } from "./cases/route-cases.js";
 import { ROUTE_EXEMPTIONS } from "./cases/route-exemptions.js";
 import { routeKey, type RouteCase } from "./engine/cases.js";
-import { auditCoverage, runRouteCase } from "./engine/routes-engine.js";
+import { auditCoverage, runRouteCase, tenantMarkers } from "./engine/routes-engine.js";
 
 /**
  * Prueba del PROPIO MOTOR de aislamiento. Una suite generada que no detecta nada no vale: aca se le
@@ -110,5 +110,26 @@ describe("motor · cobertura", () => {
       ROUTE_EXEMPTIONS,
     );
     expect(problems.some((p) => p.message.includes("superficie 'public'"))).toBe(true);
+  });
+});
+
+describe("motor · tenantMarkers", () => {
+  it("excluye SOLO la clave compartida a proposito (translationSlug), no cualquier valor repetido", () => {
+    const markers = tenantMarkers(world, "b");
+    // El slug sembrado es igual en A y B por diseno: no identifica a B.
+    expect(markers).not.toContain(world.seed.b.translationSlug);
+    // Lo demas del tenant si identifica (ids, emails...).
+    expect(markers).toContain(world.seed.b.propertyId);
+    expect(markers).toContain(world.seed.b.ownerEmail);
+
+    // Un valor de B repetido por error en OTRA clave de A sigue siendo un marcador (una fuga se vería).
+    const leaky = {
+      ...world,
+      seed: {
+        ...world.seed,
+        a: { ...world.seed.a, listingId: world.seed.b.listingId },
+      },
+    } as typeof world;
+    expect(tenantMarkers(leaky, "b")).toContain(world.seed.b.listingId);
   });
 });

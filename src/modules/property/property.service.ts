@@ -8,6 +8,7 @@ import type {
   PropertyListQuery,
   PropertyRoomDto,
   PropertyTypeDto,
+  PublishError,
   UpdatePropertyInput,
 } from "@smartprop/shared";
 import { Op, Transaction } from "sequelize";
@@ -29,9 +30,10 @@ import type { SessionLocals } from "../../shared/http/locals.js";
 import { requireContext, requireTenantId } from "../../shared/tenancy/index.js";
 import { writeAudit } from "../auth/audit.js";
 import { conflict } from "../listing/listing.errors.js";
-import { loadListingSummaries } from "../listing/listing.loaders.js";
+import { loadListingSummaries, loadTenantInfo } from "../listing/listing.loaders.js";
+import { collectPublishErrors, publishValidationError } from "../listing/listing.publishable.js";
 import { enqueueRevalidation } from "../listing/listing.revalidation.js";
-import type { ListingService } from "../listing/listing.service.js";
+import { assertPageInRange, type ListingService } from "../listing/listing.service.js";
 import { toPropertyDto, toPropertyListItemDto } from "./property.mapper.js";
 import type { MediaUrls } from "./property.media-urls.js";
 import { assertCatalogRefs } from "./property.refs.js";
@@ -254,6 +256,7 @@ export function createPropertyService({
   return {
     /** Cartera de inmuebles con filtros, busqueda por direccion y paginacion. Nunca filas de otro tenant. */
     async list(query: PropertyListQuery): Promise<Paginated<PropertyListItemDto>> {
+      assertPageInRange(query.page);
       const { rows, total } = await repository.search({
         q: query.q,
         propertyTypeId: query.propertyTypeId,
@@ -320,6 +323,15 @@ export function createPropertyService({
       id: string,
       input: UpdatePropertyInput,
     ): Promise<PropertyDto> {
+      // Orden de locks: publicaciones del inmueble y luego el inmueble (el mismo que al publicar: listing ->
+      // property). Asi una publicacion no puede pasar a `published` en otra transaccion entre la lectura de sus
+      // estados y el commit de este reemplazo. Un inmueble ajeno o inexistente no tiene publicaciones: 404 igual.
+      const siblings = await ListingModel.findAll({
+        where: { tenantId: requireTenantId(), propertyId: id },
+        lock: Transaction.LOCK.UPDATE,
+        transaction: requireContext().transaction,
+        order: [["id", "ASC"]],
+      });
       const property = await findProperty(id, true);
       await assertCatalogRefs(input);
       const next = toFields(input);
@@ -337,6 +349,26 @@ export function createPropertyService({
 
       await property.update(next);
       await replaceChildren(property.id, input.amenityIds, input.roomDetails);
+
+      // Una publicacion `published` debe seguir siendo publicable con los datos nuevos (localidad, tipo,
+      // direccion, portada...): si no, 422 PUBLISH_VALIDATION_FAILED y el rollback deshace el reemplazo.
+      const published = siblings.filter((listing) => listing.status === "published");
+      if (published.length > 0) {
+        const tenant = await loadTenantInfo();
+        const seen = new Set<string>();
+        const errors: PublishError[] = [];
+        for (const listing of published) {
+          for (const error of await collectPublishErrors(listing, tenant)) {
+            const key = `${error.field}|${error.code}`;
+            if (!seen.has(key)) {
+              seen.add(key);
+              errors.push(error);
+            }
+          }
+        }
+        if (errors.length > 0) throw publishValidationError(errors);
+      }
+
       if (fields.length > 0) {
         await writeAudit({
           userId: actor.userId,
@@ -345,17 +377,14 @@ export function createPropertyService({
           action: "property.update",
           after: { fields },
         });
-        const live = await ListingModel.findAll({
-          where: {
-            tenantId: requireTenantId(),
-            propertyId: property.id,
-            status: { [Op.in]: [...LIVE_STATUSES] },
-          },
-          attributes: ["id"],
-        });
-        for (const listing of live) {
+        for (const listing of siblings.filter((l) => LIVE_STATUSES.some((s) => s === l.status))) {
           await enqueueRevalidation(
-            { listingId: listing.id, propertyId: property.id, event: "property.updated" },
+            {
+              listingId: listing.id,
+              propertyId: property.id,
+              event: "property.updated",
+              version: property.updatedAt,
+            },
             clock,
           );
         }
