@@ -270,7 +270,7 @@ export function createCatalogRepository(sequelize: Sequelize): CatalogRepository
          JOIN "Locality" l ON l.id = t."localityId"
          WHERE n."localityId" = $1::uuid AND n."nameNorm" = catalog_norm($2::text)
            AND (n."reviewStatus" = 'approved' OR n."createdByTenantId" = $3::uuid)
-         ORDER BY (n."reviewStatus" = 'approved') DESC, n.id
+         ORDER BY (n."reviewStatus" = 'approved') DESC, (n."aliasOfId" IS NULL) DESC, n.id
          LIMIT 1`,
         [localityId, name, tenantId],
       );

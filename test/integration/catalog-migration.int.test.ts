@@ -410,6 +410,75 @@ describe("migracion 013 · catalogos globales (Postgres real)", () => {
       ).toBe("Neighborhood_alias_locality_check");
     });
 
+    // Migracion 014: un alias aprobado puede compartir el nombre de su destino; nunca de otro barrio distinto.
+    it("014 · un alias puede llamarse igual que su destino y varios alias con ese nombre pueden apuntar al mismo destino; el unico de aprobados sigue valiendo para los no alias", async () => {
+      const target = (await neighborhood("centro-014", "Centro 014", "approved", null)).rows[0]!.id;
+      await neighborhood("centro-014-alias", "CENTRO 014", "approved", null, { alias: target });
+      await neighborhood("centro-014-alias-2", "centro 014", "approved", null, { alias: target });
+      await neighborhood("dup-014", "Dup 014", "approved", null);
+      expect(
+        (
+          await failure(
+            `INSERT INTO "Neighborhood" ("localityId","slug","name","reviewStatus")
+           VALUES ($1,'dup-014-b','dup 014','approved')`,
+            [locality],
+          )
+        )?.constraint,
+      ).toBe("Neighborhood_approved_name_key");
+    });
+
+    it("014 · ambiguedad: un alias no puede compartir el nombre de un aprobado que no es su destino, ni un no alias estrenar el nombre de un alias de otro destino", async () => {
+      const x = (await neighborhood("amb-x", "Amb X", "approved", null)).rows[0]!.id;
+      const y = (await neighborhood("amb-y", "Amb Y", "approved", null)).rows[0]!.id;
+      // Alias con el nombre de Y apuntando a X: ambiguo.
+      expect(
+        (
+          await failure(
+            `INSERT INTO "Neighborhood" ("localityId","slug","name","reviewStatus","aliasOfId")
+           VALUES ($1,'amb-alias-y','AMB Y','approved',$2)`,
+            [locality, x],
+          )
+        )?.constraint,
+      ).toBe("Neighborhood_name_ambiguity_check");
+      // Alias valido de X; luego un no alias con el nombre del alias: ambiguo.
+      await neighborhood("amb-alias", "Amb Viejo", "approved", null, { alias: x });
+      expect(
+        (
+          await failure(
+            `INSERT INTO "Neighborhood" ("localityId","slug","name","reviewStatus")
+           VALUES ($1,'amb-viejo','amb viejo','approved')`,
+            [locality],
+          )
+        )?.constraint,
+      ).toBe("Neighborhood_name_ambiguity_check");
+      // Un segundo alias con el mismo nombre pero hacia OTRO destino: ambiguo.
+      expect(
+        (
+          await failure(
+            `INSERT INTO "Neighborhood" ("localityId","slug","name","reviewStatus","aliasOfId")
+           VALUES ($1,'amb-alias-2','Amb Viejo','approved',$2)`,
+            [locality, y],
+          )
+        )?.constraint,
+      ).toBe("Neighborhood_name_ambiguity_check");
+      // Los pendientes no cuentan (cada tenant ve solo lo suyo): no hay ambiguedad que controlar.
+      expect(
+        await failure(
+          `INSERT INTO "Neighborhood" ("localityId","slug","name","reviewStatus","createdByTenantId")
+           VALUES ($1,'amb-pend','Amb Viejo','pending_review',$2)`,
+          [locality, tenantA],
+        ),
+      ).toBeNull();
+      // En otra localidad el mismo nombre es libre.
+      expect(
+        await failure(
+          `INSERT INTO "Neighborhood" ("localityId","slug","name","reviewStatus")
+           VALUES ($1,'amb-viejo','Amb Viejo','approved')`,
+          [otherLocality],
+        ),
+      ).toBeNull();
+    });
+
     it("no se puede borrar un barrio que tiene alias (ON DELETE RESTRICT)", async () => {
       const target = await scalar<string>(
         `SELECT "aliasOfId" AS v FROM "Neighborhood" WHERE "slug" = 'alias-uno'`,
@@ -450,10 +519,42 @@ describe("migracion 013 · catalogos globales (Postgres real)", () => {
     ).toBe(0);
   });
 
-  it("down quita las tablas y las funciones; up las restaura", async () => {
+  it("down de 014 restaura el unico original (sin alias con el nombre de su destino) y up lo vuelve a aplicar", async () => {
+    // Estado del test anterior: hay alias que repiten el nombre de su destino; para revertir hay que quitarlos.
+    await migrator.query(
+      `DELETE FROM "Neighborhood" WHERE "aliasOfId" IS NOT NULL AND "nameNorm" IN
+         (SELECT t."nameNorm" FROM "Neighborhood" t WHERE t."aliasOfId" IS NULL)`,
+    );
     const api = createMigrator(sequelize);
     const reverted = await api.down({ step: 1 });
-    expect(reverted.map((m) => m.name)).toEqual(["013-catalog"]);
+    expect(reverted.map((m) => m.name)).toEqual(["014-catalog-alias-names"]);
+    const indexes = async () =>
+      (
+        await migrator.query<{ indexname: string; indexdef: string }>(
+          `SELECT indexname, indexdef FROM pg_indexes WHERE tablename = 'Neighborhood'`,
+        )
+      ).rows;
+    const reverted_ = await indexes();
+    expect(
+      reverted_.find((r) => r.indexname === "Neighborhood_approved_name_key")?.indexdef,
+    ).not.toMatch(/aliasOfId/);
+    expect(
+      await scalar<number>(
+        `SELECT count(*)::int AS v FROM pg_proc WHERE proname = 'neighborhood_validate_name_ambiguity'`,
+      ),
+    ).toBe(0);
+    const applied = await api.up();
+    expect(applied.map((m) => m.name)).toEqual(["014-catalog-alias-names"]);
+    const restored = await indexes();
+    expect(
+      restored.find((r) => r.indexname === "Neighborhood_approved_name_key")?.indexdef,
+    ).toMatch(/aliasOfId/);
+  });
+
+  it("down quita las tablas y las funciones; up las restaura", async () => {
+    const api = createMigrator(sequelize);
+    const reverted = await api.down({ step: 2 });
+    expect(reverted.map((m) => m.name)).toEqual(["014-catalog-alias-names", "013-catalog"]);
     expect(await tables()).toEqual([]);
     expect(
       await scalar<number>(
@@ -461,7 +562,7 @@ describe("migracion 013 · catalogos globales (Postgres real)", () => {
       ),
     ).toBe(0);
     const applied = await api.up();
-    expect(applied.map((m) => m.name)).toEqual(["013-catalog"]);
+    expect(applied.map((m) => m.name)).toEqual(["013-catalog", "014-catalog-alias-names"]);
     expect(await tables()).toEqual(CATALOG_TABLES);
   });
 });

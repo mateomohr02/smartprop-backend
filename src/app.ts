@@ -7,6 +7,8 @@ import type { Sequelize } from "sequelize";
 import type { Env } from "./config/env.js";
 import { registerAuthRoutes, type AuthModuleDeps } from "./modules/auth/auth.routes.js";
 import { observeClientIp, type AuthObservability } from "./modules/auth/observability.js";
+import { registerCatalogAdminRoutes } from "./modules/catalog/catalog-admin.routes.js";
+import type { CatalogReferenceRegistry } from "./modules/catalog/catalog-references.js";
 import type { CatalogConfig } from "./modules/catalog/catalog.config.js";
 import { registerCatalogRoutes } from "./modules/catalog/catalog.routes.js";
 import { registerUserRoutes } from "./modules/user/user.routes.js";
@@ -41,6 +43,11 @@ export interface SecurityDeps {
   auth?: AuthModuleDeps["config"];
   /** Ajustes del modulo `catalog` (cuota de barrios, rate limits, umbrales de busqueda). */
   catalog?: Partial<CatalogConfig>;
+  /**
+   * Registro de referencias a `Neighborhood` que reasigna la fusion de barrios (M2-05). Por defecto, uno
+   * vacio creado al registrar las rutas; los modulos que referencien barrios (M3) registran su tabla ahi.
+   */
+  catalogReferences?: CatalogReferenceRegistry;
   /** Vida de las invitaciones (dias). */
   invitationTtlDays?: number;
   /**
@@ -125,6 +132,12 @@ export function registerModuleRoutes(
     clock: deps.clock,
     limiter: rateLimiter,
     ...(security.catalog ? { config: security.catalog } : {}),
+  });
+  registerCatalogAdminRoutes(registry, {
+    sequelize: security.sequelize,
+    clock: deps.clock,
+    ...(security.catalog ? { config: security.catalog } : {}),
+    ...(security.catalogReferences ? { references: security.catalogReferences } : {}),
   });
   return { observability: auth.observability };
 }

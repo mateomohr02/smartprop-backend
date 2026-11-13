@@ -35,10 +35,18 @@ export interface PanelCase {
 /** Ruta de superadmin: opera entre tenants, pero nunca debe devolver ni tocar datos personales ni de usuarios. */
 export interface AdminCase {
   kind: "admin";
-  params?: (world: IsolationWorld) => Record<string, string>;
+  /** Valores de los `:param` de la ruta. Puede sembrar datos antes (p. ej. barrios pendientes de A y de B). */
+  params?: (world: IsolationWorld) => Record<string, string> | Promise<Record<string, string>>;
   body?: unknown;
   query?: Record<string, string>;
   ownStatus?: readonly number[];
+  /** Textos que la respuesta del superadmin DEBE contener (prueba que la llamada de control no es vacua). */
+  expectMarkers?: (world: IsolationWorld) => string[];
+  /**
+   * Textos que la respuesta NO puede contener, ademas de los datos de usuarios y tokens (siempre se
+   * buscan): p. ej. el id, el email o la razon social de un tenant. El slug del creador SI puede salir.
+   */
+  forbidMarkers?: (world: IsolationWorld) => string[];
   /** Tablas que esta ruta SI puede modificar en un tenant (por defecto ninguna de usuarios ni tokens). */
   mayChange?: readonly string[];
 }

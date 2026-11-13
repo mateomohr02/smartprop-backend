@@ -80,9 +80,13 @@ describe("migracion 011 · titular unico, paso TOTP y marca de 2FA de la sesion 
 
   it("`down` quita columnas e indice; `up` los restaura y marca las sesiones de superadmin existentes", async () => {
     const api = createMigrator(sequelize);
-    // La 013 (catalogos) va encima de la 011: se revierte primero.
-    const reverted = await api.down({ step: 2 });
-    expect(reverted.map((m) => m.name)).toEqual(["013-catalog", "011-auth-hardening"]);
+    // La 014 y la 013 (catalogos) van encima de la 011: se revierten primero.
+    const reverted = await api.down({ step: 3 });
+    expect(reverted.map((m) => m.name)).toEqual([
+      "014-catalog-alias-names",
+      "013-catalog",
+      "011-auth-hardening",
+    ]);
     expect(await columns()).toEqual([]);
     expect(await ownerIndex()).toEqual([]);
     // Sin el indice, la base admite dos titulares (lo que la 011 corrige).
@@ -116,7 +120,11 @@ describe("migracion 011 · titular unico, paso TOTP y marca de 2FA de la sesion 
     // ...se corrige el dato y vuelve a subir.
     await migrator.query(`DELETE FROM "User" WHERE "emailNorm" = 'b-owner-dup@example.com'`);
     const applied = await api.up();
-    expect(applied.map((m) => m.name)).toEqual(["011-auth-hardening", "013-catalog"]);
+    expect(applied.map((m) => m.name)).toEqual([
+      "011-auth-hardening",
+      "013-catalog",
+      "014-catalog-alias-names",
+    ]);
     expect(await columns()).toEqual(["RefreshToken.mfaVerifiedAt", "User.totpLastStep"]);
     expect(await ownerIndex()).toHaveLength(1);
 

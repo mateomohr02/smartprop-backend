@@ -399,7 +399,7 @@ export async function runAdminCase(
   const key = routeKey(route);
   await authChecks(world, app, route, out);
 
-  const values = { ...randomIds(route), ...(entry.params?.(world) ?? {}) };
+  const values = { ...randomIds(route), ...((await entry.params?.(world)) ?? {}) };
   const bodyText = entry.body === undefined ? undefined : JSON.stringify(entry.body);
   const sendBody = BODY_METHODS.includes(route.method) ? (bodyText ?? "{}") : undefined;
   const before = {
@@ -419,7 +419,17 @@ export async function runAdminCase(
   if (!accepted.includes(reply.status)) {
     out.push(`${key} [superadmin]: respondio ${reply.status}, se esperaba ${fmt(accepted)}`);
   }
-  scan(`${key} [superadmin]`, reply.text, userDataMarkers(world), out);
+  scan(
+    `${key} [superadmin]`,
+    reply.text,
+    [...userDataMarkers(world), ...(entry.forbidMarkers?.(world) ?? [])],
+    out,
+  );
+  for (const marker of entry.expectMarkers?.(world) ?? []) {
+    if (!reply.text.includes(marker)) {
+      out.push(`${key} [superadmin]: la respuesta no contiene ${marker}; el control es vacuo`);
+    }
+  }
   const allowed = new Set(entry.mayChange ?? []);
   for (const tenant of ["a", "b"] as const) {
     const after = await snapshotTenant(world.migrator, world.seed[tenant].id);
