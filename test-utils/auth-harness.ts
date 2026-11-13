@@ -124,12 +124,31 @@ export async function startAuthHarness(
     media?: Partial<MediaConfig>;
     /** Reemplaza el almacen de medios que usa la API (por defecto, el falso en memoria). `mediaStorage` sigue siendo el falso. */
     storage?: MediaStorage;
+    /** Pool de la API (por defecto 3: chico a proposito, para que las pruebas de concurrencia lo superen). */
+    poolMax?: number;
+    /** Espera maxima por una conexion del pool (ms). */
+    acquireMs?: number;
+    /** Tamano del pool APARTE del rate limit (por defecto 2). */
+    rateLimitPoolMax?: number;
+    /**
+     * SOLO para el control negativo de M3-08: el limitador comparte el pool de las transacciones, como antes del
+     * arreglo (con N requests en vuelo = pool, espera circular). Por defecto el pool es aparte, como en `server.ts`.
+     */
+    sharedRateLimitPool?: boolean;
   } = {},
 ): Promise<AuthHarness> {
   const pg = await startPostgres();
   const migrator = await pg.connect("migrator");
-  const sequelize = connectSequelize(pg.appUri);
+  const poolOptions = {
+    ...(options.poolMax !== undefined ? { poolMax: options.poolMax } : {}),
+    ...(options.acquireMs !== undefined ? { acquireMs: options.acquireMs } : {}),
+  };
+  const sequelize = connectSequelize(pg.appUri, poolOptions);
   initModels(sequelize);
+  // Igual que `server.ts`: los contadores del rate limit usan un pool aparte (M3-08).
+  const rateLimitSequelize = options.sharedRateLimitPool
+    ? sequelize
+    : connectSequelize(pg.appUri, { ...poolOptions, poolMax: options.rateLimitPoolMax ?? 2 });
 
   const clock = new FakeClock("2026-11-11T12:00:00Z");
   const jwtSecret = randomBytes(48).toString("base64");
@@ -141,7 +160,7 @@ export async function startAuthHarness(
     ttlSeconds: 900,
     clock,
   });
-  const limiter = createRateLimiter({ sequelize, salt, clock });
+  const limiter = createRateLimiter({ sequelize: rateLimitSequelize, salt, clock });
   const mediaStorage = new FakeMediaStorage();
   const config: Partial<AuthConfig> = {
     bcryptCost: TEST_BCRYPT_COST,
@@ -253,6 +272,7 @@ export async function startAuthHarness(
   };
   harness.close = async () => {
     await sequelize.close();
+    if (rateLimitSequelize !== sequelize) await rateLimitSequelize.close();
     await migrator.end();
     await pg.stop();
   };

@@ -38,13 +38,25 @@ function main(): void {
   }
 
   // Conexion del rol `app` (RLS activo). Los modelos instalan el guard del ORM.
-  const sequelize = createSequelize(env.DATABASE_URL);
+  const sequelize = createSequelize(env.DATABASE_URL, {
+    poolMax: env.DB_POOL_MAX,
+    acquireMs: env.DB_POOL_ACQUIRE_MS,
+  });
   initModels(sequelize);
+  // Pool APARTE para los contadores del rate limit (M3-08). Cada request autenticado retiene una conexion del
+  // pool principal durante toda su transaccion; si el limitador pidiera otra al MISMO pool, con N requests
+  // en vuelo (N = tamano del pool) todos retendrian una y esperarian otra: espera circular hasta el timeout.
+  // Con pool propio el limitador nunca espera algo que retenga un request, asi que no hay ciclo posible,
+  // consulte quien consulte (middleware o servicio). Solo consultas SQL crudas: no necesita los modelos.
+  const rateLimitSequelize = createSequelize(env.DATABASE_URL, {
+    poolMax: env.DB_RATE_LIMIT_POOL_MAX,
+    acquireMs: env.DB_POOL_ACQUIRE_MS,
+  });
 
   // Sin sal configurada (solo desarrollo; en produccion `loadEnv` la exige) los contadores del rate
   // limit usan una sal efimera: no sobreviven al reinicio, lo cual es aceptable fuera de produccion.
   const salt = env.RATE_LIMIT_HASH_SALT ?? randomBytes(32).toString("hex");
-  const rateLimiter = createRateLimiter({ sequelize, salt, clock });
+  const rateLimiter = createRateLimiter({ sequelize: rateLimitSequelize, salt, clock });
   const errorLog = createErrorLogService({
     sequelize,
     logger,
@@ -122,7 +134,7 @@ function main(): void {
     });
     const shutdown = (): void => {
       server.close(() => {
-        sequelize.close().then(
+        Promise.all([sequelize.close(), rateLimitSequelize.close()]).then(
           () => process.exit(0),
           () => process.exit(1),
         );
