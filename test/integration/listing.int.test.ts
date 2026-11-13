@@ -642,7 +642,11 @@ describe("modulo listing: /listings (D12, D10, D15)", () => {
       expect(await w.q(`SELECT * FROM "Listing" WHERE "id" = $1`, [h.seed.b.listingId])).toEqual(
         before,
       );
-      const own = await w.put("ownerA", `/api/v1/listings/${h.seed.a.listingId}`, {
+      // Una publicada propia y VALIDA (editar una publicada corre validatePublishable: la sembrada no lo cumple).
+      const { listingId, propertyId } = await w.publishableListing("ownerA");
+      h.clock.advance(1000);
+      await w.post("ownerA", `/api/v1/listings/${listingId}/transition`, { to: "published" });
+      const own = await w.put("ownerA", `/api/v1/listings/${listingId}`, {
         ...base,
         status: "closed",
         id: UUID_NOT_FOUND,
@@ -650,12 +654,12 @@ describe("modulo listing: /listings (D12, D10, D15)", () => {
         propertyId: h.seed.b.propertyId,
         operation: "rent",
       });
-      expect(own.status).toBe(200);
+      expect(own.status, own.text).toBe(200);
       expect(parse(own)).toMatchObject({
-        id: h.seed.a.listingId,
+        id: listingId,
         status: "published",
         operation: "sale",
-        propertyId: h.seed.a.propertyId,
+        propertyId,
       });
     });
 
