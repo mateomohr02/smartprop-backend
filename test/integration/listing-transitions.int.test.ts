@@ -459,10 +459,11 @@ describe("L02: transiciones de una publicacion", () => {
       expect(results.every((r) => r.status < 500)).toBe(true);
       const final = (await state(id)).status;
       expect(["closed", "published"]).toContain(final);
-      // La base nunca vio una transicion invalida: closed es final, asi que si cerro, no hay `published` posterior.
+      // Si cerro, closed es final: ninguna fila sale de `closed` (el orden por fecha empata con el reloj de
+      // prueba, asi que se mira el origen de cada fila y no su posicion).
       const rows = await history(id);
-      const closedAt = rows.findIndex((r) => r.toStatus === "closed");
-      if (closedAt >= 0) expect(rows.slice(closedAt + 1)).toEqual([]);
+      expect(rows.filter((r) => r.fromStatus === "closed")).toEqual([]);
+      expect(rows.some((r) => r.toStatus === "closed")).toBe(final === "closed");
     });
   });
 });
