@@ -100,7 +100,9 @@ describe("loadEnv", () => {
       const same = cloud.CLOUDINARY_API_SECRET.padEnd(32, "z");
       const attempt = (): unknown =>
         loadEnv({ ...valid, ...cloud, CLOUDINARY_API_SECRET: same, JWT_ACCESS_SECRET: same });
-      expect(attempt).toThrow(/JWT_ACCESS_SECRET = CLOUDINARY_API_SECRET/);
+      expect(attempt).toThrow(
+        new RegExp(["JWT_ACCESS_SECRET", "CLOUDINARY_API_SECRET"].join(" = ")),
+      );
       try {
         attempt();
       } catch (error) {

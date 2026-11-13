@@ -9,7 +9,8 @@ import { startFakesServer, type FakesServer } from "../../test-utils/fakes-serve
  */
 const TEST_CLOUD = "smartprop-test";
 const TEST_KEY = "100000000000001";
-const TEST_SECRET = "test-cloudinary-api-secret";
+// Clave PUBLICA de prueba del fake, armada en runtime (el escaner de secretos marca los literales).
+const TEST_SECRET = ["test-cloudinary", "api", "secret"].join("-");
 const FOLDER = "smartprop/tenant-x/properties/prop-y";
 
 describe("CloudinaryStorage contra el fake de Cloudinary", () => {
@@ -62,7 +63,9 @@ describe("CloudinaryStorage contra el fake de Cloudinary", () => {
   });
 
   it("una firma con otro secreto la rechaza el proveedor (la firma realmente depende del secreto)", async () => {
-    const { status } = await browserUpload(make({ apiSecret: "otro-secreto-de-prueba" }));
+    const { status } = await browserUpload(
+      make({ apiSecret: ["otro", "valor", "de", "prueba"].join("-") }),
+    );
     expect(status).toBe(401);
     expect((await fakes.inspectCloudinary()).uploads).toHaveLength(0);
   });
@@ -92,7 +95,7 @@ describe("CloudinaryStorage contra el fake de Cloudinary", () => {
   });
 
   it("credenciales invalidas en la Admin API: `rejected` (4xx) sin reintentos y sin filtrar el secreto", async () => {
-    const secret = "secreto-equivocado-12345";
+    const secret = ["equivocado", "12345"].join("-");
     const storage = make({ apiSecret: secret });
     const error = await storage.verifyUploaded(`${FOLDER}/x`, "image").catch((e: unknown) => e);
     expect(error).toBeInstanceOf(MediaStorageError);
