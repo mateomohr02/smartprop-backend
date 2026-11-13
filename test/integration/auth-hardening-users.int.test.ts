@@ -79,10 +79,38 @@ describe("titularidad unica y transferencia (M3, B11)", () => {
     const adminId = await addUser(h.seed.a.id, "admin-extra@example.com", "admin");
     const owner = await signIn(h.passwords.ownerA);
     const password = h.passwords.ownerA.password;
-    const results = await Promise.all([
-      transfer(owner, h.seed.a.agentId, password),
-      transfer(owner, adminId, password),
-    ]);
+    // Interleaving DETERMINISTA: sin esto, que la segunda transferencia llegue antes o despues del commit de la
+    // primera depende de la carga de la maquina (despues del commit el servicio ve que el actor ya no es titular
+    // y responde 404, tambien correcto, pero no es lo que esta prueba quiere ejercitar). Se retiene el bloqueo de
+    // fila del titular desde otra conexion, se disparan las dos transferencias y se espera (por condicion) a que
+    // AMBAS esten bloqueadas en `FOR UPDATE` (la primera espera la transaccion y la segunda, la fila: `transactionid` y
+    // `tuple` en `pg_locks`, que cualquier rol puede leer a diferencia de `pg_stat_activity`); recien entonces se libera: la segunda debe ver el rol ya cambiado.
+    await h.migrator.query("BEGIN");
+    let pending: Promise<request.Response[]> | undefined;
+    try {
+      await h.migrator.query(`SELECT 1 FROM "User" WHERE "id" = $1 FOR UPDATE`, [h.seed.a.ownerId]);
+      pending = Promise.all([
+        transfer(owner, h.seed.a.agentId, password),
+        transfer(owner, adminId, password),
+      ]);
+      await expect
+        .poll(
+          async () =>
+            Number(
+              (
+                await q(
+                  `SELECT count(DISTINCT pid)::int AS n FROM pg_locks
+                   WHERE NOT granted AND locktype IN ('transactionid', 'tuple')`,
+                )
+              )[0].n,
+            ),
+          { timeout: 30_000 },
+        )
+        .toBe(2);
+    } finally {
+      await h.migrator.query("COMMIT");
+    }
+    const results = await pending!;
     expect(results.map((res) => res.status).sort()).toEqual([200, 409]);
     fail(
       results.find((res) => res.status === 409)!,

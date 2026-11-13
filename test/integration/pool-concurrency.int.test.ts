@@ -81,11 +81,38 @@ describe("pool de conexiones: rafagas de escritura concurrentes mayores al pool 
     expect(mixed.every((res) => res.status === 201)).toBe(true);
 
     // El limite por usuario (120/min por defecto) se sigue aplicando con ventana deslizante: se agota y corta.
-    const flood = await Promise.all(
-      Array.from({ length: 130 }, () => w.post("agentA", "/api/v1/properties", w.propertyBody())),
-    );
+    // La rafaga va en olas de BURST requests (4 veces el pool, como el resto del archivo) y NO las 130 de golpe:
+    // el limite por usuario se consume DESPUES de autenticar, o sea con una conexion del pool principal, y 130
+    // requests a la vez contra un pool de 3 con `acquireMs` de 4 s dependen de la velocidad de la maquina (bajo
+    // carga una parte vence por timeout de adquisicion con 500 antes de llegar al limitador y el contador nunca
+    // pasa de 120). Con olas, el total sigue siendo 130 > 120 y la prueba no depende del reloj de pared.
+    const flood: request.Response[] = [];
+    for (let sent = 0; sent < 130; sent += BURST) {
+      flood.push(
+        ...(await Promise.all(
+          Array.from({ length: Math.min(BURST, 130 - sent) }, () =>
+            w.post("agentA", "/api/v1/properties", w.propertyBody()),
+          ),
+        )),
+      );
+    }
     const limited = flood.filter((res) => res.status === 429);
-    expect(limited.length).toBeGreaterThan(0);
+    const histogram: Record<string, number> = {};
+    for (const res of flood)
+      histogram[String(res.status)] = (histogram[String(res.status)] ?? 0) + 1;
+    // Diagnostico: si hubo 5xx, el motivo guardado en ErrorLog (solo tipo y mensaje, sin datos personales).
+    const failures =
+      limited.length === 0
+        ? (
+            await h.migrator.query<{ errorType: string; message: string; n: string }>(
+              `SELECT "errorType", left("message", 160) AS message, count(*)::text AS n FROM "ErrorLog" GROUP BY 1, 2`,
+            )
+          ).rows
+        : [];
+    expect(
+      limited.length,
+      `estados de la rafaga: ${JSON.stringify(histogram)}; ErrorLog: ${JSON.stringify(failures)}`,
+    ).toBeGreaterThan(0);
     expect(flood.every((res) => res.status === 201 || res.status === 429)).toBe(true);
     for (const res of limited) {
       expect(Number(res.headers["retry-after"])).toBeGreaterThanOrEqual(1);
