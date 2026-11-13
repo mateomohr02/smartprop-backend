@@ -411,19 +411,11 @@ describe("migracion 013 · catalogos globales (Postgres real)", () => {
     });
 
     // Migracion 014: un alias aprobado puede compartir el nombre de su destino; nunca de otro barrio distinto.
-    it("014 · un alias puede llamarse igual que su destino; dos alias con ese nombre al mismo destino chocan; el unico de aprobados sigue valiendo para los no alias", async () => {
+    it("014 · un alias puede llamarse igual que su destino y varios alias con ese nombre pueden apuntar al mismo destino; el unico de aprobados sigue valiendo para los no alias", async () => {
       const target = (await neighborhood("centro-014", "Centro 014", "approved", null)).rows[0]!.id;
       await neighborhood("centro-014-alias", "CENTRO 014", "approved", null, { alias: target });
+      await neighborhood("centro-014-alias-2", "centro 014", "approved", null, { alias: target });
       await neighborhood("dup-014", "Dup 014", "approved", null);
-      expect(
-        (
-          await failure(
-            `INSERT INTO "Neighborhood" ("localityId","slug","name","reviewStatus","aliasOfId")
-           VALUES ($1,'centro-014-alias-2','Centro 014','approved',$2)`,
-            [locality, target],
-          )
-        )?.constraint,
-      ).toBe("Neighborhood_alias_name_key");
       expect(
         (
           await failure(
@@ -511,7 +503,6 @@ describe("migracion 013 · catalogos globales (Postgres real)", () => {
         "Neighborhood_aliasOfId_idx",
         "Neighborhood_createdByTenantId_idx",
         "Neighborhood_approved_name_key",
-        "Neighborhood_alias_name_key",
         "Neighborhood_pending_name_key",
       ]) {
         expect(names).toContain(expected);
@@ -544,7 +535,6 @@ describe("migracion 013 · catalogos globales (Postgres real)", () => {
         )
       ).rows;
     const reverted_ = await indexes();
-    expect(reverted_.map((r) => r.indexname)).not.toContain("Neighborhood_alias_name_key");
     expect(
       reverted_.find((r) => r.indexname === "Neighborhood_approved_name_key")?.indexdef,
     ).not.toMatch(/aliasOfId/);
@@ -556,7 +546,6 @@ describe("migracion 013 · catalogos globales (Postgres real)", () => {
     const applied = await api.up();
     expect(applied.map((m) => m.name)).toEqual(["014-catalog-alias-names"]);
     const restored = await indexes();
-    expect(restored.map((r) => r.indexname)).toContain("Neighborhood_alias_name_key");
     expect(
       restored.find((r) => r.indexname === "Neighborhood_approved_name_key")?.indexdef,
     ).toMatch(/aliasOfId/);

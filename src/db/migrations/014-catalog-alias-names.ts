@@ -9,14 +9,15 @@ import type { Migration } from "../sql.js";
  *
  * Cambios:
  * 1. `Neighborhood_approved_name_key` pasa a ser unico solo entre los aprobados NO alias.
- * 2. Nuevo unico `Neighborhood_alias_name_key` (localityId, nameNorm, aliasOfId) para los alias aprobados: un
- *    alias no se repite hacia el mismo destino.
- * 3. Control de ambiguedad (trigger `neighborhood_validate_name_ambiguity`): dentro de una localidad, todos
+ * 2. Control de ambiguedad (trigger `neighborhood_validate_name_ambiguity`): dentro de una localidad, todos
  *    los aprobados que comparten un `nameNorm` resuelven al MISMO barrio final. Es decir,
  *    - un alias que comparte `nameNorm` con un aprobado debe apuntar a ese aprobado (o al destino de otro alias
  *      con ese nombre);
  *    - un aprobado no alias no puede estrenar un `nameNorm` que ya usa un alias que apunta a otro destino.
  *    Asi la busqueda por un nombre nunca devuelve dos destinos distintos.
+ * No hay unico sobre los alias: varias inmobiliarias pueden proponer el mismo nombre y los pendientes deben
+ * poder fusionarse todos en el mismo aprobado (varios alias con el mismo nombre hacia el mismo destino). Eso no
+ * es ambiguo: el trigger garantiza un solo destino por nombre y el buscador deduplica por destino.
  * El trigger usa `catalog_norm(NEW.name)` y no `NEW."nameNorm"`: la columna generada todavia no esta calculada en un
  * BEFORE trigger. No es SECURITY DEFINER: corre con los permisos (y bajo la RLS) de quien escribe (solo el
  * superadmin o `migrator` escriben aprobados).
@@ -32,9 +33,6 @@ export const migration: Migration = {
       CREATE UNIQUE INDEX "Neighborhood_approved_name_key"
         ON "Neighborhood" ("localityId", "nameNorm")
         WHERE "reviewStatus" = 'approved' AND "aliasOfId" IS NULL;
-      CREATE UNIQUE INDEX "Neighborhood_alias_name_key"
-        ON "Neighborhood" ("localityId", "nameNorm", "aliasOfId")
-        WHERE "reviewStatus" = 'approved' AND "aliasOfId" IS NOT NULL;
 
       CREATE FUNCTION neighborhood_validate_name_ambiguity() RETURNS trigger
         LANGUAGE plpgsql
@@ -75,7 +73,6 @@ export const migration: Migration = {
     await run(`
       DROP TRIGGER IF EXISTS neighborhood_validate_name_ambiguity ON "Neighborhood";
       DROP FUNCTION IF EXISTS neighborhood_validate_name_ambiguity();
-      DROP INDEX IF EXISTS "Neighborhood_alias_name_key";
       DROP INDEX IF EXISTS "Neighborhood_approved_name_key";
       CREATE UNIQUE INDEX "Neighborhood_approved_name_key"
         ON "Neighborhood" ("localityId", "nameNorm") WHERE "reviewStatus" = 'approved';

@@ -1237,6 +1237,70 @@ describe("modulo catalog · backoffice: reviews, approve, correct y merge (D9, D
       );
     });
 
+    it("tres tenants proponen 'Centro': se aprueba uno y los otros dos se fusionan como alias al MISMO destino (sin 409); buscar 'centro' devuelve UN resultado", async () => {
+      const tenantC = await createTenantC();
+      const centroA = await seedNeighborhood({
+        localityId: localityA,
+        name: "Centro",
+        slug: "centro",
+        tenant: "a",
+        createdAt: "2026-11-01T10:00:00Z",
+      });
+      const centroB = await seedNeighborhood({
+        localityId: localityA,
+        name: "CENTRO",
+        slug: "centro",
+        tenant: "b",
+        createdAt: "2026-11-02T10:00:00Z",
+      });
+      const centroC = (
+        await q(
+          `INSERT INTO "Neighborhood" ("localityId","slug","name","reviewStatus","createdByTenantId","createdAt")
+           VALUES ($1,'centro','Céntro','pending_review',$2,'2026-11-03T10:00:00Z') RETURNING "id"`,
+          [localityA, tenantC],
+        )
+      )[0]!.id as string;
+      expect((await admin.approve(centroA)).status).toBe(200);
+      for (const source of [centroB, centroC]) {
+        const res = await admin.merge(source, { targetId: centroA });
+        expect(res.status).toBe(200);
+        expect(MergeEnvelope.parse(res.body).data).toMatchObject({
+          targetId: centroA,
+          aliasId: source,
+        });
+      }
+      expect(await row(centroB)).toMatchObject({ aliasOfId: centroA, slug: "centro-2" });
+      expect(await row(centroC)).toMatchObject({ aliasOfId: centroA, slug: "centro-3" });
+      expect(ListEnvelope.parse((await admin.list()).body).data!.total).toBe(0);
+
+      for (const credential of [h.passwords.ownerA, h.passwords.ownerB]) {
+        const res = await request(app)
+          .get("/api/v1/catalog/locations")
+          .query({ q: "centro", kind: "neighborhood" })
+          .set(as(await signIn(credential)));
+        const hits = SearchEnvelope.parse(res.body).data!;
+        expect(hits.map((r) => r.id)).toEqual([centroA]);
+      }
+      // Un alias con el mismo nombre hacia OTRO destino sigue rechazado por el trigger de ambiguedad.
+      const other = await seedNeighborhood({
+        localityId: localityA,
+        name: "Otro Destino",
+        slug: "otro-destino",
+        status: "approved",
+      });
+      const failure = await h.migrator
+        .query(
+          `INSERT INTO "Neighborhood" ("localityId","slug","name","reviewStatus","aliasOfId")
+           VALUES ($1,'centro-otro','Centro','approved',$2)`,
+          [localityA, other],
+        )
+        .then(
+          () => null,
+          (error: { constraint?: string }) => error,
+        );
+      expect(failure?.constraint).toBe("Neighborhood_name_ambiguity_check");
+    });
+
     it("ambiguedad: no se fusiona en un destino si otro aprobado con el mismo nombre normalizado apunta a OTRO barrio (409 MERGE_CONFLICT)", async () => {
       const x = await seedNeighborhood({
         localityId: localityA,
@@ -1267,12 +1331,8 @@ describe("modulo catalog · backoffice: reviews, approve, correct y merge (D9, D
       expect(res.status).toBe(409);
       expect(errorCode(res)).toBe("MERGE_CONFLICT");
       expect((await row(source)).aliasOfId).toBeNull();
-      // Hacia el mismo destino del alias existente tampoco: dos alias con el mismo nombre al mismo destino
-      // chocan con `Neighborhood_alias_name_key`; se responde 409 (no 500) y el pendiente no cambia.
-      const dup = await admin.merge(source, { targetId: x });
-      expect(dup.status).toBe(409);
-      expect(errorCode(dup)).toBe("MERGE_CONFLICT");
-      expect((await row(source)).aliasOfId).toBeNull();
+      // Hacia el mismo destino del alias existente SI: varios alias con el mismo nombre al mismo destino no son ambiguos.
+      expect((await admin.merge(source, { targetId: x })).status).toBe(200);
     });
 
     it("approve y correct no crean un no-alias con un nombre que ya usa un alias de otro destino (409 MERGE_CONFLICT)", async () => {

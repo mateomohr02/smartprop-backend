@@ -46,8 +46,7 @@ El superadmin **nunca** lee contactos, leads ni usuarios (D20): de cada tenant s
   **Nombres (migración 014, corrección de D9):** un alias puede llamarse igual que su destino (el caso típico: dos
   inmobiliarias proponen «Centro»; se aprueba una y la otra se fusiona en ella). Todos los aprobados de una
   localidad con un mismo nombre normalizado resuelven al mismo barrio final (trigger
-  `neighborhood_validate_name_ambiguity`); si no, `409 MERGE_CONFLICT`. Dos alias con el mismo nombre hacia el mismo
-  destino chocan con `Neighborhood_alias_name_key` (también `409`). El buscador deduplica por destino. Las referencias se reasignan **en la misma transacción** (ver abajo): si una falla, no
+  `neighborhood_validate_name_ambiguity`); si no, `409 MERGE_CONFLICT`. Varios alias con el mismo nombre hacia el mismo destino son válidos (tres inmobiliarias pueden proponer «Centro» y los tres pendientes se fusionan en el mismo aprobado). El buscador deduplica por destino. Las referencias se reasignan **en la misma transacción** (ver abajo): si una falla, no
   queda alias a medias.
 - **Idempotencia y carreras.** Cada escritura toma `pg_advisory_xact_lock` de la localidad y relee el barrio con
   `FOR UPDATE`; un barrio que ya no es pendiente (aprobado, alias, resuelto por otro superadmin) responde

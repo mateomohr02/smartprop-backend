@@ -238,12 +238,6 @@ export function createCatalogAdminService({
           "Otro barrio aprobado con el mismo nombre apunta a un destino distinto: la fusion dejaria la busqueda ambigua.",
         );
       }
-      // Un mismo destino no admite dos alias con el mismo nombre normalizado (`Neighborhood_alias_name_key`).
-      if (sameName.some((other) => other.id !== target.id && other.resolvesTo === target.id)) {
-        throw mergeConflict(
-          "Ya existe un alias con ese nombre hacia el mismo destino: el pendiente es un duplicado de un alias.",
-        );
-      }
       // El alias comparte el unico de slugs aprobados: conserva el suyo solo si esta libre.
       const slug = await freeSlug(source, source.name, source.slug, null);
       const alias = await repository.markAlias(source.id, target.id, slug, clock.now());
