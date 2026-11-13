@@ -183,6 +183,11 @@ export interface CronCase {
   prepare?: (world: IsolationWorld) => Promise<void>;
   /** Comprobaciones extra tras la corrida (lo que la foto de la base no ve, p. ej. el proveedor de medios). */
   verify?: (world: IsolationWorld) => Promise<void> | void;
+  /**
+   * Comprobaciones tras una pasada sobre TODOS los tenants (A y B): cada uno se proceso bajo SU contexto (M3-07).
+   * Detecta un cron que, al recorrer varios tenants, usa el contexto de uno solo o se salta a otro.
+   */
+  verifyAll?: (world: IsolationWorld) => Promise<void> | void;
 }
 
 /**
@@ -264,6 +269,19 @@ export const CRON_CASES: Record<string, CronCase> = {
       expect(byTenant[world.seed.a.id], "A se reasigno al destino").toBe(false);
       expect(byTenant[world.seed.b.id], "B sigue en el alias").toBe(true);
     },
+    async verifyAll(world) {
+      const { rows } = await world.migrator.query<{ tenantId: string; alias: boolean }>(
+        `SELECT p."tenantId", (n."aliasOfId" IS NOT NULL) AS alias
+         FROM "Property" p JOIN "Neighborhood" n ON n."id" = p."neighborhoodId"
+         WHERE p."id" = ANY($1::uuid[])`,
+        [[world.seed.a.propertyId, world.seed.b.propertyId]],
+      );
+      const byTenant = Object.fromEntries(rows.map((r) => [r.tenantId, r.alias]));
+      expect(byTenant[world.seed.a.id], "A se reasigno al destino").toBe(false);
+      expect(byTenant[world.seed.b.id], "B tambien: cada tenant se procesa en SU transaccion").toBe(
+        false,
+      );
+    },
   },
   "media-orphans": {
     description:
@@ -281,8 +299,22 @@ export const CRON_CASES: Record<string, CronCase> = {
       return Promise.resolve();
     },
     async run(world, clock, tenantIds) {
+      // Un proveedor que IGNORA el prefijo pedido y devuelve archivos de todos los tenants: la segunda defensa
+      // del barrido (solo ids `smartprop/<tenant>/properties/<inmueble>/<archivo>` del tenant en proceso) debe
+      // impedir que se destruya algo ajeno aunque el proveedor falle (M3-07).
+      const real = world.harness.mediaStorage;
+      const ignoresPrefix = new Proxy(real, {
+        get(target, property) {
+          if (property === "listResources") {
+            return (_prefix: string, type: "image" | "video", cursor?: string) =>
+              target.listResources("", type, cursor);
+          }
+          const value: unknown = Reflect.get(target, property, target);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
       const summary = await sweepMediaOrphans(
-        { sequelize: world.sequelize, storage: world.harness.mediaStorage, graceMs: 86_400_000 },
+        { sequelize: world.sequelize, storage: ignoresPrefix, graceMs: 86_400_000 },
         clock,
         { tenantIds },
       );
@@ -294,6 +326,17 @@ export const CRON_CASES: Record<string, CronCase> = {
         `smartprop/${tenant.id}/properties/${tenant.propertyId}/huerfana_iso`;
       expect(storage.hasResource(id(world.seed.a))).toBe(false);
       expect(storage.hasResource(id(world.seed.b))).toBe(true);
+    },
+    verifyAll(world) {
+      const storage = world.harness.mediaStorage;
+      for (const tenant of [world.seed.a, world.seed.b]) {
+        expect(
+          storage.hasResource(
+            `smartprop/${tenant.id}/properties/${tenant.propertyId}/huerfana_iso`,
+          ),
+          "cada tenant se barre con SU carpeta",
+        ).toBe(false);
+      }
     },
   },
 };

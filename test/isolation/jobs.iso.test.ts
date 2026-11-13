@@ -264,5 +264,17 @@ describe("aislamiento · crons registrados (SEC-09)", () => {
       );
       await cronCase!.verify?.(world);
     });
+
+    it(`SEC-12 · cron '${name}': una pasada sobre TODOS los tenants procesa a cada uno en SU transaccion (ninguno queda sin procesar ni cruzado)`, async () => {
+      const cronCase = CRON_CASES[name];
+      expect(cronCase, `Cron '${name}' sin caso`).toBeDefined();
+      await cronCase!.prepare?.(world);
+      expect(
+        cronCase!.verifyAll,
+        `Cron '${name}' SIN verifyAll: agregue la comprobacion de la pasada sobre todos los tenants en test/isolation/cases/job-cases.ts`,
+      ).toBeDefined();
+      await cronCase!.run(world, new FakeClock(START), [world.seed.a.id, world.seed.b.id]);
+      await cronCase!.verifyAll!(world);
+    });
   }
 });
