@@ -526,8 +526,9 @@ describe("migracion 013 · catalogos globales (Postgres real)", () => {
          (SELECT t."nameNorm" FROM "Neighborhood" t WHERE t."aliasOfId" IS NULL)`,
     );
     const api = createMigrator(sequelize);
-    const reverted = await api.down({ step: 1 });
-    expect(reverted.map((m) => m.name)).toEqual(["014-catalog-alias-names"]);
+    // La 015 (inventario) va encima de la 014: se revierte primero.
+    const reverted = await api.down({ step: 2 });
+    expect(reverted.map((m) => m.name)).toEqual(["015-inventory", "014-catalog-alias-names"]);
     const indexes = async () =>
       (
         await migrator.query<{ indexname: string; indexdef: string }>(
@@ -544,7 +545,7 @@ describe("migracion 013 · catalogos globales (Postgres real)", () => {
       ),
     ).toBe(0);
     const applied = await api.up();
-    expect(applied.map((m) => m.name)).toEqual(["014-catalog-alias-names"]);
+    expect(applied.map((m) => m.name)).toEqual(["014-catalog-alias-names", "015-inventory"]);
     const restored = await indexes();
     expect(
       restored.find((r) => r.indexname === "Neighborhood_approved_name_key")?.indexdef,
@@ -553,8 +554,12 @@ describe("migracion 013 · catalogos globales (Postgres real)", () => {
 
   it("down quita las tablas y las funciones; up las restaura", async () => {
     const api = createMigrator(sequelize);
-    const reverted = await api.down({ step: 2 });
-    expect(reverted.map((m) => m.name)).toEqual(["014-catalog-alias-names", "013-catalog"]);
+    const reverted = await api.down({ step: 3 });
+    expect(reverted.map((m) => m.name)).toEqual([
+      "015-inventory",
+      "014-catalog-alias-names",
+      "013-catalog",
+    ]);
     expect(await tables()).toEqual([]);
     expect(
       await scalar<number>(
@@ -562,7 +567,11 @@ describe("migracion 013 · catalogos globales (Postgres real)", () => {
       ),
     ).toBe(0);
     const applied = await api.up();
-    expect(applied.map((m) => m.name)).toEqual(["013-catalog", "014-catalog-alias-names"]);
+    expect(applied.map((m) => m.name)).toEqual([
+      "013-catalog",
+      "014-catalog-alias-names",
+      "015-inventory",
+    ]);
     expect(await tables()).toEqual(CATALOG_TABLES);
   });
 });

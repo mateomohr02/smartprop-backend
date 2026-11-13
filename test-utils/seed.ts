@@ -17,11 +17,27 @@ export interface SeededTenant {
   errorLogId: string;
   outboxId: string;
   siteKey: string;
+  /** Inventario sembrado (M3-02): una propiedad con sus hijos y una publicacion publicada con su historial. */
+  propertyId: string;
+  mediaId: string;
+  roomId: string;
+  listingId: string;
+  translationId: string;
+  translationSlug: string;
+  historyId: string;
+}
+
+/** Filas de los catalogos globales que usa el inventario sembrado (compartidas por A y B). */
+export interface SeededCatalog {
+  propertyTypeId: string;
+  amenityId: string;
+  roomTypeId: string;
 }
 
 export interface SeedResult {
   a: SeededTenant;
   b: SeededTenant;
+  catalog: SeededCatalog;
   superadminId: string;
   superadminEmail: string;
   superadminRefreshHash: string;
@@ -32,7 +48,90 @@ async function id(client: Client, sql: string, params: unknown[]): Promise<strin
   return rows[0]!.id;
 }
 
-async function seedTenant(client: Client, key: "a" | "b"): Promise<SeededTenant> {
+/** Catalogos globales minimos (idempotente: otras siembras pueden haberlos creado). */
+async function seedCatalog(client: Client): Promise<SeededCatalog> {
+  const ensure = async (table: string, slug: string, name: string): Promise<string> => {
+    await client.query(
+      `INSERT INTO "${table}" ("slug","name") VALUES ($1,$2) ON CONFLICT ("slug") DO NOTHING`,
+      [slug, name],
+    );
+    return id(client, `SELECT "id" FROM "${table}" WHERE "slug" = $1`, [slug]);
+  };
+  return {
+    propertyTypeId: await ensure("PropertyType", "seed-tipo", "Tipo de prueba"),
+    amenityId: await ensure("Amenity", "seed-comodidad", "Comodidad de prueba"),
+    roomTypeId: await ensure("RoomType", "seed-ambiente", "Ambiente de prueba"),
+  };
+}
+
+/** Inventario de un tenant: propiedad con medio, ambiente y comodidad, y una publicacion con traduccion e historial. */
+async function seedInventory(
+  client: Client,
+  tenantId: string,
+  agentId: string,
+  catalog: SeededCatalog,
+): Promise<
+  Pick<
+    SeededTenant,
+    | "propertyId"
+    | "mediaId"
+    | "roomId"
+    | "listingId"
+    | "translationId"
+    | "translationSlug"
+    | "historyId"
+  >
+> {
+  const propertyId = await id(
+    client,
+    `INSERT INTO "Property" ("tenantId","propertyTypeId","address","lat","lng","coveredM2","totalM2","bedrooms")
+     VALUES ($1,$2,'San Martin 123',-32.03,-60.31,80,120,3) RETURNING "id"`,
+    [tenantId, catalog.propertyTypeId],
+  );
+  const mediaId = await id(
+    client,
+    `INSERT INTO "PropertyMedia" ("tenantId","propertyId","type","cloudinaryId","position","altByLocale")
+     VALUES ($1,$2,'image',$3,0,'{"es":"Frente de la casa"}'::jsonb) RETURNING "id"`,
+    [tenantId, propertyId, `tenants/${tenantId}/foto_1`],
+  );
+  const roomId = await id(
+    client,
+    `INSERT INTO "PropertyRoom" ("tenantId","propertyId","roomTypeId","quantity")
+     VALUES ($1,$2,$3,3) RETURNING "id"`,
+    [tenantId, propertyId, catalog.roomTypeId],
+  );
+  await client.query(
+    `INSERT INTO "PropertyAmenity" ("tenantId","propertyId","amenityId") VALUES ($1,$2,$3)`,
+    [tenantId, propertyId, catalog.amenityId],
+  );
+  const listingId = await id(
+    client,
+    `INSERT INTO "Listing" ("tenantId","propertyId","operation","status","priceAmount","priceCurrency","agentId","publishedAt")
+     VALUES ($1,$2,'sale','published',14500000,'USD',$3, now()) RETURNING "id"`,
+    [tenantId, propertyId, agentId],
+  );
+  // Mismo slug en A y B a proposito: es unico por tenant + idioma, no global.
+  const translationSlug = "casa-con-pileta";
+  const translationId = await id(
+    client,
+    `INSERT INTO "ListingTranslation" ("tenantId","listingId","locale","slug","title","description")
+     VALUES ($1,$2,'es',$3,'Casa con pileta','Hermosa casa de prueba.') RETURNING "id"`,
+    [tenantId, listingId, translationSlug],
+  );
+  const historyId = await id(
+    client,
+    `INSERT INTO "ListingStatusHistory" ("tenantId","listingId","fromStatus","toStatus")
+     VALUES ($1,$2,'draft','published') RETURNING "id"`,
+    [tenantId, listingId],
+  );
+  return { propertyId, mediaId, roomId, listingId, translationId, translationSlug, historyId };
+}
+
+async function seedTenant(
+  client: Client,
+  key: "a" | "b",
+  catalog: SeededCatalog,
+): Promise<SeededTenant> {
   const slug = `inmo-${key}`;
   const siteKey = `enc:site-key-${key}`;
   const tenantId = await id(
@@ -92,7 +191,9 @@ async function seedTenant(client: Client, key: "a" | "b"): Promise<SeededTenant>
      VALUES ($1,'revalidate',$2,'{}'::jsonb) RETURNING "id"`,
     [tenantId, `seed:${key}:revalidate`],
   );
+  const inventory = await seedInventory(client, tenantId, agentId, catalog);
   return {
+    ...inventory,
     id: tenantId,
     slug,
     ownerId,
@@ -118,8 +219,9 @@ async function seedTenant(client: Client, key: "a" | "b"): Promise<SeededTenant>
  * sembrar; las aserciones de aislamiento se hacen siempre como `app`.
  */
 export async function seedTwoTenants(migrator: Client): Promise<SeedResult> {
-  const a = await seedTenant(migrator, "a");
-  const b = await seedTenant(migrator, "b");
+  const catalog = await seedCatalog(migrator);
+  const a = await seedTenant(migrator, "a", catalog);
+  const b = await seedTenant(migrator, "b", catalog);
 
   const superadminEmail = "root@example.com";
   const superadminId = await id(
@@ -146,5 +248,5 @@ export async function seedTwoTenants(migrator: Client): Promise<SeedResult> {
   await migrator.query(
     `INSERT INTO "OutboxJob" ("type","idempotencyKey") VALUES ('admin_alert','seed:null')`,
   );
-  return { a, b, superadminId, superadminEmail, superadminRefreshHash };
+  return { a, b, catalog, superadminId, superadminEmail, superadminRefreshHash };
 }
