@@ -6,11 +6,18 @@ import { CountryModel } from "./country.model.js";
 import { DepartmentModel } from "./department.model.js";
 import { ErrorLogModel } from "./error-log.model.js";
 import { InvitationModel } from "./invitation.model.js";
+import { ListingModel } from "./listing.model.js";
+import { ListingStatusHistoryModel } from "./listing-status-history.model.js";
+import { ListingTranslationModel } from "./listing-translation.model.js";
 import { LocalityModel } from "./locality.model.js";
 import { LoginRateLimitModel } from "./login-rate-limit.model.js";
 import { NeighborhoodModel } from "./neighborhood.model.js";
 import { OutboxJobModel } from "./outbox-job.model.js";
 import { PasswordResetTokenModel } from "./password-reset-token.model.js";
+import { PropertyAmenityModel } from "./property-amenity.model.js";
+import { PropertyMediaModel } from "./property-media.model.js";
+import { PropertyModel } from "./property.model.js";
+import { PropertyRoomModel } from "./property-room.model.js";
 import { PropertyTypeModel } from "./property-type.model.js";
 import { ProvinceModel } from "./province.model.js";
 import { RefreshTokenModel } from "./refresh-token.model.js";
@@ -25,11 +32,18 @@ export {
   DepartmentModel,
   ErrorLogModel,
   InvitationModel,
+  ListingModel,
+  ListingStatusHistoryModel,
+  ListingTranslationModel,
   LocalityModel,
   LoginRateLimitModel,
   NeighborhoodModel,
   OutboxJobModel,
   PasswordResetTokenModel,
+  PropertyAmenityModel,
+  PropertyMediaModel,
+  PropertyModel,
+  PropertyRoomModel,
   PropertyTypeModel,
   ProvinceModel,
   RefreshTokenModel,
@@ -50,6 +64,14 @@ export function initModels(sequelize: Sequelize) {
     AuditLogModel,
     ErrorLogModel,
     OutboxJobModel,
+    // Inventario (M3-02): modelos de tenant, protegidos por el guard y por RLS.
+    PropertyModel,
+    PropertyMediaModel,
+    PropertyRoomModel,
+    PropertyAmenityModel,
+    ListingModel,
+    ListingTranslationModel,
+    ListingStatusHistoryModel,
     // Catalogos globales (D9): sin tenantId, con RLS propia (ver tenant-models.ts y la migracion 013).
     CountryModel,
     ProvinceModel,
