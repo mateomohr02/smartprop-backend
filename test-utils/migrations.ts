@@ -6,8 +6,11 @@ import { createSequelize } from "../src/db/sequelize.js";
 export const MIGRATION_NAMES: readonly string[] = MIGRATIONS.map((migration) => migration.name);
 
 /** Abre una conexion Sequelize contra el Postgres de pruebas (el que llama hace `close()`). */
-export function connectSequelize(connectionUri: string): Sequelize {
-  return createSequelize(connectionUri, { poolMax: 3 });
+export function connectSequelize(
+  connectionUri: string,
+  options: { poolMax?: number; acquireMs?: number } = {},
+): Sequelize {
+  return createSequelize(connectionUri, { poolMax: options.poolMax ?? 3, ...options });
 }
 
 /** Aplica todas las migraciones pendientes. */
