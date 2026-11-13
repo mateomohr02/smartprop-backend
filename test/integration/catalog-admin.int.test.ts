@@ -1171,6 +1171,81 @@ describe("modulo catalog · backoffice: reviews, approve, correct y merge (D9, D
       expect(await auditOf(source)).toHaveLength(1);
     });
 
+    // Carrera pendiente de la revision de M2-05 (M2-06): dos pendientes DISTINTOS con el mismo nombre normalizado.
+    it("carrera approve(P1) || merge(P2 -> T) con el mismo nombre: exactamente un 200 y un 409 MERGE_CONFLICT, y los aprobados resuelven a UN solo destino", async () => {
+      const ownerA = await signIn(h.passwords.ownerA);
+      const outcomes: string[] = [];
+      for (let i = 0; i < 6; i += 1) {
+        const name = `Barrio Carrera ${String(i)}`;
+        const target = await seedNeighborhood({
+          localityId: localityA,
+          name: `Barrio Destino ${String(i)}`,
+          slug: `barrio-destino-${String(i)}`,
+          status: "approved",
+        });
+        const p1 = await seedNeighborhood({
+          localityId: localityA,
+          name,
+          slug: `barrio-carrera-${String(i)}`,
+          tenant: "a",
+        });
+        const p2 = await seedNeighborhood({
+          localityId: localityA,
+          name: name.toUpperCase(),
+          slug: `barrio-carrera-${String(i)}`,
+          tenant: "b",
+        });
+        // El orden de lanzamiento se alterna para ejercitar los dos desenlaces posibles.
+        const [first, second] =
+          i % 2 === 0
+            ? await Promise.all([admin.approve(p1), admin.merge(p2, { targetId: target })])
+            : (
+                await Promise.all([admin.merge(p2, { targetId: target }), admin.approve(p1)])
+              ).reverse();
+        const approve = first!;
+        const merge = second!;
+        expect([approve.status, merge.status].sort(), `repeticion ${String(i)}`).toEqual([
+          200, 409,
+        ]);
+        const loser = approve.status === 409 ? approve : merge;
+        expect(errorCode(loser)).toBe("MERGE_CONFLICT");
+        outcomes.push(approve.status === 200 ? "gana approve" : "gana merge");
+
+        // Invariante: todos los aprobados con ese nombre resuelven al mismo barrio final.
+        const resolved = await q(
+          `SELECT DISTINCT COALESCE("aliasOfId","id") AS "finalId" FROM "Neighborhood"
+           WHERE "localityId" = $1 AND "nameNorm" = catalog_norm($2::text) AND "reviewStatus" = 'approved'`,
+          [localityA, name],
+        );
+        expect(resolved, `repeticion ${String(i)}`).toHaveLength(1);
+        // El perdedor sigue pendiente, intacto y de su creador.
+        const loserId = approve.status === 409 ? p1 : p2;
+        expect(await row(loserId)).toMatchObject({
+          reviewStatus: "pending_review",
+          aliasOfId: null,
+        });
+        // La busqueda de un tenant ajeno al perdedor devuelve un solo destino aprobado.
+        const hits = SearchEnvelope.parse(
+          (
+            await request(app)
+              .get("/api/v1/catalog/locations")
+              .query({ q: name, kind: "neighborhood", limit: "50" })
+              .set(as(ownerA))
+          ).body,
+        ).data!;
+        const approved = hits.filter(
+          (hit) =>
+            hit.reviewStatus === "approved" &&
+            (hit.name === name || hit.matchedAlias?.toLowerCase() === name.toLowerCase()),
+        );
+        expect(approved, `repeticion ${String(i)}: ${JSON.stringify(hits)}`).toHaveLength(1);
+        expect(approved[0]!.id).toBe(resolved[0]!.finalId);
+      }
+      // Que ocurran los dos desenlaces no esta garantizado (depende del orden de los locks): lo que se exige
+      // es la invariante en cada repeticion.
+      expect(outcomes).toHaveLength(6);
+    });
+
     it("sin token 401; owner/agent de un tenant 403 y no se fusiona nada", async () => {
       const { source, target } = await pair();
       expect(
