@@ -5,6 +5,7 @@ import { createSequelize } from "../db/sequelize.js";
 import { SystemClock, type Clock } from "../shared/clock/index.js";
 import { createOutboxRunner, HandlerRegistry } from "../shared/outbox/index.js";
 import { PgAdvisoryLocker } from "./advisory-lock.js";
+import { registerProvisionalHandlers } from "./provisional-handlers.js";
 import { createScheduler, type ScheduledTask } from "./scheduler.js";
 
 /**
@@ -32,6 +33,9 @@ async function main(): Promise<void> {
 
   // Los handlers reales (email, revalidate, admin_alert) se registran en los hitos que los implementan.
   const registry = new HandlerRegistry();
+  // Provisional hasta M5 (integracion de email): `admin_alert` se valida, se registra sin datos personales
+  // y termina `done` en vez de fallar. No envia ningun email. Ver `provisional-handlers.ts`.
+  registerProvisionalHandlers(registry, logger);
   const runner = createOutboxRunner({
     sequelize,
     registry,
