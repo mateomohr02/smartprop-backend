@@ -1,5 +1,13 @@
+import { randomBytes, randomUUID } from "node:crypto";
 import { OUTBOX_JOB_TYPES, type OutboxJobType } from "@smartprop/shared";
 import type { Sequelize } from "sequelize";
+import { expect } from "vitest";
+import { FakeSiteRevalidator } from "../../../src/integrations/revalidate/index.js";
+import { createDefaultCatalogReferenceRegistry } from "../../../src/modules/catalog/catalog-references.js";
+import { createAesGcmCipher } from "../../../src/shared/crypto/index.js";
+import { createRevalidateHandler } from "../../../src/worker/handlers/revalidate.handler.js";
+import { reassignMergedNeighborhoods } from "../../../src/worker/jobs/reassign-neighborhoods.js";
+import { sweepMediaOrphans } from "../../../src/worker/jobs/sweep-media-orphans.js";
 import { tenantColumnTables } from "../../../src/db/tenant-models.js";
 import type { JobContext, JobHandler } from "../../../src/shared/outbox/index.js";
 import { withTenantContext } from "../../../src/shared/tenancy/index.js";
@@ -36,6 +44,10 @@ export interface JobCase {
   handler: (world: IsolationWorld, observe: (observation: JobObservation) => void) => JobHandler;
   /** Los jobs globales (sin tenant) solo existen para `admin_alert`. */
   hasGlobalJobs?: boolean;
+  /** Siembra (idempotente, como `migrator`) lo que el handler necesita en A y B ANTES de tomar la foto de B. */
+  prepare?: (world: IsolationWorld) => Promise<void>;
+  /** Payload de los jobs sembrados (por defecto `{}`): un handler real puede exigir su forma. */
+  payload?: Record<string, unknown>;
 }
 
 /** Handler de referencia: el patron que debe seguir un handler real (un tenant por transaccion). */
@@ -94,10 +106,69 @@ const reference = (description: string, hasGlobalJobs = false): JobCase => ({
     referenceHandler(world.sequelize, () => [world.seed.a.id, world.seed.b.id], observe),
 });
 
+const REVALIDATE_CIPHER = createAesGcmCipher([randomBytes(32).toString("base64")]);
+const sitesReady = new WeakSet<IsolationWorld>();
+
+/** Dominio y secreto de revalidacion de A y B (solo el superadmin modifica esas columnas de `Tenant`). */
+async function ensureSites(world: IsolationWorld): Promise<void> {
+  if (sitesReady.has(world)) return;
+  await world.migrator.query("BEGIN");
+  try {
+    await world.migrator.query(`SELECT set_config('app.role', 'superadmin', true)`);
+    for (const tenant of [world.seed.a.id, world.seed.b.id]) {
+      await world.migrator.query(
+        `UPDATE "Tenant" SET "domain" = $2, "revalidateSecretEnc" = $3 WHERE "id" = $1`,
+        [
+          tenant,
+          `iso-${tenant.slice(0, 8)}.example.com`,
+          REVALIDATE_CIPHER.encrypt(randomBytes(12).toString("hex"), tenant),
+        ],
+      );
+    }
+    await world.migrator.query("COMMIT");
+  } catch (error) {
+    await world.migrator.query("ROLLBACK");
+    throw error;
+  }
+  sitesReady.add(world);
+}
+
 /** Un tipo nuevo en `OUTBOX_JOB_TYPES` rompe la compilacion hasta que se agregue aca (Record exhaustivo). */
 export const OUTBOX_JOB_CASES: Record<OutboxJobType, JobCase> = {
   email: reference("Envio de emails desde el dominio del tenant (TODO: handler real, M5)."),
-  revalidate: reference("Revalidacion del sitio del tenant (TODO: handler real, M4/M9)."),
+  revalidate: {
+    description:
+      "Revalidacion del sitio del tenant (L08, M3-05): handler REAL con el sitio falso; los tags llevan solo el tenant del job.",
+    payload: { propertyId: randomUUID(), event: "listing.updated" },
+    prepare: ensureSites,
+    handler: (world, observe) => {
+      const site = new FakeSiteRevalidator();
+      const handler = createRevalidateHandler({
+        sequelize: world.sequelize,
+        revalidator: site,
+        cipher: REVALIDATE_CIPHER,
+        logger: { info() {}, warn() {} },
+        maxAttempts: 3,
+      });
+      return async (job: JobContext) => {
+        const callsBefore = site.calls.length;
+        await handler(job);
+        const seen = new Set<string>();
+        for (const call of site.calls.slice(callsBefore)) {
+          for (const tag of call.tags) {
+            const match = /^tenant:([0-9a-f-]{36}):/.exec(tag);
+            if (match?.[1]) seen.add(match[1]);
+          }
+        }
+        observe({
+          jobId: job.id,
+          jobTenantId: job.tenantId,
+          seenTenantIds: [...seen],
+          crossTenantWrites: 0,
+        });
+      };
+    },
+  },
   admin_alert: reference("Alerta al superadmin; puede ser global (TODO: handler real, M9).", true),
 };
 
@@ -108,10 +179,121 @@ export interface CronCase {
   description: string;
   /** Corre el cron SOLO para `tenantIds` (el contrato: un cron recorre tenants con system + una transaccion por tenant). */
   run: (world: IsolationWorld, clock: Clock, tenantIds: readonly string[]) => Promise<void>;
+  /** Siembra (idempotente, como `migrator`) lo que el cron necesita en A y B ANTES de tomar la foto de B. */
+  prepare?: (world: IsolationWorld) => Promise<void>;
+  /** Comprobaciones extra tras la corrida (lo que la foto de la base no ve, p. ej. el proveedor de medios). */
+  verify?: (world: IsolationWorld) => Promise<void> | void;
 }
 
 /**
  * Crons registrados con `cronTask("nombre", ...)`. Hoy no hay ninguno; cuando un hito agregue uno, debe
  * agregar aca su caso (la suite lo exige).
  */
-export const CRON_CASES: Record<string, CronCase> = {};
+export const CRON_CASES: Record<string, CronCase> = {
+  "catalog-reassign": {
+    description:
+      "Reasigna Property.neighborhoodId tras una fusion: una transaccion por tenant; solo A se mueve, el inmueble de B sigue en el alias.",
+    async prepare(world) {
+      const { migrator } = world;
+      const one = async (sql: string, params: unknown[] = []): Promise<string> =>
+        (await migrator.query<{ id: string }>(sql, params)).rows[0]!.id;
+      await migrator.query(
+        `INSERT INTO "Country" ("code","name") VALUES ('AR','Argentina') ON CONFLICT ("code") DO NOTHING`,
+      );
+      const country = await one(`SELECT "id" FROM "Country" WHERE "code" = 'AR'`);
+      await migrator.query(
+        `INSERT INTO "Province" ("countryId","externalSource","externalId","slug","name")
+         VALUES ($1,'georef','iso-30','iso-er','Entre Ríos') ON CONFLICT DO NOTHING`,
+        [country],
+      );
+      const province = await one(
+        `SELECT "id" FROM "Province" WHERE "externalSource" = 'georef' AND "externalId" = 'iso-30'`,
+      );
+      await migrator.query(
+        `INSERT INTO "Department" ("provinceId","externalSource","externalId","slug","name")
+         VALUES ($1,'georef','iso-3011','iso-parana','Paraná') ON CONFLICT DO NOTHING`,
+        [province],
+      );
+      const department = await one(
+        `SELECT "id" FROM "Department" WHERE "externalSource" = 'georef' AND "externalId" = 'iso-3011'`,
+      );
+      await migrator.query(
+        `INSERT INTO "Locality" ("departmentId","externalSource","externalId","slug","name")
+         VALUES ($1,'georef','iso-301101','iso-oro-verde','Oro Verde') ON CONFLICT DO NOTHING`,
+        [department],
+      );
+      const locality = await one(
+        `SELECT "id" FROM "Locality" WHERE "externalSource" = 'georef' AND "externalId" = 'iso-301101'`,
+      );
+      await migrator.query(
+        `INSERT INTO "Neighborhood" ("localityId","slug","name","reviewStatus")
+         VALUES ($1,'iso-destino','Destino','approved') ON CONFLICT DO NOTHING`,
+        [locality],
+      );
+      const target = await one(`SELECT "id" FROM "Neighborhood" WHERE "slug" = 'iso-destino'`);
+      await migrator.query(
+        `INSERT INTO "Neighborhood" ("localityId","slug","name","reviewStatus","aliasOfId")
+         VALUES ($1,'iso-alias','Alias','approved',$2) ON CONFLICT DO NOTHING`,
+        [locality, target],
+      );
+      const alias = await one(`SELECT "id" FROM "Neighborhood" WHERE "slug" = 'iso-alias'`);
+      for (const tenant of [world.seed.a, world.seed.b]) {
+        await migrator.query(
+          `UPDATE "Property" SET "localityId" = $2, "neighborhoodId" = $3 WHERE "id" = $1`,
+          [tenant.propertyId, locality, alias],
+        );
+      }
+    },
+    async run(world, clock, tenantIds) {
+      const references = createDefaultCatalogReferenceRegistry();
+      const summary = await reassignMergedNeighborhoods(
+        { sequelize: world.sequelize, references: references.tenantReferences() },
+        clock,
+        { tenantIds },
+      );
+      if (summary.tenantErrors > 0) throw new Error("catalog-reassign fallo");
+    },
+    async verify(world) {
+      const { rows } = await world.migrator.query<{ tenantId: string; alias: boolean }>(
+        `SELECT p."tenantId", (n."aliasOfId" IS NOT NULL) AS alias
+         FROM "Property" p JOIN "Neighborhood" n ON n."id" = p."neighborhoodId"
+         WHERE p."id" = ANY($1::uuid[])`,
+        [[world.seed.a.propertyId, world.seed.b.propertyId]],
+      );
+      const byTenant = Object.fromEntries(rows.map((r) => [r.tenantId, r.alias]));
+      expect(byTenant[world.seed.a.id], "A se reasigno al destino").toBe(false);
+      expect(byTenant[world.seed.b.id], "B sigue en el alias").toBe(true);
+    },
+  },
+  "media-orphans": {
+    description:
+      "Barrido de huerfanos de Cloudinary por tenant: solo la carpeta de A; el huerfano de B sigue en el proveedor.",
+    prepare(world) {
+      for (const tenant of [world.seed.a, world.seed.b]) {
+        world.harness.mediaStorage.addResource({
+          publicId: `smartprop/${tenant.id}/properties/${tenant.propertyId}/huerfana_iso`,
+          resourceType: "image",
+          format: "jpg",
+          bytes: 1,
+          createdAt: new Date(0),
+        });
+      }
+      return Promise.resolve();
+    },
+    async run(world, clock, tenantIds) {
+      const summary = await sweepMediaOrphans(
+        { sequelize: world.sequelize, storage: world.harness.mediaStorage, graceMs: 86_400_000 },
+        clock,
+        { tenantIds },
+      );
+      if (summary.tenantErrors > 0) throw new Error("media-orphans fallo");
+    },
+    verify(world) {
+      const storage = world.harness.mediaStorage;
+      const id = (tenant: { id: string; propertyId: string }): string =>
+        `smartprop/${tenant.id}/properties/${tenant.propertyId}/huerfana_iso`;
+      expect(storage.hasResource(id(world.seed.a))).toBe(false);
+      expect(storage.hasResource(id(world.seed.b))).toBe(true);
+    },
+  },
+};

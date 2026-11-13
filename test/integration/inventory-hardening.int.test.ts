@@ -307,40 +307,45 @@ describe("inventario: integridad al publicar y al editar (hardening de M3-03)", 
   });
 
   describe("revalidacion: idempotencia y cambios vacios", () => {
-    it("la clave identifica el cambio (evento, publicacion y version): sin UUID aleatorio, un reintento no duplica el job", async () => {
+    it("cada cambio es un job propio: la clave lleva un UUID del cambio, no el updatedAt ni el reloj", async () => {
       const { listingId, propertyId } = await published();
       const [first] = await jobs(listingId);
       expect(first!.idempotencyKey).toMatch(
-        new RegExp(String.raw`^${w.tenantId.a}:revalidate:listing\.published:${listingId}:\d+$`),
+        new RegExp(
+          String.raw`^${w.tenantId.a}:revalidate:listing\.published:${listingId}:[0-9a-f-]{36}$`,
+        ),
       );
-      const version = new Date("2026-12-01T10:00:00.000Z");
-      const enqueueTwice = async (): Promise<void> => {
-        await withTenantContext(h.sequelize, w.tenantId.a, async () => {
-          for (let i = 0; i < 2; i += 1) {
-            await enqueueRevalidation(
-              { listingId, propertyId, event: "listing.updated", version },
-              h.clock,
-            );
-          }
-        });
-      };
       const before = (await jobs(listingId)).length;
-      await enqueueTwice();
-      await enqueueTwice();
-      expect((await jobs(listingId)).length).toBe(before + 1);
-      // Otra version (otro cambio): job nuevo.
       await withTenantContext(h.sequelize, w.tenantId.a, async () => {
-        await enqueueRevalidation(
-          {
-            listingId,
-            propertyId,
-            event: "listing.updated",
-            version: new Date(version.getTime() + 1),
-          },
-          h.clock,
-        );
+        for (let i = 0; i < 2; i += 1) {
+          await enqueueRevalidation({ listingId, propertyId, event: "listing.updated" }, h.clock);
+        }
       });
       expect((await jobs(listingId)).length).toBe(before + 2);
+    });
+
+    it("una edicion de SOLO traducciones, dos veces seguidas, encola un job por cada una (el sitio no queda con contenido viejo)", async () => {
+      const { listingId } = await published();
+      const before = (await jobs(listingId)).length;
+      const withTitle = (title: string) =>
+        listingBody({
+          translations: [
+            {
+              locale: "es",
+              title,
+              description: "Descripcion suficientemente larga para publicar sin problemas.",
+            },
+          ],
+        });
+      expect(
+        (await w.put("ownerA", `/api/v1/listings/${listingId}`, withTitle("Titulo uno largo")))
+          .status,
+      ).toBe(200);
+      expect(
+        (await w.put("ownerA", `/api/v1/listings/${listingId}`, withTitle("Titulo dos largo")))
+          .status,
+      ).toBe(200);
+      expect(await jobs(listingId)).toHaveLength(before + 2);
     });
 
     it("dos ediciones reales seguidas generan dos jobs distintos (un cambio posterior no se pierde)", async () => {

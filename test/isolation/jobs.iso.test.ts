@@ -124,6 +124,7 @@ for (const type of jobTypes) {
     beforeEach(async () => {
       if (!jobCase) return;
       await clearOutbox(world.migrator);
+      await jobCase.prepare?.(world);
       clock = new FakeClock(START);
       observations = [];
       const due = clock.now();
@@ -132,12 +133,14 @@ for (const type of jobTypes) {
         type,
         key: `iso:${type}:a`,
         nextRunAt: due,
+        ...(jobCase.payload ? { payload: jobCase.payload } : {}),
       });
       bJobId = await insertJob(world.migrator, {
         tenantId: world.seed.b.id,
         type,
         key: `iso:${type}:b`,
         nextRunAt: due,
+        ...(jobCase.payload ? { payload: jobCase.payload } : {}),
       });
       if (jobCase.hasGlobalJobs) {
         await insertJob(world.migrator, {
@@ -242,7 +245,7 @@ for (const type of jobTypes) {
 }
 
 describe("aislamiento · crons registrados (SEC-09)", () => {
-  it("hay un caso por cron registrado (hoy: ninguno registrado)", () => {
+  it("hay un caso por cron registrado (catalog-reassign y media-orphans)", () => {
     expect([...registrations.cronNames.keys()].sort()).toEqual(Object.keys(CRON_CASES).sort());
   });
 
@@ -253,11 +256,13 @@ describe("aislamiento · crons registrados (SEC-09)", () => {
         cronCase,
         `Cron '${name}' SIN caso: agregue su entrada en test/isolation/cases/job-cases.ts (CRON_CASES).`,
       ).toBeDefined();
+      await cronCase!.prepare?.(world);
       const beforeB = await snapshotTenant(world.migrator, world.seed.b.id);
       await cronCase!.run(world, new FakeClock(START), [world.seed.a.id]);
       expect(diffSnapshots(beforeB, await snapshotTenant(world.migrator, world.seed.b.id))).toEqual(
         [],
       );
+      await cronCase!.verify?.(world);
     });
   }
 });

@@ -1,6 +1,7 @@
 import {
   checkTransition,
   type CreateListingInput,
+  type ListingDetailDto,
   type ListingDto,
   type ListingListQuery,
   type ListingListItemDto,
@@ -27,7 +28,6 @@ import { writeAudit } from "../auth/audit.js";
 import { MAX_LIST_PAGE } from "./listing.config.js";
 import { AGENT_INVALID, conflict } from "./listing.errors.js";
 import { assertPublishable, publishValidationError } from "./listing.publishable.js";
-import type { ListingDetailDto } from "./listing.dto.js";
 import {
   loadHistory,
   loadTenantInfo,

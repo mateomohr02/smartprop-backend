@@ -18,7 +18,7 @@ import {
  * - Los identificadores se validan al registrar (solo `[A-Za-z][A-Za-z0-9_]*`): nunca vienen de un request.
  * - La reasignacion corre DENTRO de la transaccion de la fusion (mismo contexto `superadmin`): si falla,
  *   el alias tampoco queda.
- * - El registro se crea vacio; `registerDefaultReferences` agrega las de produccion (`Property`, de tenant).
+ * - El registro se crea vacio; `createDefaultCatalogReferenceRegistry` trae las de produccion (`Property`, de tenant).
  * - La fusion SOLO reasigna tablas `global` (sin RLS forzado). La fusion corre como superadmin y la politica
  *   `tenant_isolation` no le concede nada (D20): un `UPDATE` sobre una tabla de tenant afectaria 0 filas SIN
  *   error. Por eso `reassign` consulta `pg_class.relforcerowsecurity` y rechaza (error, rollback de la fusion)
@@ -57,10 +57,6 @@ export const DEFAULT_CATALOG_REFERENCES: readonly CatalogReference[] = [
     description: "Barrio del inmueble",
   },
 ];
-
-export function registerDefaultReferences(registry: CatalogReferenceRegistry): void {
-  for (const reference of DEFAULT_CATALOG_REFERENCES) registry.register(reference);
-}
 
 /** Tablas que jamas pueden ser una referencia reasignable (sistema, auditoria, autenticacion, catalogos). */
 export const FORBIDDEN_TABLES: readonly string[] = [
@@ -104,22 +100,30 @@ export interface CatalogReferenceRegistry {
   ): Promise<Record<string, number>>;
 }
 
-export function createCatalogReferenceRegistry(): CatalogReferenceRegistry {
+/** Registro de produccion: ya trae las referencias por defecto (`Property.neighborhoodId`, de tenant). */
+export function createDefaultCatalogReferenceRegistry(): CatalogReferenceRegistry {
+  return createCatalogReferenceRegistry(DEFAULT_CATALOG_REFERENCES);
+}
+
+export function createCatalogReferenceRegistry(
+  initial: readonly CatalogReference[] = [],
+): CatalogReferenceRegistry {
   const references = new Map<string, CatalogReference>();
-  return {
-    register(reference) {
-      assertIdentifier(reference.table, "tabla");
-      assertIdentifier(reference.column, "columna");
-      if (FORBIDDEN_TABLES.some((t) => t.toLowerCase() === reference.table.toLowerCase())) {
-        throw new CatalogReferenceError(
-          `La tabla ${reference.table} es de sistema, auditoria, autenticacion o catalogo: no puede ser una referencia a Neighborhood`,
-        );
-      }
-      if (references.has(reference.table)) {
-        throw new Error(`La tabla ${reference.table} ya registro su referencia a Neighborhood`);
-      }
-      references.set(reference.table, { ...reference });
-    },
+  function add(reference: CatalogReference): void {
+    assertIdentifier(reference.table, "tabla");
+    assertIdentifier(reference.column, "columna");
+    if (FORBIDDEN_TABLES.some((t) => t.toLowerCase() === reference.table.toLowerCase())) {
+      throw new CatalogReferenceError(
+        `La tabla ${reference.table} es de sistema, auditoria, autenticacion o catalogo: no puede ser una referencia a Neighborhood`,
+      );
+    }
+    if (references.has(reference.table)) {
+      throw new Error(`La tabla ${reference.table} ya registro su referencia a Neighborhood`);
+    }
+    references.set(reference.table, { ...reference });
+  }
+  const registry: CatalogReferenceRegistry = {
+    register: add,
     list() {
       return [...references.values()];
     },
@@ -154,4 +158,6 @@ export function createCatalogReferenceRegistry(): CatalogReferenceRegistry {
       return reassigned;
     },
   };
+  for (const reference of initial) add(reference);
+  return registry;
 }

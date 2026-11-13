@@ -1,5 +1,6 @@
 import {
   LISTING_LOCALES,
+  type ListingDetailDto,
   type ListingDto,
   type ListingListItemDto,
   type ListingStatusHistoryDto,
@@ -12,7 +13,6 @@ import type { ListingModel } from "../../db/models/listing.model.js";
 import type { ListingStatusHistoryModel } from "../../db/models/listing-status-history.model.js";
 import type { ListingTranslationModel } from "../../db/models/listing-translation.model.js";
 import { daysOnMarket } from "./listing.days.js";
-import type { ListingDetailDto } from "./listing.dto.js";
 
 const LOCALE_ORDER: ReadonlyMap<string, number> = new Map(
   LISTING_LOCALES.map((locale, index) => [locale, index]),

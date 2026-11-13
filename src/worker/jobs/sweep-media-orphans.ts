@@ -1,5 +1,6 @@
 import { CLOUDINARY_ROOT_FOLDER } from "@smartprop/shared";
-import { QueryTypes, type Sequelize } from "sequelize";
+import type { Sequelize } from "sequelize";
+import { createWorkerMaintenanceRepository } from "../../db/repositories/worker-maintenance.repository.js";
 import { TenantModel } from "../../db/models/tenant.model.js";
 import {
   MediaStorageError,
@@ -9,11 +10,7 @@ import {
 import type { Clock } from "../../shared/clock/index.js";
 import type { RunnerLogger } from "../../shared/outbox/index.js";
 import { sanitizeError } from "../../shared/outbox/index.js";
-import {
-  requireContext,
-  withSystemContext,
-  withTenantContext,
-} from "../../shared/tenancy/index.js";
+import { withSystemContext, withTenantContext } from "../../shared/tenancy/index.js";
 
 export interface SweepDeps {
   sequelize: Sequelize;
@@ -61,6 +58,7 @@ export async function sweepMediaOrphans(
 ): Promise<SweepSummary> {
   const { sequelize, storage, logger } = deps;
   const maxPages = deps.maxPagesPerType ?? 50;
+  const repository = createWorkerMaintenanceRepository(sequelize);
   const summary: SweepSummary = {
     tenants: 0,
     scanned: 0,
@@ -100,18 +98,12 @@ export async function sweepMediaOrphans(
       }
       if (candidates.length === 0) continue;
 
-      const registered = await withTenantContext(sequelize, tenantId, async () => {
-        const rows = await sequelize.query<{ cloudinaryId: string }>(
-          `SELECT "cloudinaryId" FROM "PropertyMedia"
-           WHERE "tenantId" = $1::uuid AND "cloudinaryId" = ANY($2::text[])`,
-          {
-            bind: [tenantId, candidates.map((c) => c.publicId)],
-            type: QueryTypes.SELECT,
-            transaction: requireContext().transaction,
-          },
-        );
-        return new Set(rows.map((row) => row.cloudinaryId));
-      });
+      const registered = await withTenantContext(sequelize, tenantId, () =>
+        repository.registeredCloudinaryIds(
+          tenantId,
+          candidates.map((c) => c.publicId),
+        ),
+      );
       const orphans = candidates.filter((c) => !registered.has(c.publicId));
       summary.orphans += orphans.length;
       for (const orphan of orphans) {

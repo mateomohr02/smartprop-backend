@@ -1,7 +1,11 @@
-import { ListingDtoSchema, apiSuccessSchema, type ListingStatus } from "@smartprop/shared";
+import {
+  ListingDetailDtoSchema,
+  ListingDtoSchema,
+  apiSuccessSchema,
+  type ListingStatus,
+} from "@smartprop/shared";
 import request from "supertest";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { ListingDetailDtoSchema } from "../../src/modules/listing/listing.dto.js";
 import { startAuthHarness, type AuthHarness } from "../../test-utils/auth-harness.js";
 import {
   prepareInventoryWorld,

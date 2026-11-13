@@ -171,7 +171,10 @@ describe("modulo media: /properties/:id/media (sign, registro, edicion, orden, b
             allowed_formats: "jpg,png,webp",
           }),
         );
+        // M3-09: `allowedFormats` (valor firmado) ya es parte del contrato y el navegador debe reenviarlo.
+        expect(data.allowedFormats).toBe("jpg,png,webp");
         expect(Object.keys(data).sort()).toEqual([
+          "allowedFormats",
           "apiKey",
           "cloudName",
           "folder",
@@ -513,7 +516,9 @@ describe("modulo media: /properties/:id/media (sign, registro, edicion, orden, b
       });
       expect(res.status).toBe(201);
       const jobs = await revalidateJobs(A().propertyId);
-      const media = jobs.filter((j) => String(j.idempotencyKey).includes(":media:"));
+      const media = jobs.filter((j) =>
+        String(j.idempotencyKey).includes("revalidate:media.changed:"),
+      );
       expect(media).toHaveLength(1);
       expect(media[0].tenantId).toBe(A().id);
       expect(media[0].payload).toEqual({ propertyId: A().propertyId, event: "media.changed" });
@@ -582,7 +587,7 @@ describe("modulo media: /properties/:id/media (sign, registro, edicion, orden, b
       const access = await signIn(h.passwords.ownerA);
       await update(access, A().propertyId, A().mediaId, { altByLocale: { es: "Otro texto" } });
       const jobs = (await revalidateJobs(A().propertyId)).filter((j) =>
-        String(j.idempotencyKey).includes(":media:"),
+        String(j.idempotencyKey).includes("revalidate:media.changed:"),
       );
       expect(jobs).toHaveLength(1);
       expect(jobs[0].payload).toEqual({ propertyId: A().propertyId, event: "media.changed" });
@@ -657,7 +662,7 @@ describe("modulo media: /properties/:id/media (sign, registro, edicion, orden, b
         isCover: true,
       });
       const jobs = (await revalidateJobs(A().propertyId)).filter((j) =>
-        String(j.idempotencyKey).includes(":media:"),
+        String(j.idempotencyKey).includes("revalidate:media.changed:"),
       );
       expect(jobs).toHaveLength(1);
     });
@@ -766,7 +771,7 @@ describe("modulo media: /properties/:id/media (sign, registro, edicion, orden, b
       const extra = await seedMedia("a", A().propertyId, 1, {});
       expect((await remove(access, A().propertyId, extra.id)).status).toBe(200);
       const jobs = (await revalidateJobs(A().propertyId)).filter((j) =>
-        String(j.idempotencyKey).includes(":media:"),
+        String(j.idempotencyKey).includes("revalidate:media.changed:"),
       );
       expect(jobs).toHaveLength(1);
       expect(jobs[0].payload).toEqual({ propertyId: A().propertyId, event: "media.changed" });
@@ -842,6 +847,110 @@ describe("modulo media: /properties/:id/media (sign, registro, edicion, orden, b
       const data = SignEnvelope.parse((await sign(b, B().propertyId)).body).data!;
       expect(data.folder).toBe(mediaFolder(B().id, B().propertyId));
       expect(data.folder).not.toContain(A().id);
+    });
+  });
+  /* ---- M3-05: regla de portada en order y PUT :mediaId, lock del inmueble y AuditLog ---------- */
+
+  describe("regla de portada de una publicacion publicada en `order` y `PUT :mediaId` (L02)", () => {
+    it("PUT: vaciar el texto alternativo de la PORTADA responde 409 y no cambia nada ni encola revalidate", async () => {
+      const access = await signIn(h.passwords.ownerA);
+      const before = (await revalidateJobs(A().propertyId)).length;
+      const res = await update(access, A().propertyId, A().mediaId, { altByLocale: {} });
+      expect(res.status).toBe(409);
+      expect(res.body.code).toBe("CONFLICT");
+      expect(res.body.message).toMatch(/portada/i);
+      expect((await mediaRows(A().propertyId))[0]!.altByLocale).toEqual({
+        es: "Frente de la casa",
+      });
+      expect(await revalidateJobs(A().propertyId)).toHaveLength(before);
+    });
+
+    it("PUT: dejar el texto en otro idioma pero sin el del idioma por defecto tambien la rompe", async () => {
+      const access = await signIn(h.passwords.ownerA);
+      const res = await update(access, A().propertyId, A().mediaId, {
+        altByLocale: { pt: "Frente" },
+      });
+      expect(res.status).toBe(409);
+    });
+
+    it("PUT: vaciar el texto de una imagen que NO es la portada, o de un inmueble sin publicada, si se puede", async () => {
+      const access = await signIn(h.passwords.ownerA);
+      const second = await seedMedia("a", A().propertyId, 1);
+      expect((await update(access, A().propertyId, second.id, { altByLocale: {} })).status).toBe(
+        200,
+      );
+      const draft = await newProperty("a");
+      const only = await seedMedia("a", draft, 0);
+      expect((await update(access, draft, only.id, { altByLocale: {} })).status).toBe(200);
+    });
+
+    it("order: poner primera una imagen sin texto alternativo responde 409 y conserva el orden; con texto, 200", async () => {
+      const access = await signIn(h.passwords.ownerA);
+      const noAlt = await seedMedia("a", A().propertyId, 1, {});
+      const rejected = await reorder(access, A().propertyId, [noAlt.id, A().mediaId]);
+      expect(rejected.status).toBe(409);
+      expect((await mediaRows(A().propertyId)).map((r) => r.id)).toEqual([A().mediaId, noAlt.id]);
+      await update(access, A().propertyId, noAlt.id, { altByLocale: { es: "Texto" } });
+      expect((await reorder(access, A().propertyId, [noAlt.id, A().mediaId])).status).toBe(200);
+    });
+
+    it("order sin publicada: cualquier orden es valido", async () => {
+      const access = await signIn(h.passwords.ownerA);
+      const draft = await newProperty("a");
+      const a = await seedMedia("a", draft, 0);
+      const b = await seedMedia("a", draft, 1, {});
+      expect((await reorder(access, draft, [b.id, a.id])).status).toBe(200);
+    });
+  });
+
+  describe("PUT :mediaId toma el lock del inmueble (carrera con publicar y con otros cambios de medios)", () => {
+    it("mientras otra transaccion tiene bloqueado el inmueble, el PUT espera y termina cuando se libera", async () => {
+      const access = await signIn(h.passwords.ownerA);
+      const other = await h.pg.connect("migrator");
+      try {
+        await other.query("BEGIN");
+        await other.query(`SELECT 1 FROM "Property" WHERE "id" = $1 FOR UPDATE`, [A().propertyId]);
+        let done = false;
+        const pending = update(access, A().propertyId, A().mediaId, {
+          altByLocale: { es: "Texto nuevo" },
+        }).then((res) => {
+          done = true;
+          return res;
+        });
+        await new Promise((resolve) => setTimeout(resolve, 400));
+        expect(done, "el PUT no debe avanzar con el inmueble bloqueado").toBe(false);
+        await other.query("COMMIT");
+        expect((await pending).status).toBe(200);
+      } finally {
+        await other.end();
+      }
+    });
+  });
+
+  describe("AuditLog de altas y bajas de medios (solo ids)", () => {
+    it("registrar y borrar dejan `media.add` / `media.remove` con ids y tipo, sin cloudinaryId ni texto", async () => {
+      const access = await signIn(h.passwords.ownerA);
+      const publicId = uploaded(folderA(), "auditada");
+      const created = await register(access, A().propertyId, {
+        type: "image",
+        cloudinaryId: publicId,
+        altByLocale: { es: "Texto privado de prueba" },
+      });
+      expect(created.status).toBe(201);
+      const mediaId = MediaEnvelope.parse(created.body).data!.id;
+      expect((await remove(access, A().propertyId, mediaId)).status).toBe(200);
+      const rows = await q(
+        `SELECT "action","entity","entityId","tenantId","before","after","userId" FROM "AuditLog"
+         WHERE "action" IN ('media.add','media.remove') ORDER BY "createdAt"`,
+      );
+      expect(rows.map((r) => r.action)).toEqual(["media.add", "media.remove"]);
+      for (const row of rows) {
+        expect(row).toMatchObject({ entity: "PropertyMedia", entityId: mediaId, tenantId: A().id });
+        expect(row.userId).not.toBeNull();
+      }
+      expect(rows[0].after).toEqual({ propertyId: A().propertyId, type: "image" });
+      expect(rows[1].before).toEqual({ propertyId: A().propertyId, type: "image" });
+      expect(JSON.stringify(rows)).not.toMatch(/auditada|Texto privado/);
     });
   });
 });

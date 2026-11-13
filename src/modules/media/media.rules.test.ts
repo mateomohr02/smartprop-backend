@@ -3,6 +3,8 @@ import { describe, expect, it } from "vitest";
 import { CLOUDINARY_ID_REGEX } from "@smartprop/shared";
 import { MEDIA_SCOPES, resolveMediaConfig } from "./media.config.js";
 import {
+  changeBreaksCover,
+  coverIsValid,
   deletionBreaksCover,
   describeUploadProblem,
   isOwnMediaId,
@@ -136,5 +138,37 @@ describe("resolveMediaConfig", () => {
     expect(resolveMediaConfig({ maxPerProperty: 500 }).maxPerProperty).toBe(60);
     expect(resolveMediaConfig({ maxPerProperty: 30 }).maxPerProperty).toBe(30);
     expect(new Set(Object.values(MEDIA_SCOPES)).size).toBe(5);
+  });
+});
+
+describe("changeBreaksCover (regla de portada para order y PUT media/:mediaId)", () => {
+  const m = (id: string, position: number, alt: Record<string, string> = { es: "texto" }) => ({
+    id,
+    type: "image" as const,
+    position,
+    altByLocale: alt,
+  });
+
+  it("coverIsValid: hay primera imagen con texto alternativo (es) no vacio", () => {
+    expect(coverIsValid([m("a", 0)])).toBe(true);
+    expect(coverIsValid([])).toBe(false);
+    expect(coverIsValid([m("a", 0, {})])).toBe(false);
+    expect(coverIsValid([m("a", 0, { es: "  " })])).toBe(false);
+  });
+
+  it("reordenar: poner primera una imagen sin texto rompe la portada; con texto, no", () => {
+    const before = [m("a", 0), m("b", 1, {})];
+    expect(changeBreaksCover(before, [m("b", 0, {}), m("a", 1)])).toBe(true);
+    expect(changeBreaksCover(before, [m("a", 0), m("b", 1, {})])).toBe(false);
+    expect(changeBreaksCover([m("a", 0), m("b", 1)], [m("b", 0), m("a", 1)])).toBe(false);
+  });
+
+  it("editar el texto: vaciar el de la portada la rompe; vaciar el de otra imagen, no", () => {
+    expect(changeBreaksCover([m("a", 0)], [m("a", 0, {})])).toBe(true);
+    expect(changeBreaksCover([m("a", 0), m("b", 1)], [m("a", 0), m("b", 1, {})])).toBe(false);
+  });
+
+  it("si la portada ya estaba mal, el cambio no se bloquea (no la empeora)", () => {
+    expect(changeBreaksCover([m("a", 0, {})], [m("a", 0, {})])).toBe(false);
   });
 });

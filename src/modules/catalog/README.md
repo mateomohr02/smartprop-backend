@@ -57,8 +57,9 @@ El superadmin **nunca** lee contactos, leads ni usuarios (D20): de cada tenant s
 
 ### Registrar una referencia nueva a `Neighborhood` (para M3 y los demás)
 
-La fusión reasigna las referencias con un registro extensible (`catalog-references.ts`). **Hoy no hay ninguna
-tabla que referencie barrios**, así que el registro de producción arranca vacío y `reassigned` es `{}`.
+La fusión reasigna las referencias con un registro extensible (`catalog-references.ts`). El registro de producción
+trae `Property.neighborhoodId` como referencia **de tenant** (`scope: "tenant"`): la fusión no la toca (`reassigned` solo
+lista tablas globales) y la reasigna el worker (cron `catalog-reassign`, `worker/jobs/reassign-neighborhoods.ts`).
 
 Un módulo que agregue una tabla con una columna `... REFERENCES "Neighborhood"` (p. ej. `Property.neighborhoodId`
 en M3, resúmenes de métricas, búsquedas guardadas) la registra al armar sus rutas, recibiendo el registro de
@@ -79,9 +80,11 @@ validan (`[A-Za-z][A-Za-z0-9_]*`); la reasignación es un `UPDATE "<tabla>" SET 
 > tampoco admite tablas de sistema, auditoría o autenticación (`FORBIDDEN_TABLES`: `Neighborhood`, `AuditLog`,
 > `OutboxJob`, `RefreshToken`, `User`...).
 >
-> **Cómo se reasignarán las tablas de tenant (M3):** **por tenant desde el worker**, con un job por tenant (solo
-> ids: origen y destino) que abre su transacción con `SET LOCAL app.tenant_id` y hace el `UPDATE` bajo RLS.
-> Mientras el job no corre, el alias resuelve igual: toda lectura usa `COALESCE(aliasOfId, id)`.
+> **Cómo se reasignan las tablas de tenant (M3-05):** **por tenant desde el worker**: el cron `catalog-reassign`
+> lista los tenants (`system`) y por cada uno abre SU transacción con `SET LOCAL app.tenant_id` y hace el `UPDATE`
+> bajo RLS ("todo inmueble cuyo barrio sea un alias pasa al destino"). Es convergente e idempotente (también corrige
+> una edición que, tras la fusión, dejó un inmueble apuntando al alias) y encola la revalidación del sitio de los
+> inmuebles con publicaciones. Mientras no corre, el alias resuelve igual: toda lectura usa `COALESCE(aliasOfId, id)`.
 
 ## Handler provisional de avisos al superadmin (worker)
 

@@ -39,11 +39,15 @@ del request, ya bajo `app.tenant_id`; una publicación de otro tenant responde *
 ## Revalidación (L08, solo el encolado)
 
 Cada cambio de una publicación que está o estuvo `published`/`paused`/`closed` encola, **en la misma transacción**, un
-job `revalidate` con payload solo de IDs: `{ listingId, propertyId, event }` y una `idempotencyKey` por cambio. Los
+job `revalidate` con payload solo de IDs: `{ propertyId, listingId?, event }` y una `idempotencyKey` **con un UUID por cambio**
+(no `updatedAt` ni el reloj: una edición de solo traducciones no mueve `updatedAt` y el outbox la descartaría). Los
 borradores no revalidan. Eventos: `listing.published`, `listing.reactivated`, `listing.paused`, `listing.closed`,
-`listing.updated` y `property.updated` (lo encola el módulo `property` por cada publicación `published`/`paused`). El
-handler y la llamada al sitio (tags `tenant:<id>:*`) son de **M3-05**; los cambios de medios (M3-04) deben encolar el
-mismo job.
+`listing.updated` y `property.updated` (lo encola el módulo `property` por cada publicación `published`/`paused`) y `media.changed` (M3-04,
+sin `listingId`). El helper `enqueueRevalidation` es el único punto de encolado. El handler
+(`worker/handlers/revalidate.handler.ts`) arma los tags `tenant:<id>:listings|sitemap|locations` y `listing:<id>`,
+llama al sitio por `SiteRevalidator` (`integrations/revalidate`, real y falsa), consolida los jobs repetidos del mismo
+inmueble, reintenta con el backoff del outbox y, al agotar los intentos, encola un `admin_alert`
+(`revalidation.failed`, solo `propertyId`).
 
 ## Límites
 

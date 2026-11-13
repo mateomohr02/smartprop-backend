@@ -1,16 +1,13 @@
-import { QueryTypes, type Sequelize } from "sequelize";
+import type { Sequelize } from "sequelize";
 import { TenantModel } from "../../db/models/tenant.model.js";
+import { createWorkerMaintenanceRepository } from "../../db/repositories/worker-maintenance.repository.js";
 import { assertIdentifier } from "../../db/repositories/catalog-admin.repository.js";
 import type { CatalogReference } from "../../modules/catalog/catalog-references.js";
 import { enqueueRevalidation } from "../../modules/listing/listing.revalidation.js";
 import type { Clock } from "../../shared/clock/index.js";
 import type { RunnerLogger } from "../../shared/outbox/index.js";
 import { sanitizeError } from "../../shared/outbox/index.js";
-import {
-  requireContext,
-  withSystemContext,
-  withTenantContext,
-} from "../../shared/tenancy/index.js";
+import { withSystemContext, withTenantContext } from "../../shared/tenancy/index.js";
 
 export interface ReassignDeps {
   sequelize: Sequelize;
@@ -47,6 +44,7 @@ export async function reassignMergedNeighborhoods(
   options: { tenantIds?: readonly string[] } = {},
 ): Promise<ReassignSummary> {
   const { sequelize, references, logger } = deps;
+  const repository = createWorkerMaintenanceRepository(sequelize);
   const summary: ReassignSummary = { tenants: 0, reassigned: {}, tenantErrors: 0 };
   for (const reference of references) {
     assertIdentifier(reference.table, "tabla");
@@ -66,24 +64,12 @@ export async function reassignMergedNeighborhoods(
   for (const tenantId of tenantIds) {
     try {
       const moved = await withTenantContext(sequelize, tenantId, async () => {
-        const { transaction } = requireContext();
         const counts: Record<string, number> = {};
         for (const reference of references) {
-          const rows = await sequelize.query<{ id: string }>(
-            `UPDATE "${reference.table}" AS t SET "${reference.column}" = n."aliasOfId", "updatedAt" = now()
-             FROM "Neighborhood" AS n
-             WHERE t."${reference.column}" = n."id" AND n."aliasOfId" IS NOT NULL AND t."tenantId" = $1::uuid
-             RETURNING t."id"`,
-            { bind: [tenantId], type: QueryTypes.SELECT, transaction },
-          );
-          counts[reference.table] = rows.length;
-          if (reference.revalidates === "property" && rows.length > 0) {
-            const live = await sequelize.query<{ propertyId: string }>(
-              `SELECT DISTINCT "propertyId" FROM "Listing"
-               WHERE "tenantId" = $1::uuid AND "propertyId" = ANY($2::uuid[]) AND "status" <> 'draft'`,
-              { bind: [tenantId, rows.map((row) => row.id)], type: QueryTypes.SELECT, transaction },
-            );
-            for (const { propertyId } of live) {
+          const ids = await repository.reassignAliasedNeighborhoods(tenantId, reference);
+          counts[reference.table] = ids.length;
+          if (reference.revalidates === "property" && ids.length > 0) {
+            for (const propertyId of await repository.propertiesWithPublicListings(tenantId, ids)) {
               await enqueueRevalidation({ propertyId, event: "property.updated" }, clock);
             }
           }

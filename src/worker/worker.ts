@@ -2,10 +2,7 @@ import { pino } from "pino";
 import { EnvError, loadWorkerEnv, type WorkerEnv } from "../config/env.js";
 import { CloudinaryStorage } from "../integrations/cloudinary/index.js";
 import { HttpSiteRevalidator } from "../integrations/revalidate/index.js";
-import {
-  createCatalogReferenceRegistry,
-  registerDefaultReferences,
-} from "../modules/catalog/catalog-references.js";
+import { createDefaultCatalogReferenceRegistry } from "../modules/catalog/catalog-references.js";
 import { createAesGcmCipher } from "../shared/crypto/index.js";
 import { initModels } from "../db/models/index.js";
 import { createSequelize } from "../db/sequelize.js";
@@ -75,8 +72,7 @@ async function main(): Promise<void> {
     },
   });
 
-  const references = createCatalogReferenceRegistry();
-  registerDefaultReferences(references);
+  const references = createDefaultCatalogReferenceRegistry();
   const storage =
     env.CLOUDINARY_CLOUD_NAME && env.CLOUDINARY_API_KEY && env.CLOUDINARY_API_SECRET
       ? new CloudinaryStorage({

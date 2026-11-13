@@ -14,6 +14,7 @@ import {
   CatalogReferenceError,
   FORBIDDEN_TABLES,
   createCatalogReferenceRegistry,
+  createDefaultCatalogReferenceRegistry,
 } from "./catalog-references.js";
 
 const ID = "5a5a0000-0000-4000-8000-000000000001";
@@ -106,6 +107,19 @@ describe("CatalogReferenceRegistry", () => {
     expect(registry.list()).toEqual([]);
     expect(await registry.reassign(repository, ID, TENANT)).toEqual({});
     expect(repository.reassignReference).not.toHaveBeenCalled();
+  });
+
+  it("las referencias de TENANT (Property) no las toca la fusion: las reasigna el worker", async () => {
+    const registry = createDefaultCatalogReferenceRegistry();
+    registry.register({ table: "Global", column: "neighborhoodId" });
+    expect(registry.tenantReferences().map((r) => r.table)).toEqual(["Property"]);
+    const repository = {
+      reassignReference: vi.fn(() => Promise.resolve(2)),
+      inspectReferenceTable: vi.fn(() => Promise.resolve(OK_TABLE)),
+    };
+    expect(await registry.reassign(repository, ID, TENANT)).toEqual({ Global: 2 });
+    expect(repository.inspectReferenceTable).toHaveBeenCalledTimes(1);
+    expect(repository.reassignReference).toHaveBeenCalledTimes(1);
   });
 
   it("reasigna cada referencia registrada, en orden, y devuelve las filas movidas por tabla", async () => {

@@ -34,14 +34,8 @@ export function toMediaDtos(rows: readonly MediaRow[], storage: MediaStorage): P
   return rows.map((row) => toMediaDto(row, rows, storage));
 }
 
-/**
- * Respuesta de la firma. Ademas del contrato (`MediaSignResponseDto`) lleva `allowedFormats`: el valor firmado de
- * `allowed_formats`, que el navegador debe enviar igual a Cloudinary. TODO(contracts): agregarlo a `packages/shared`.
- */
-export type MediaSignResponse = MediaSignResponseDto & { allowedFormats?: string };
-
 /** Respuesta de la firma: solo lo que necesita el navegador. NUNCA el secreto. */
-export function toSignResponse(signed: SignedUpload): MediaSignResponse {
+export function toSignResponse(signed: SignedUpload): MediaSignResponseDto {
   return {
     cloudName: signed.cloudName,
     apiKey: signed.apiKey,

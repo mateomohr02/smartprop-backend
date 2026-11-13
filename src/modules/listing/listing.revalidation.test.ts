@@ -19,6 +19,7 @@ describe("payload del job de revalidacion", () => {
     "listing.paused",
     "listing.closed",
     "property.updated",
+    "media.changed",
   ];
 
   it.each(events)(

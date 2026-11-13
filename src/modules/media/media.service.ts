@@ -1,6 +1,7 @@
 import type {
   MediaOrderInput,
   MediaRegisterInput,
+  MediaSignResponseDto,
   MediaSignRequest,
   PropertyMediaDto,
   UpdateMediaInput,
@@ -20,7 +21,7 @@ import type { SessionLocals } from "../../shared/http/locals.js";
 import { writeAudit } from "../auth/audit.js";
 import { enqueueRevalidation } from "../listing/listing.revalidation.js";
 import type { MediaConfig } from "./media.config.js";
-import { toMediaDto, toMediaDtos, toSignResponse, type MediaSignResponse } from "./media.mapper.js";
+import { toMediaDto, toMediaDtos, toSignResponse } from "./media.mapper.js";
 import {
   changeBreaksCover,
   deletionBreaksCover,
@@ -50,7 +51,7 @@ export interface MediaService {
     session: SessionLocals,
     propertyId: string,
     input: MediaSignRequest,
-  ): Promise<MediaSignResponse>;
+  ): Promise<MediaSignResponseDto>;
   addUploaded(
     session: SessionLocals,
     propertyId: string,
