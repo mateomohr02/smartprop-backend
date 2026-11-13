@@ -1,6 +1,7 @@
 import type { Client } from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { tenantIsolationPolicy } from "../../src/db/rls.js";
+import { MODEL_REGISTRY, type ModelRegistration } from "../../src/db/tenant-models.js";
 import { countRows, expectSqlState, inContext } from "../../test-utils/db-context.js";
 import { startPostgres, type TestPostgres } from "../../test-utils/postgres.js";
 import { seedTwoTenants, type SeedResult } from "../../test-utils/seed.js";
@@ -87,7 +88,7 @@ describe("aislamiento · roles, RLS y privilegios (Postgres real, rol app)", () 
       for (const row of rows) expect(row.tableowner, row.tablename).toBe("migrator");
     });
 
-    it("app solo tiene SELECT/INSERT/UPDATE/DELETE; AuditLog solo SELECT e INSERT; Tenant sin DELETE", async () => {
+    it("app solo tiene SELECT/INSERT/UPDATE/DELETE; las tablas append-only (AuditLog, ListingStatusHistory) solo SELECT e INSERT; Tenant sin DELETE", async () => {
       const privileges = [
         "SELECT",
         "INSERT",
@@ -106,12 +107,12 @@ describe("aislamiento · roles, RLS y privilegios (Postgres real, rol app)", () 
             `SELECT has_table_privilege('app', format('%I', $1::text), $2) AS ok`,
             [tablename, privilege],
           );
-          const expected =
-            tablename === "AuditLog"
-              ? ["SELECT", "INSERT"]
-              : tablename === "Tenant"
-                ? ["SELECT", "INSERT", "UPDATE"]
-                : ["SELECT", "INSERT", "UPDATE", "DELETE"];
+          // Los privilegios reducidos se declaran en MODEL_REGISTRY (appPrivileges) y se comparan con la base.
+          const registration = (MODEL_REGISTRY as Record<string, ModelRegistration>)[tablename];
+          const expected: readonly string[] =
+            tablename === "Tenant"
+              ? ["SELECT", "INSERT", "UPDATE"]
+              : (registration?.appPrivileges ?? ["SELECT", "INSERT", "UPDATE", "DELETE"]);
           expect(rows[0]!.ok, `${tablename} ${privilege}`).toBe(expected.includes(privilege));
         }
       }
@@ -194,8 +195,15 @@ describe("aislamiento · roles, RLS y privilegios (Postgres real, rol app)", () 
           "AuditLog",
           "ErrorLog",
           "Invitation",
+          "Listing",
+          "ListingStatusHistory",
+          "ListingTranslation",
           "OutboxJob",
           "PasswordResetToken",
+          "Property",
+          "PropertyAmenity",
+          "PropertyMedia",
+          "PropertyRoom",
           "RefreshToken",
           "Tenant",
           "User",

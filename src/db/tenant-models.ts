@@ -30,6 +30,12 @@ export interface ModelRegistration {
   readonly superadminAuditInsert?: true;
   readonly superadminSelf?: { readonly column: "id" | "userId"; readonly create: boolean };
   readonly globalRls?: "read-all" | "neighborhood";
+  /**
+   * Privilegios del rol `app` si no son los cuatro (SELECT, INSERT, UPDATE, DELETE): tablas append-only
+   * (`AuditLog`, `ListingStatusHistory`) o que no se actualizan (`PropertyAmenity`). La suite de
+   * aislamiento los compara con los privilegios reales de la base.
+   */
+  readonly appPrivileges?: readonly ("SELECT" | "INSERT" | "UPDATE" | "DELETE")[];
 }
 
 export const MODEL_REGISTRY = {
@@ -43,9 +49,18 @@ export const MODEL_REGISTRY = {
     superadminRead: true,
     nullInsert: true,
     superadminAuditInsert: true,
+    appPrivileges: ["SELECT", "INSERT"],
   },
   ErrorLog: { scope: "tenant-column", superadminRead: true, nullInsert: true },
   OutboxJob: { scope: "tenant-column", superadminRead: true, nullInsert: true },
+  // Inventario (M3-02, migracion 015). Sin acceso de superadmin ni de system: D20 no les da inventario.
+  Property: { scope: "tenant-column" },
+  PropertyMedia: { scope: "tenant-column" },
+  PropertyRoom: { scope: "tenant-column" },
+  PropertyAmenity: { scope: "tenant-column", appPrivileges: ["SELECT", "INSERT", "DELETE"] },
+  Listing: { scope: "tenant-column" },
+  ListingTranslation: { scope: "tenant-column" },
+  ListingStatusHistory: { scope: "tenant-column", appPrivileges: ["SELECT", "INSERT"] },
   LoginRateLimit: { scope: "global" },
   Country: { scope: "global", globalRls: "read-all" },
   Province: { scope: "global", globalRls: "read-all" },

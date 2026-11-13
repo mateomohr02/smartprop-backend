@@ -240,9 +240,10 @@ describe("outbox · alertas globales (tenantId nulo) bajo contexto system (Postg
         "Tenant.system_read",
         "Tenant.system_update",
       ]);
-      // La 014 y la 013 (catalogos) y la 011 (endurecimiento de auth) van encima de la 010: se revierten primero.
-      const reverted = await api.down({ step: 4 });
+      // La 015 (inventario), la 014 y la 013 (catalogos) y la 011 (endurecimiento de auth) van encima de la 010: se revierten primero.
+      const reverted = await api.down({ step: 5 });
       expect(reverted.map((m) => m.name)).toEqual([
+        "015-inventory",
         "014-catalog-alias-names",
         "013-catalog",
         "011-auth-hardening",
