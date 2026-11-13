@@ -21,6 +21,19 @@ const cloudProd = {
 };
 
 describe("loadEnv", () => {
+  it("pools de conexiones (M3-08): configurables y acotados", () => {
+    expect(
+      loadEnv({
+        ...valid,
+        DB_POOL_MAX: "30",
+        DB_RATE_LIMIT_POOL_MAX: "8",
+        DB_POOL_ACQUIRE_MS: "2000",
+      }),
+    ).toMatchObject({ DB_POOL_MAX: 30, DB_RATE_LIMIT_POOL_MAX: 8, DB_POOL_ACQUIRE_MS: 2000 });
+    expect(() => loadEnv({ ...valid, DB_POOL_ACQUIRE_MS: "100" })).toThrow(EnvError);
+    expect(() => loadEnv({ ...valid, DB_RATE_LIMIT_POOL_MAX: "0" })).toThrow(EnvError);
+  });
+
   it("parsea un entorno valido y aplica defaults", () => {
     const env = loadEnv(valid);
     expect(env).toEqual({
@@ -29,6 +42,9 @@ describe("loadEnv", () => {
       DATABASE_URL: dbUrl,
       LOG_LEVEL: "info",
       CORS_ORIGINS: [],
+      DB_POOL_MAX: 20,
+      DB_RATE_LIMIT_POOL_MAX: 5,
+      DB_POOL_ACQUIRE_MS: 5_000,
       LOGIN_RATE_LIMIT_MAX: 10,
       LOGIN_RATE_LIMIT_WINDOW_MS: 900_000,
       ERROR_ALERT_INTERVAL_MS: 3_600_000,

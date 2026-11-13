@@ -24,6 +24,18 @@ const EnvSchema = z.object({
         .filter((origin) => origin.length > 0),
     )
     .pipe(z.array(z.url())),
+  /**
+   * Pools de conexiones por proceso (M3-08). `DB_POOL_MAX`: conexiones de la API (cada request autenticado
+   * retiene UNA durante toda su transaccion). `DB_RATE_LIMIT_POOL_MAX`: pool APARTE solo para los contadores del
+   * rate limit; separado a proposito: si compartiera el pool con las transacciones de los requests, N requests
+   * en vuelo retendrian N conexiones esperando otra para su limitador (espera circular hasta el timeout).
+   * `DB_POOL_ACQUIRE_MS`: espera maxima por una conexion antes de fallar.
+   * Presupuesto: (DB_POOL_MAX + DB_RATE_LIMIT_POOL_MAX) x replicas web + pool del worker (5) + migrador (2)
+   * debe quedar por debajo de `max_connections` de Postgres (100 en Railway: 2 x 25 + 5 + 2 = 57).
+   */
+  DB_POOL_MAX: z.coerce.number().int().min(2).max(100).default(20),
+  DB_RATE_LIMIT_POOL_MAX: z.coerce.number().int().min(1).max(50).default(5),
+  DB_POOL_ACQUIRE_MS: z.coerce.number().int().min(500).max(60_000).default(5_000),
   /** Sal del hash (HMAC) de las claves de rate limit: sin ella un email o IP seria recuperable del hash. */
   RATE_LIMIT_HASH_SALT: z.string().min(16, "debe tener al menos 16 caracteres").optional(),
   /** SEC-07: intentos de login permitidos por clave y ventana. */
