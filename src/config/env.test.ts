@@ -75,6 +75,8 @@ describe("loadEnv", () => {
       MEDIA_RATE_LIMIT_USER_PER_HOUR: 200,
       INVENTORY_WRITE_RATE_LIMIT_TENANT_PER_MINUTE: 600,
       INVENTORY_WRITE_RATE_LIMIT_USER_PER_MINUTE: 120,
+      PUBLIC_RATE_LIMIT_IP_PER_MINUTE: 12_000,
+      PUBLIC_RATE_LIMIT_TENANT_PER_MINUTE: 6_000,
       MEDIA_GLOBAL_RATE_LIMIT_PER_HOUR: 1500,
       MEDIA_VERIFY_CONCURRENCY: 4,
       MEDIA_VERIFY_BUDGET_MS: 3000,
@@ -697,6 +699,24 @@ describe("loadBootstrapEnv", () => {
     for (const bad of [
       { INVENTORY_WRITE_RATE_LIMIT_TENANT_PER_MINUTE: "0" },
       { INVENTORY_WRITE_RATE_LIMIT_USER_PER_MINUTE: "1.5" },
+    ]) {
+      expect(() => loadEnv({ ...valid, ...bad })).toThrow(Object.keys(bad)[0]!);
+    }
+  });
+
+  it("sitio publico: los limites de las rutas /public son configurables y se validan", () => {
+    const env = loadEnv({
+      ...valid,
+      PUBLIC_RATE_LIMIT_IP_PER_MINUTE: "500",
+      PUBLIC_RATE_LIMIT_TENANT_PER_MINUTE: "100",
+    });
+    expect(env).toMatchObject({
+      PUBLIC_RATE_LIMIT_IP_PER_MINUTE: 500,
+      PUBLIC_RATE_LIMIT_TENANT_PER_MINUTE: 100,
+    });
+    for (const bad of [
+      { PUBLIC_RATE_LIMIT_IP_PER_MINUTE: "0" },
+      { PUBLIC_RATE_LIMIT_TENANT_PER_MINUTE: "1.5" },
     ]) {
       expect(() => loadEnv({ ...valid, ...bad })).toThrow(Object.keys(bad)[0]!);
     }

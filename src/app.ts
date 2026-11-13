@@ -17,6 +17,11 @@ import { registerMediaRoutes } from "./modules/media/media.routes.js";
 import type { InventoryConfig } from "./modules/listing/listing.config.js";
 import { registerListingRoutes } from "./modules/listing/listing.routes.js";
 import { registerPropertyRoutes } from "./modules/property/property.routes.js";
+import type {
+  PublicSiteConfig,
+  SiteFeatureSource,
+} from "./modules/public-site/public-site.config.js";
+import { registerPublicSiteRoutes } from "./modules/public-site/public-site.routes.js";
 import { registerUserRoutes } from "./modules/user/user.routes.js";
 import { createHealthService, type HealthCheck } from "./modules/health/health.service.js";
 import { registerHealthRoutes } from "./modules/health/health.routes.js";
@@ -61,6 +66,16 @@ export interface SecurityDeps {
   media?: { storage: MediaStorage; config?: Partial<MediaConfig> };
   /** Ajustes de los modulos `property` y `listing` (limites de escritura, base de las URLs de medios). */
   inventory?: Partial<InventoryConfig>;
+  /**
+   * Rutas publicas de lectura del sitio (M4-02): secreto de desplazamiento de la ubicacion aproximada
+   * (obligatorio), features del tenant (por defecto cerrado hasta M8) y limites. Sin esto las rutas
+   * `/public/site|listings|locations|sitemap` no se registran (arneses que no las prueban); `server.ts` siempre lo pasa.
+   */
+  publicSite?: {
+    locationKey: Buffer | string;
+    features?: SiteFeatureSource;
+    config?: Partial<PublicSiteConfig>;
+  };
   /** Vida de las invitaciones (dias). */
   invitationTtlDays?: number;
   /**
@@ -170,6 +185,14 @@ export function registerModuleRoutes(
   };
   registerListingRoutes(registry, inventory);
   registerPropertyRoutes(registry, inventory);
+  if (security.publicSite) {
+    registerPublicSiteRoutes(registry, {
+      sequelize: security.sequelize,
+      locationKey: security.publicSite.locationKey,
+      features: security.publicSite.features,
+      config: security.publicSite.config,
+    });
+  }
   return { observability: auth.observability };
 }
 

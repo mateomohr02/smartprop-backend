@@ -54,6 +54,7 @@ const EXPECTED_TABLES = [
   "RefreshToken",
   "RoomType",
   "Tenant",
+  "TenantSite",
   "User",
 ];
 
@@ -75,6 +76,7 @@ const EXPECTED_TENANT_ID_TABLES: Record<string, "NOT NULL" | "NULLABLE"> = {
   PropertyMedia: "NOT NULL",
   PropertyRoom: "NOT NULL",
   RefreshToken: "NULLABLE",
+  TenantSite: "NOT NULL",
   User: "NULLABLE",
 };
 

@@ -1,11 +1,12 @@
 import { randomBytes } from "node:crypto";
-import type { UserRole } from "@smartprop/shared";
+import { FEATURE_KEYS, type UserRole } from "@smartprop/shared";
 import type { Express } from "express";
 import type { Client } from "pg";
 import { pino } from "pino";
 import type { Sequelize } from "sequelize";
 import { createApp } from "../src/app.js";
 import { MODEL_REGISTRY, tenantColumnTables } from "../src/db/tenant-models.js";
+import type { SiteFeatureSource } from "../src/modules/public-site/public-site.config.js";
 import type { FakeClock } from "../src/shared/clock/index.js";
 import type { Cipher } from "../src/shared/crypto/index.js";
 import { createRouteRegistry, type RouteRegistry } from "../src/shared/http/route-registry.js";
@@ -30,6 +31,11 @@ export type PanelRole = Extract<UserRole, "owner" | "admin" | "agent">;
 
 /** Plan de prueba: todas las features habilitadas (la suite prueba aislamiento, no planes). */
 const ALLOW_ALL_FEATURES: FeatureGate = { isEnabled: () => Promise.resolve(true) };
+
+/** Plan de prueba del sitio publico: segundo idioma y blog habilitados (A usa espanol y portugues). */
+const ALLOW_ALL_SITE_FEATURES: SiteFeatureSource = {
+  enabledFeatures: () => Promise.resolve([...FEATURE_KEYS]),
+};
 
 export interface SignOptions {
   method: string;
@@ -125,6 +131,8 @@ export async function startIsolationWorld(): Promise<IsolationWorld> {
         siteSignatureToleranceSeconds: 60,
         featureGate: ALLOW_ALL_FEATURES,
         media: { storage: harness.mediaStorage },
+        // Rutas publicas del sitio (M4-02) con el cableado de produccion; features habilitadas (como ALLOW_ALL_FEATURES).
+        publicSite: { locationKey: randomBytes(32), features: ALLOW_ALL_SITE_FEATURES },
       },
       ...(extraRoutes ? { extraRoutes } : {}),
     });

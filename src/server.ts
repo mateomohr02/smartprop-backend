@@ -11,6 +11,7 @@ import {
   warmUpPasswordHashing,
 } from "./shared/crypto/index.js";
 import { createMediaStorage } from "./integrations/cloudinary/index.js";
+import { deriveLocationKey } from "./modules/public-site/location-privacy.js";
 import { createErrorLogService } from "./shared/errorlog/index.js";
 import { createChallengeService, createJwtService } from "./shared/jwt/index.js";
 import { createRateLimiter } from "./shared/ratelimit/index.js";
@@ -122,6 +123,15 @@ function main(): void {
       inventory: {
         writePerTenantPerMinute: env.INVENTORY_WRITE_RATE_LIMIT_TENANT_PER_MINUTE,
         writePerUserPerMinute: env.INVENTORY_WRITE_RATE_LIMIT_USER_PER_MINUTE,
+      },
+      publicSite: {
+        // Subclave de la clave maestra: el desplazamiento de la ubicacion aproximada no es reversible sin ella.
+        locationKey: deriveLocationKey(secrets.encryptionKeys[0] ?? ""),
+        config: {
+          ipPerMinute: env.PUBLIC_RATE_LIMIT_IP_PER_MINUTE,
+          tenantPerMinute: env.PUBLIC_RATE_LIMIT_TENANT_PER_MINUTE,
+        },
+        // TODO(M8): sin `Subscription`/`TenantFeature` el sitio se sirve sin features (falla cerrado).
       },
       invitationTtlDays: env.INVITATION_TTL_DAYS,
       siteSignatureToleranceSeconds: env.SITE_SIGNATURE_TOLERANCE_SECONDS,

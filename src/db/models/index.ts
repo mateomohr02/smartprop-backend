@@ -23,6 +23,7 @@ import { ProvinceModel } from "./province.model.js";
 import { RefreshTokenModel } from "./refresh-token.model.js";
 import { RoomTypeModel } from "./room-type.model.js";
 import { TenantModel } from "./tenant.model.js";
+import { TenantSiteModel } from "./tenant-site.model.js";
 import { UserModel } from "./user.model.js";
 
 export {
@@ -49,6 +50,7 @@ export {
   RefreshTokenModel,
   RoomTypeModel,
   TenantModel,
+  TenantSiteModel,
   UserModel,
 };
 
@@ -72,6 +74,8 @@ export function initModels(sequelize: Sequelize) {
     ListingModel,
     ListingTranslationModel,
     ListingStatusHistoryModel,
+    // Sitio publico (M4-02): configuracion publicada del sitio del tenant (solo lectura para `app`).
+    TenantSiteModel,
     // Catalogos globales (D9): sin tenantId, con RLS propia (ver tenant-models.ts y la migracion 013).
     CountryModel,
     ProvinceModel,

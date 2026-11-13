@@ -1,4 +1,5 @@
 import type { Client } from "pg";
+import { defaultSiteConfig } from "../src/db/seeds/data/default-site-config.js";
 
 export interface SeededTenant {
   id: string;
@@ -17,6 +18,9 @@ export interface SeededTenant {
   errorLogId: string;
   outboxId: string;
   siteKey: string;
+  /** Dominio propio y nombre comercial del sitio publicado (M4-02): identifican al tenant en las respuestas publicas. */
+  domain: string;
+  brandName: string;
   /** Inventario sembrado (M3-02): una propiedad con sus hijos y una publicacion publicada con su historial. */
   propertyId: string;
   mediaId: string;
@@ -139,11 +143,24 @@ async function seedTenant(
 ): Promise<SeededTenant> {
   const slug = `inmo-${key}`;
   const siteKey = `enc:site-key-${key}`;
+  const domain = `${slug}.example.com`;
   const tenantId = await id(
     client,
-    `INSERT INTO "Tenant" ("slug","timezone","status","siteApiKeyEnc")
-     VALUES ($1,'America/Argentina/Cordoba','active',$2) RETURNING "id"`,
-    [slug, siteKey],
+    `INSERT INTO "Tenant" ("slug","timezone","status","siteApiKeyEnc","domain")
+     VALUES ($1,'America/Argentina/Cordoba','active',$2,$3) RETURNING "id"`,
+    [slug, siteKey, domain],
+  );
+  // Sitio publicado (M4-02): A con espanol y portugues, B solo espanol (como los tenants de los E2E).
+  const brandName = `Inmobiliaria ${key.toUpperCase()} de prueba`;
+  await client.query(
+    `INSERT INTO "TenantSite" ("tenantId","draftConfig","publishedConfig","publishedVersion","publishedAt")
+     VALUES ($1,$2::jsonb,$2::jsonb,1,'2026-11-10T12:00:00Z')`,
+    [
+      tenantId,
+      JSON.stringify(
+        defaultSiteConfig({ brandName, locales: key === "a" ? ["es", "pt"] : ["es"] }),
+      ),
+    ],
   );
   const user = (role: string, email: string) =>
     id(
@@ -215,6 +232,8 @@ async function seedTenant(
     errorLogId,
     outboxId,
     siteKey,
+    domain,
+    brandName,
   };
 }
 

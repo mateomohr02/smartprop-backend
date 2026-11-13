@@ -100,9 +100,10 @@ describe("migracion 009 · User.name, Invitation.name y unicidad de ErrorLog (Po
     it("`down` de 009 quita name y restaura el unico global; `up` rellena name desde el email", async () => {
       await migrator.query(`DELETE FROM "ErrorLog"`);
       const migratorApi = createMigrator(sequelize);
-      // La 015, la 014, la 013, la 011 y la 010 se revierten primero; esta prueba solo ejercita la 009.
-      const reverted = await migratorApi.down({ step: 7 });
+      // La 017, la 016, la 015, la 014, la 013, la 011 y la 010 se revierten primero; esta prueba solo ejercita la 009.
+      const reverted = await migratorApi.down({ step: 8 });
       expect(reverted.map((m) => m.name)).toEqual([
+        "017-tenant-site",
         "016-property-media-unique",
         "015-inventory",
         "014-catalog-alias-names",

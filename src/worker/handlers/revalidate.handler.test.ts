@@ -1,3 +1,4 @@
+import { buildRevalidationTags as sharedBuildRevalidationTags } from "@smartprop/shared";
 import { describe, expect, it } from "vitest";
 import { buildRevalidationTags } from "./revalidate.handler.js";
 
@@ -10,6 +11,10 @@ describe("buildRevalidationTags (L08)", () => {
       "listing:a",
       "listing:b",
     ]);
+  });
+
+  it("es la misma funcion que usa el sitio (una sola definicion en @smartprop/shared)", () => {
+    expect(buildRevalidationTags).toBe(sharedBuildRevalidationTags);
   });
 
   it("sin publicaciones solo los del tenant", () => {

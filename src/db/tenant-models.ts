@@ -61,6 +61,8 @@ export const MODEL_REGISTRY = {
   Listing: { scope: "tenant-column" },
   ListingTranslation: { scope: "tenant-column" },
   ListingStatusHistory: { scope: "tenant-column", appPrivileges: ["SELECT", "INSERT"] },
+  // Sitio publico (M4-02, migracion 017). Lectura del superadmin (D20); `app` solo SELECT hasta M9.
+  TenantSite: { scope: "tenant-column", superadminRead: true, appPrivileges: ["SELECT"] },
   LoginRateLimit: { scope: "global" },
   Country: { scope: "global", globalRls: "read-all" },
   Province: { scope: "global", globalRls: "read-all" },

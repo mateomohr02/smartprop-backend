@@ -106,7 +106,7 @@ export function auditCoverage(
  * HTTP y marcadores
  * ---------------------------------------------------------------------------------------------- */
 
-interface Reply {
+export interface Reply {
   status: number;
   text: string;
   message: unknown;
@@ -128,7 +128,7 @@ function withQuery(path: string, query?: Record<string, string>): string {
   return `${path}?${new URLSearchParams(query).toString()}`;
 }
 
-async function call(
+export async function call(
   app: Express,
   method: HttpMethod,
   url: string,
@@ -192,14 +192,14 @@ export function userDataMarkers(world: IsolationWorld): string[] {
   return markers;
 }
 
-function scan(label: string, text: string, markers: readonly string[], out: string[]): void {
+export function scan(label: string, text: string, markers: readonly string[], out: string[]): void {
   const leaked = markers.filter((marker) => text.includes(marker));
   if (leaked.length > 0) {
     out.push(`${label}: la respuesta contiene datos que no le corresponden: ${leaked.join(", ")}`);
   }
 }
 
-const shape = (reply: Reply): string =>
+export const shape = (reply: Reply): string =>
   JSON.stringify({ status: reply.status, message: reply.message, code: reply.code });
 
 const fmt = (statuses: readonly number[]): string => statuses.join(" o ");
@@ -464,6 +464,7 @@ export async function runPublicCase(
 ): Promise<string[]> {
   const out: string[] = [];
   const key = routeKey(route);
+  await entry.prepare?.(world);
   const fixtures: ParamFixtures = (await entry.params?.(world)) ?? {};
   const paramNames = [...route.path.matchAll(/:([A-Za-z_][A-Za-z0-9_]*)/g)].map((m) => m[1]!);
   for (const name of paramNames) {
@@ -551,7 +552,19 @@ export async function runPublicCase(
       `${key} · control firmado por A: respondio ${control.status}, se esperaba ${fmt(entry.ownStatus)}`,
     );
   }
-  scan(`${key} · control firmado por A`, control.text, tenantMarkers(world, "b"), out);
+  scan(
+    `${key} · control firmado por A`,
+    control.text,
+    [...tenantMarkers(world, "b"), ...(entry.forbidMarkers?.(world) ?? [])],
+    out,
+  );
+  for (const marker of entry.expectOwnMarkers?.(world) ?? []) {
+    if (!control.text.includes(marker)) {
+      out.push(
+        `${key} · control firmado por A: no devolvio ${marker} (un dato propio); el control es vacuo`,
+      );
+    }
+  }
 
   const changedB = diffSnapshots(beforeB, await snapshotTenant(world.migrator, b));
   if (changedB.length > 0) out.push(`${key}: el tenant B CAMBIO: ${changedB.join(", ")}`);

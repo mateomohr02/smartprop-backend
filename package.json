@@ -20,7 +20,8 @@
     "db:migrate": "tsx src/db/migrate.ts up",
     "db:migrate:undo": "tsx src/db/migrate.ts down",
     "db:migrate:undo:all": "tsx src/db/migrate.ts down --all",
-    "db:seed:geo": "tsx src/db/seeds/seed-geo-cli.ts"
+    "db:seed:geo": "tsx src/db/seeds/seed-geo-cli.ts",
+    "db:seed:site": "tsx src/db/seeds/seed-site-cli.ts"
   },
   "dependencies": {
     "@smartprop/shared": "workspace:*",

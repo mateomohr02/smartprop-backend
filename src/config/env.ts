@@ -135,6 +135,12 @@ const EnvSchema = z.object({
   /** Inventario (M3-03): escrituras (alta, edicion, baja, duplicar, transiciones) por minuto, por inmobiliaria y por usuario. */
   INVENTORY_WRITE_RATE_LIMIT_TENANT_PER_MINUTE: z.coerce.number().int().min(1).default(600),
   INVENTORY_WRITE_RATE_LIMIT_USER_PER_MINUTE: z.coerce.number().int().min(1).default(120),
+  /**
+   * Sitio publico (M4-02): pedidos por minuto de las rutas `/public/*` de lectura. Por IP (antes de la firma;
+   * generoso: los servidores de Vercel comparten IPs de salida entre sitios) y por tenant (despues de la firma).
+   */
+  PUBLIC_RATE_LIMIT_IP_PER_MINUTE: z.coerce.number().int().min(1).default(12_000),
+  PUBLIC_RATE_LIMIT_TENANT_PER_MINUTE: z.coerce.number().int().min(1).default(6_000),
   /** Registros por hora de TODA la API contra la Admin API de Cloudinary (cuota de la cuenta). */
   MEDIA_GLOBAL_RATE_LIMIT_PER_HOUR: z.coerce.number().int().min(1).default(1500),
   /** Verificaciones simultaneas contra Cloudinary por proceso (retienen una conexion del pool; sin cola). */

@@ -1,0 +1,483 @@
+import type {
+  CatalogSlug,
+  ListingLocale,
+  ListingOperation,
+  ListingSort,
+  ListingStatus,
+  PriceCurrency,
+  TranslationStatus,
+} from "@smartprop/shared";
+import { QueryTypes, type Sequelize } from "sequelize";
+import { requireContext, requireTenantId } from "../../shared/tenancy/index.js";
+
+/**
+ * Acceso SQL de las rutas PUBLICAS del sitio (M4-02). SQL crudo permitido solo aca (y en el resto de
+ * `src/db`). Todo corre en la transaccion del contexto (RLS filtra por tenant) y ademas lleva `tenantId = $1`
+ * explicito con el del contexto (nunca el del request). Nada del visitante se interpola: slugs, monedas y
+ * numeros viajan como parametros; lo unico que se compone son fragmentos fijos.
+ *
+ * Reglas de privacidad que viven AQUI (la base nunca entrega lo que el visitante no puede ver):
+ *  - `priceVisible = false`: el monto y la moneda salen como NULL desde la consulta, y esa publicacion NO
+ *    participa de ningun filtro ni orden por precio (ni siquiera de `currency`): si no, un visitante
+ *    deduciria el monto oculto por biseccion (RN-06, `listing-filters.ts`).
+ *  - Solo `published` con traduccion publica en el idioma pedido (principal, o `approved`).
+ *  - Las consultas del listado y del mapa no seleccionan la direccion; el mapa y el detalle traen las
+ *    coordenadas reales solo para que el servicio las desplace (o no) segun `showExactLocation`.
+ *  - Nunca se seleccionan `agentId`, ids de medios, ids de usuario ni datos de leads.
+ */
+
+/** Traduccion publica: el idioma principal no pasa por aprobacion; cualquier otro, solo si es `approved`. */
+const PUBLIC_TRANSLATION = `(t."locale" = $3::text OR t."status" = 'approved')`;
+
+const FROM = `
+  FROM "Listing" l
+  JOIN "Property" p ON p."id" = l."propertyId" AND p."tenantId" = l."tenantId"
+  JOIN "PropertyType" pt ON pt."id" = p."propertyTypeId"
+  JOIN "ListingTranslation" t ON t."listingId" = l."id" AND t."tenantId" = l."tenantId"
+  LEFT JOIN "Locality" loc ON loc."id" = p."localityId"
+  LEFT JOIN "Neighborhood" nb ON nb."id" = p."neighborhoodId"`;
+
+/** Monto y moneda SOLO si el precio es publico: para un precio oculto la base devuelve NULL. */
+const VISIBLE_AMOUNT = `CASE WHEN l."priceVisible" THEN l."priceAmount" END`;
+const VISIBLE_CURRENCY = `CASE WHEN l."priceVisible" THEN l."priceCurrency" END`;
+
+export interface PublicListingFilter {
+  /** Idioma pedido (ya validado como habilitado por el servicio). */
+  locale: ListingLocale;
+  /** Idioma principal del sitio: la traduccion en ese idioma no necesita aprobacion. */
+  defaultLocale: ListingLocale;
+  operation?: ListingOperation | undefined;
+  propertyType?: CatalogSlug | undefined;
+  localityId?: string | undefined;
+  neighborhood?: CatalogSlug | undefined;
+  currency?: PriceCurrency | undefined;
+  /** Unidad minima de `currency`. */
+  priceMin?: number | undefined;
+  priceMax?: number | undefined;
+  rooms?: number | undefined;
+  bedrooms?: number | undefined;
+  featured?: boolean | undefined;
+}
+
+/** Arma el WHERE y los parametros (pura, probable sin base). `$1` tenant, `$2` idioma, `$3` idioma principal. */
+export function buildPublicListingFilter(
+  tenantId: string,
+  filter: PublicListingFilter,
+): { where: string; bind: unknown[] } {
+  const bind: unknown[] = [tenantId, filter.locale, filter.defaultLocale];
+  const param = (value: unknown, cast: string): string => {
+    bind.push(value);
+    return `$${String(bind.length)}::${cast}`;
+  };
+  const conditions = [
+    `l."tenantId" = $1::uuid`,
+    `l."status" = 'published'`,
+    `t."locale" = $2::text`,
+    PUBLIC_TRANSLATION,
+  ];
+  if (filter.operation) conditions.push(`l."operation" = ${param(filter.operation, "text")}`);
+  if (filter.propertyType) conditions.push(`pt."slug" = ${param(filter.propertyType, "text")}`);
+  if (filter.localityId) conditions.push(`p."localityId" = ${param(filter.localityId, "uuid")}`);
+  if (filter.neighborhood) conditions.push(`nb."slug" = ${param(filter.neighborhood, "text")}`);
+  if (filter.rooms !== undefined) conditions.push(`p."rooms" >= ${param(filter.rooms, "integer")}`);
+  if (filter.bedrooms !== undefined) {
+    conditions.push(`p."bedrooms" >= ${param(filter.bedrooms, "integer")}`);
+  }
+  if (filter.featured !== undefined) {
+    conditions.push(`l."isFeatured" = ${param(filter.featured, "boolean")}`);
+  }
+  if (filter.currency) {
+    // Cualquier consulta por moneda (o precio) deja afuera los precios ocultos: ver cabecera.
+    conditions.push(
+      `l."priceVisible" = true`,
+      `l."priceCurrency" = ${param(filter.currency, "text")}`,
+    );
+    if (filter.priceMin !== undefined) {
+      conditions.push(`l."priceAmount" >= ${param(filter.priceMin, "bigint")}`);
+    }
+    if (filter.priceMax !== undefined) {
+      conditions.push(`l."priceAmount" <= ${param(filter.priceMax, "bigint")}`);
+    }
+  }
+  return { where: conditions.join(" AND "), bind };
+}
+
+/**
+ * Orden del listado. El orden por precio exige moneda (y entonces solo hay precios visibles, ver arriba): sin
+ * moneda cae a "recientes" aunque el llamador pida otra cosa (defensa en profundidad: un orden por precio
+ * jamas toca una publicacion con precio oculto).
+ */
+export function publicListingOrder(sort: ListingSort, currency: PriceCurrency | undefined): string {
+  const recent = `l."publishedAt" DESC NULLS LAST, l."id"`;
+  if (!currency || sort === "recent") return recent;
+  return `l."priceAmount" ${sort === "price_asc" ? "ASC" : "DESC"}, ${recent}`;
+}
+
+export interface PublicMediaRow {
+  type: "image" | "video" | "floorplan";
+  cloudinaryId: string;
+  position: number;
+  altByLocale: Partial<Record<ListingLocale, string>>;
+}
+
+export interface PublicCardRow {
+  id: string;
+  operation: ListingOperation;
+  slug: string;
+  title: string;
+  priceAmount: number | null;
+  priceCurrency: PriceCurrency | null;
+  propertyTypeName: string;
+  propertyTypeSlug: string;
+  localityId: string | null;
+  neighborhoodName: string | null;
+  neighborhoodSlug: string | null;
+  coveredM2: number | null;
+  totalM2: number | null;
+  rooms: number | null;
+  bedrooms: number | null;
+  bathrooms: number | null;
+  isFeatured: boolean;
+  cover: PublicMediaRow | null;
+}
+
+export interface PublicMapRow {
+  id: string;
+  operation: ListingOperation;
+  slug: string;
+  title: string;
+  priceAmount: number | null;
+  priceCurrency: PriceCurrency | null;
+  propertyId: string;
+  lat: number;
+  lng: number;
+  showExactLocation: boolean;
+  thumbnail: PublicMediaRow | null;
+}
+
+/** Localidad con publicaciones activas del tenant (para el slug publico y el filtro "Ubicacion"). */
+export interface ActiveLocalityRow {
+  localityId: string;
+  slug: string;
+  name: string;
+  provinceSlug: string;
+  provinceName: string;
+  departmentSlug: string;
+}
+
+export interface LocationCountRow {
+  localityId: string;
+  neighborhoodSlug: string | null;
+  neighborhoodName: string | null;
+  count: number;
+}
+
+export interface TranslationRow {
+  locale: ListingLocale;
+  status: TranslationStatus;
+  slug: string;
+  title: string;
+  description: string;
+  updatedAt: Date;
+}
+
+export interface ListingByUrlRow {
+  id: string;
+  status: ListingStatus;
+}
+
+export interface PublicDetailRow {
+  id: string;
+  propertyId: string;
+  operation: ListingOperation;
+  priceAmount: number | null;
+  priceCurrency: PriceCurrency | null;
+  expensesAmountArs: number | null;
+  isFeatured: boolean;
+  publishedAt: Date | null;
+  updatedAt: Date;
+  propertyTypeName: string;
+  propertyTypeSlug: string;
+  localityId: string | null;
+  neighborhoodName: string | null;
+  neighborhoodSlug: string | null;
+  address: string;
+  lat: number | null;
+  lng: number | null;
+  showExactLocation: boolean;
+  coveredM2: number | null;
+  totalM2: number | null;
+  rooms: number | null;
+  bedrooms: number | null;
+  bathrooms: number | null;
+  ageYears: number | null;
+  condition: string | null;
+}
+
+export interface SitemapRow {
+  id: string;
+  operation: ListingOperation;
+  updatedAt: Date;
+  locale: ListingLocale;
+  status: TranslationStatus;
+  slug: string;
+  title: string;
+}
+
+/** Tope del sitemap (el protocolo admite 50.000 URLs por archivo). */
+export const SITEMAP_MAX_LISTINGS = 5_000;
+
+const toNumber = (value: unknown): number | null =>
+  value === null || value === undefined ? null : Number(value);
+
+interface RawMedia {
+  mediaType: string | null;
+  mediaCloudinaryId: string | null;
+  mediaPosition: number | null;
+  mediaAlt: Partial<Record<ListingLocale, string>> | null;
+}
+
+function toMedia(row: RawMedia): PublicMediaRow | null {
+  if (row.mediaCloudinaryId === null || row.mediaType === null || row.mediaPosition === null) {
+    return null;
+  }
+  return {
+    type: row.mediaType as PublicMediaRow["type"],
+    cloudinaryId: row.mediaCloudinaryId,
+    position: row.mediaPosition,
+    altByLocale: row.mediaAlt ?? {},
+  };
+}
+
+/** Primer medio (por posicion) de un inmueble del tipo dado, sin ids ni fechas. */
+const mediaLateral = (alias: string, type: "image"): string => `
+  LEFT JOIN LATERAL (
+    SELECT m."type" AS "mediaType", m."cloudinaryId" AS "mediaCloudinaryId",
+           m."position" AS "mediaPosition", m."altByLocale" AS "mediaAlt"
+    FROM "PropertyMedia" m
+    WHERE m."propertyId" = p."id" AND m."tenantId" = p."tenantId" AND m."type" = '${type}'
+    ORDER BY m."position" LIMIT 1
+  ) ${alias} ON true`;
+
+export function createPublicListingRepository(sequelize: Sequelize) {
+  const query = <T extends object>(sql: string, bind: unknown[]): Promise<T[]> =>
+    sequelize.query<T>(sql, {
+      bind,
+      type: QueryTypes.SELECT,
+      transaction: requireContext().transaction,
+    });
+
+  return {
+    /** Una pagina del listado publico y el total con los mismos filtros. */
+    async searchCards(
+      filter: PublicListingFilter,
+      options: { sort: ListingSort; limit: number; offset: number },
+    ): Promise<{ rows: PublicCardRow[]; total: number }> {
+      const { where, bind } = buildPublicListingFilter(requireTenantId(), filter);
+      const total = await query<{ total: string }>(
+        `SELECT count(*)::text AS total ${FROM} WHERE ${where}`,
+        bind,
+      );
+      const rows = await query<
+        Omit<PublicCardRow, "priceAmount" | "cover"> & { priceAmount: string | null } & RawMedia
+      >(
+        `SELECT l."id", l."operation", t."slug", t."title",
+                ${VISIBLE_AMOUNT} AS "priceAmount", ${VISIBLE_CURRENCY} AS "priceCurrency",
+                pt."name" AS "propertyTypeName", pt."slug" AS "propertyTypeSlug",
+                p."localityId", nb."name" AS "neighborhoodName", nb."slug" AS "neighborhoodSlug",
+                p."coveredM2", p."totalM2", p."rooms", p."bedrooms", p."bathrooms", l."isFeatured",
+                cover."mediaType", cover."mediaCloudinaryId", cover."mediaPosition", cover."mediaAlt"
+         ${FROM}
+         ${mediaLateral("cover", "image")}
+         WHERE ${where}
+         ORDER BY ${publicListingOrder(options.sort, filter.currency)}
+         LIMIT ${String(Math.trunc(options.limit))} OFFSET ${String(Math.trunc(options.offset))}`,
+        bind,
+      );
+      return {
+        rows: rows.map((row) => {
+          const { mediaType, mediaCloudinaryId, mediaPosition, mediaAlt, ...card } = row;
+          return {
+            ...card,
+            priceAmount: toNumber(row.priceAmount),
+            cover: toMedia({ mediaType, mediaCloudinaryId, mediaPosition, mediaAlt }),
+          };
+        }),
+        total: Number(total[0]?.total ?? 0),
+      };
+    },
+
+    /** Publicaciones con coordenadas, para el mapa: hasta `limit` (el servicio pide uno mas para saber si trunco). */
+    async searchMapPoints(filter: PublicListingFilter, limit: number): Promise<PublicMapRow[]> {
+      const { where, bind } = buildPublicListingFilter(requireTenantId(), filter);
+      const rows = await query<
+        Omit<PublicMapRow, "priceAmount" | "thumbnail"> & { priceAmount: string | null } & RawMedia
+      >(
+        `SELECT l."id", l."operation", t."slug", t."title", p."id" AS "propertyId",
+                ${VISIBLE_AMOUNT} AS "priceAmount", ${VISIBLE_CURRENCY} AS "priceCurrency",
+                p."lat", p."lng", p."showExactLocation",
+                thumb."mediaType", thumb."mediaCloudinaryId", thumb."mediaPosition", thumb."mediaAlt"
+         ${FROM}
+         ${mediaLateral("thumb", "image")}
+         WHERE ${where} AND p."lat" IS NOT NULL AND p."lng" IS NOT NULL
+         ORDER BY ${publicListingOrder("recent", undefined)}
+         LIMIT ${String(Math.trunc(limit))}`,
+        bind,
+      );
+      return rows.map((row) => {
+        const { mediaType, mediaCloudinaryId, mediaPosition, mediaAlt, ...point } = row;
+        return {
+          ...point,
+          priceAmount: toNumber(row.priceAmount),
+          thumbnail: toMedia({ mediaType, mediaCloudinaryId, mediaPosition, mediaAlt }),
+        };
+      });
+    },
+
+    /**
+     * Localidades con al menos una publicacion `published` (cualquier idioma): base del slug publico, que debe
+     * ser unico por tenant. No cuenta publicaciones ni filtra por idioma: el slug no depende del idioma.
+     */
+    async activeLocalities(): Promise<ActiveLocalityRow[]> {
+      return query<ActiveLocalityRow>(
+        `SELECT DISTINCT loc."id" AS "localityId", loc."slug", loc."name",
+                prov."slug" AS "provinceSlug", prov."name" AS "provinceName",
+                dep."slug" AS "departmentSlug"
+         FROM "Listing" l
+         JOIN "Property" p ON p."id" = l."propertyId" AND p."tenantId" = l."tenantId"
+         JOIN "Locality" loc ON loc."id" = p."localityId"
+         JOIN "Department" dep ON dep."id" = loc."departmentId"
+         JOIN "Province" prov ON prov."id" = dep."provinceId"
+         WHERE l."tenantId" = $1::uuid AND l."status" = 'published'`,
+        [requireTenantId()],
+      );
+    },
+
+    /** Publicaciones por localidad y barrio para `/public/locations` (solo traducciones publicas del idioma). */
+    async locationCounts(filter: PublicListingFilter): Promise<LocationCountRow[]> {
+      const { where, bind } = buildPublicListingFilter(requireTenantId(), filter);
+      return query<LocationCountRow>(
+        `SELECT p."localityId", nb."slug" AS "neighborhoodSlug", nb."name" AS "neighborhoodName",
+                count(*)::int AS "count"
+         ${FROM}
+         WHERE ${where} AND p."localityId" IS NOT NULL
+         GROUP BY p."localityId", nb."slug", nb."name"`,
+        bind,
+      );
+    },
+
+    /** Publicacion (cualquier estado) que tiene ese slug en ese idioma. La unicidad es por tenant + idioma + slug. */
+    async findByUrl(locale: ListingLocale, slug: string): Promise<ListingByUrlRow | null> {
+      const rows = await query<ListingByUrlRow>(
+        `SELECT l."id", l."status"
+         FROM "ListingTranslation" t
+         JOIN "Listing" l ON l."id" = t."listingId" AND l."tenantId" = t."tenantId"
+         WHERE t."tenantId" = $1::uuid AND t."locale" = $2::text AND t."slug" = $3::text
+         LIMIT 1`,
+        [requireTenantId(), locale, slug],
+      );
+      return rows[0] ?? null;
+    },
+
+    /** Todas las traducciones de una publicacion (el servicio decide cuales son publicas). */
+    async translations(listingId: string): Promise<TranslationRow[]> {
+      return query<TranslationRow>(
+        `SELECT t."locale", t."status", t."slug", t."title", t."description", t."updatedAt"
+         FROM "ListingTranslation" t
+         WHERE t."tenantId" = $1::uuid AND t."listingId" = $2::uuid
+         ORDER BY t."locale"`,
+        [requireTenantId(), listingId],
+      );
+    },
+
+    /** Datos del detalle de UNA publicacion. `updatedAt` es el maximo entre publicacion, inmueble, textos y medios. */
+    async detail(listingId: string): Promise<PublicDetailRow | null> {
+      const rows = await query<
+        Omit<PublicDetailRow, "priceAmount" | "expensesAmountArs"> & {
+          priceAmount: string | null;
+          expensesAmountArs: string | null;
+        }
+      >(
+        `SELECT l."id", l."propertyId", l."operation",
+                ${VISIBLE_AMOUNT} AS "priceAmount", ${VISIBLE_CURRENCY} AS "priceCurrency",
+                l."expensesAmountArs", l."isFeatured", l."publishedAt",
+                GREATEST(
+                  l."updatedAt", p."updatedAt",
+                  COALESCE((SELECT max(x."updatedAt") FROM "ListingTranslation" x
+                            WHERE x."listingId" = l."id" AND x."tenantId" = l."tenantId"), l."updatedAt"),
+                  COALESCE((SELECT max(m."updatedAt") FROM "PropertyMedia" m
+                            WHERE m."propertyId" = p."id" AND m."tenantId" = p."tenantId"), l."updatedAt")
+                ) AS "updatedAt",
+                pt."name" AS "propertyTypeName", pt."slug" AS "propertyTypeSlug",
+                p."localityId", nb."name" AS "neighborhoodName", nb."slug" AS "neighborhoodSlug",
+                p."address", p."lat", p."lng", p."showExactLocation",
+                p."coveredM2", p."totalM2", p."rooms", p."bedrooms", p."bathrooms",
+                p."ageYears", p."condition"
+         FROM "Listing" l
+         JOIN "Property" p ON p."id" = l."propertyId" AND p."tenantId" = l."tenantId"
+         JOIN "PropertyType" pt ON pt."id" = p."propertyTypeId"
+         LEFT JOIN "Neighborhood" nb ON nb."id" = p."neighborhoodId"
+         WHERE l."tenantId" = $1::uuid AND l."id" = $2::uuid`,
+        [requireTenantId(), listingId],
+      );
+      const row = rows[0];
+      if (!row) return null;
+      return {
+        ...row,
+        priceAmount: toNumber(row.priceAmount),
+        expensesAmountArs: toNumber(row.expensesAmountArs),
+      };
+    },
+
+    /** Imagenes, videos y planos del inmueble por posicion (`tour` no se publica). */
+    async media(propertyId: string): Promise<PublicMediaRow[]> {
+      return query<PublicMediaRow>(
+        `SELECT m."type", m."cloudinaryId", m."position", m."altByLocale"
+         FROM "PropertyMedia" m
+         WHERE m."tenantId" = $1::uuid AND m."propertyId" = $2::uuid
+           AND m."type" IN ('image', 'video', 'floorplan')
+         ORDER BY m."position"`,
+        [requireTenantId(), propertyId],
+      );
+    },
+
+    async amenities(propertyId: string): Promise<Array<{ name: string; slug: string }>> {
+      return query<{ name: string; slug: string }>(
+        `SELECT a."name", a."slug"
+         FROM "PropertyAmenity" pa JOIN "Amenity" a ON a."id" = pa."amenityId"
+         WHERE pa."tenantId" = $1::uuid AND pa."propertyId" = $2::uuid
+         ORDER BY a."name", a."slug"`,
+        [requireTenantId(), propertyId],
+      );
+    },
+
+    async rooms(
+      propertyId: string,
+    ): Promise<Array<{ name: string; slug: string; quantity: number }>> {
+      return query<{ name: string; slug: string; quantity: number }>(
+        `SELECT rt."name", rt."slug", pr."quantity"
+         FROM "PropertyRoom" pr JOIN "RoomType" rt ON rt."id" = pr."roomTypeId"
+         WHERE pr."tenantId" = $1::uuid AND pr."propertyId" = $2::uuid
+         ORDER BY rt."name", rt."slug"`,
+        [requireTenantId(), propertyId],
+      );
+    },
+
+    /** Publicaciones `published` con todas sus traducciones, mas recientes primero (el servicio filtra las publicas). */
+    async sitemapRows(): Promise<SitemapRow[]> {
+      return query<SitemapRow>(
+        `SELECT l."id", l."operation", l."updatedAt", t."locale", t."status", t."slug", t."title"
+         FROM (
+           SELECT x."id", x."tenantId", x."operation", x."updatedAt" FROM "Listing" x
+           WHERE x."tenantId" = $1::uuid AND x."status" = 'published'
+           ORDER BY x."updatedAt" DESC, x."id" LIMIT ${String(SITEMAP_MAX_LISTINGS)}
+         ) l
+         JOIN "ListingTranslation" t ON t."listingId" = l."id" AND t."tenantId" = l."tenantId"
+         ORDER BY l."updatedAt" DESC, l."id", t."locale"`,
+        [requireTenantId()],
+      );
+    },
+  };
+}
+
+export type PublicListingRepository = ReturnType<typeof createPublicListingRepository>;

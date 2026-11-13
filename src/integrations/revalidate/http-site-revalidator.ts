@@ -1,4 +1,10 @@
 import {
+  IDEMPOTENCY_KEY_HEADER,
+  REVALIDATE_AUTH_SCHEME,
+  REVALIDATE_PATH,
+  SITE_HOST_REGEX,
+} from "@smartprop/shared";
+import {
   RevalidateError,
   type RevalidateRequest,
   type SiteRevalidator,
@@ -10,12 +16,9 @@ export interface HttpSiteRevalidatorOptions {
   fetchImpl?: typeof fetch;
 }
 
-/** Nombre de dominio DNS (sin esquema, puerto, ruta, usuario ni IP literal). */
-const HOSTNAME = /^(?=.{4,253}$)(?!-)([a-z0-9-]{1,63}(?<!-)\.)+[a-z]{2,63}$/;
-
 /** `true` si `host` es un nombre de dominio publico valido (rechaza IPs, `localhost`, puertos y rutas). */
 export function isValidSiteHost(host: string): boolean {
-  return HOSTNAME.test(host);
+  return SITE_HOST_REGEX.test(host);
 }
 
 /**
@@ -38,14 +41,14 @@ export class HttpSiteRevalidator implements SiteRevalidator {
     const timeout = AbortSignal.timeout(this.timeoutMs);
     let response: Response;
     try {
-      response = await this.fetchImpl(`https://${host}/api/revalidate`, {
+      response = await this.fetchImpl(`https://${host}${REVALIDATE_PATH}`, {
         method: "POST",
         redirect: "error",
         headers: {
           "Content-Type": "application/json",
           Accept: "application/json",
-          Authorization: `Bearer ${request.secret}`,
-          "Idempotency-Key": request.idempotencyKey,
+          Authorization: `${REVALIDATE_AUTH_SCHEME} ${request.secret}`,
+          [IDEMPOTENCY_KEY_HEADER]: request.idempotencyKey,
         },
         body: JSON.stringify({ tags: request.tags }),
         signal: request.signal ? AbortSignal.any([timeout, request.signal]) : timeout,

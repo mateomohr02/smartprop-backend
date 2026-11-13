@@ -1,3 +1,4 @@
+import { buildRevalidationTags } from "@smartprop/shared";
 import { Op, type Sequelize } from "sequelize";
 import { z } from "zod";
 import { ListingModel } from "../../db/models/listing.model.js";
@@ -54,15 +55,11 @@ export class RevalidateJobError extends Error {
   }
 }
 
-/** Tags a invalidar (L08). Funcion pura: el tenant sale del job. */
-export function buildRevalidationTags(tenantId: string, listingIds: readonly string[]): string[] {
-  return [
-    `tenant:${tenantId}:listings`,
-    `tenant:${tenantId}:sitemap`,
-    `tenant:${tenantId}:locations`,
-    ...[...new Set(listingIds)].sort().map((id) => `listing:${id}`),
-  ];
-}
+/**
+ * Tags a invalidar (L08): una sola definicion en `@smartprop/shared` (la misma que usa el sitio para
+ * etiquetar y validar). Se reexporta para los llamadores y las pruebas existentes. El tenant sale del job.
+ */
+export { buildRevalidationTags };
 
 export function createRevalidateHandler(deps: RevalidateHandlerDeps): JobHandler {
   const { sequelize, revalidator, cipher, logger } = deps;

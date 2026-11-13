@@ -59,6 +59,12 @@ export interface PublicCase {
   query?: Record<string, string>;
   /** Estados aceptables de la llamada de control firmada por A. Por defecto: cualquiera salvo 401. */
   ownStatus?: readonly number[];
+  /** Siembra (idempotente, como `migrator`) lo que la ruta devuelve, ANTES de tomar la foto de B. */
+  prepare?: (world: IsolationWorld) => Promise<void>;
+  /** Textos de A que la respuesta de control DEBE contener (prueba que el control no es vacuo). */
+  expectOwnMarkers?: (world: IsolationWorld) => string[];
+  /** Textos de B (ademas de los ids del mundo) que ninguna respuesta de A puede contener. */
+  forbidMarkers?: (world: IsolationWorld) => string[];
 }
 
 /** Webhook: la verificacion del origen es propia; el caso exige que un request sin credenciales se rechace. */

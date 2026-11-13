@@ -8,8 +8,8 @@ import { seedTwoTenants, type SeedResult } from "../../test-utils/seed.js";
 
 /** Tablas de datos personales de terceros (todavia no existen: D20 les prohibe politicas de superadmin). */
 const PII_TABLES = ["Contact", "Lead", "LeadActivity", "Visit", "Consent"];
-/** Unicas tablas donde D20 da acceso a superadmin (lectura; escritura solo en Tenant). */
-const SUPERADMIN_TABLES = ["AuditLog", "ErrorLog", "OutboxJob", "Tenant"];
+/** Unicas tablas donde D20 da acceso a superadmin (lectura; escritura solo en Tenant; TenantSite solo lectura hasta M9). */
+const SUPERADMIN_TABLES = ["AuditLog", "ErrorLog", "OutboxJob", "Tenant", "TenantSite"];
 /** Catalogos globales de D9 (migracion 013): el superadmin los administra; son datos compartidos, no personales. */
 const CATALOG_ADMIN_TABLES = [
   "Amenity",
@@ -206,6 +206,7 @@ describe("aislamiento · roles, RLS y privilegios (Postgres real, rol app)", () 
           "PropertyRoom",
           "RefreshToken",
           "Tenant",
+          "TenantSite",
           "User",
         ].sort(),
       );
@@ -427,6 +428,7 @@ describe("aislamiento · roles, RLS y privilegios (Postgres real, rol app)", () 
           "RefreshToken:SELECT",
           "RefreshToken:UPDATE",
           "Tenant:ALL",
+          "TenantSite:SELECT", // superadmin_read (D20: la config del sitio; la escritura llega con el editor de M9)
           "User:SELECT",
           "User:UPDATE",
         ].sort(),
