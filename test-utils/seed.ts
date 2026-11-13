@@ -92,7 +92,7 @@ async function seedInventory(
     client,
     `INSERT INTO "PropertyMedia" ("tenantId","propertyId","type","cloudinaryId","position","altByLocale")
      VALUES ($1,$2,'image',$3,0,'{"es":"Frente de la casa"}'::jsonb) RETURNING "id"`,
-    [tenantId, propertyId, `tenants/${tenantId}/foto_1`],
+    [tenantId, propertyId, `smartprop/${tenantId}/properties/${propertyId}/foto_1`],
   );
   const roomId = await id(
     client,
@@ -106,9 +106,14 @@ async function seedInventory(
   );
   const listingId = await id(
     client,
-    `INSERT INTO "Listing" ("tenantId","propertyId","operation","status","priceAmount","priceCurrency","agentId","publishedAt")
-     VALUES ($1,$2,'sale','published',14500000,'USD',$3, now()) RETURNING "id"`,
+    `INSERT INTO "Listing" ("tenantId","propertyId","operation","status","priceAmount","priceCurrency","agentId")
+     VALUES ($1,$2,'sale','draft',14500000,'USD',$3) RETURNING "id"`,
     [tenantId, propertyId, agentId],
+  );
+  // Una publicacion nace como borrador (trigger de la 015); se publica con la transicion.
+  await client.query(
+    `UPDATE "Listing" SET "status" = 'published', "publishedAt" = now() WHERE "id" = $1`,
+    [listingId],
   );
   // Mismo slug en A y B a proposito: es unico por tenant + idioma, no global.
   const translationSlug = "casa-con-pileta";

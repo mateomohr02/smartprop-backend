@@ -42,7 +42,11 @@ function minimalInsert(
     case "PropertyMedia":
       return [
         `INSERT INTO "PropertyMedia" ("tenantId","propertyId","type","cloudinaryId","position") VALUES ($1,$2,'image',$3,9)`,
-        [parents.tenantId, parents.propertyId, `tenants/${parents.tenantId}/nueva`],
+        [
+          parents.tenantId,
+          parents.propertyId,
+          `smartprop/${parents.tenantId}/properties/${parents.propertyId}/nueva`,
+        ],
       ];
     case "PropertyRoom":
       return [
@@ -199,10 +203,18 @@ describe("inventario · el catálogo de la suite reconoce las siete tablas", () 
   });
 
   it("SEC-13 · la migración no agrega funciones SECURITY DEFINER (el trigger de estados corre con los derechos de quien escribe)", async () => {
-    const { rows } = await world.migrator.query<{ prosecdef: boolean }>(
-      `SELECT prosecdef FROM pg_proc WHERE proname = 'listing_enforce_transition'`,
+    const names = [
+      "listing_enforce_transition",
+      "listing_forbid_delete_after_draft",
+      "property_validate_neighborhood",
+      "property_media_alt_valid",
+    ];
+    const { rows } = await world.migrator.query<{ proname: string; prosecdef: boolean }>(
+      `SELECT proname, prosecdef FROM pg_proc WHERE proname = ANY($1) ORDER BY proname`,
+      [names],
     );
-    expect(rows).toEqual([{ prosecdef: false }]);
+    expect(rows.map((row) => row.proname)).toEqual([...names].sort());
+    expect(rows.every((row) => !row.prosecdef)).toBe(true);
   });
 });
 

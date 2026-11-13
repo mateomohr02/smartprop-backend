@@ -1,8 +1,10 @@
 import {
   ADDRESS_MAX,
   ADDRESS_MIN,
+  ALT_TEXT_MAX,
   ARGENTINA_BOUNDS,
   CLOUDINARY_ID_REGEX,
+  CLOUDINARY_ROOT_FOLDER,
   DESCRIPTION_MAX,
   LISTING_CLOSED_REASONS,
   LISTING_LOCALES,
@@ -51,10 +53,21 @@ import { type Migration, sqlList } from "../sql.js";
  * - `Property.addressNorm` (columna generada con `catalog_norm`) + GIN `pg_trgm`: busqueda del panel por
  *   direccion tolerante a acentos y errores de tipeo. RLS filtra por tenant antes del recorrido.
  * - `Property.neighborhoodId` referencia `Neighborhood` (tabla global). La verificacion de la FK ignora
- *   RLS: el servicio (M3-03) debe validar el barrio con un SELECT bajo RLS antes de insertar (ver la
- *   prueba `property neighborhood FK` de la suite de integracion). La reasignacion por fusion de barrios
+ *   RLS: el trigger `property_validate_neighborhood` (sin SECURITY DEFINER) exige un barrio visible bajo la
+ *   RLS de quien escribe y de la localidad del inmueble, con el mismo error exista o no. La reasignacion por fusion de barrios
  *   la hara M3-05 por tenant desde el worker; esta tabla NO se registra todavia en el
  *   `CatalogReferenceRegistry` (rechaza tablas con RLS forzado).
+ *
+ * Cierres de la revision de seguridad: carpeta de Cloudinary por tenant e inmueble (CHECK), barrio visible
+ * y de la localidad (trigger), borrado solo de borradores (trigger), inmutabilidad de la publicacion e
+ * INSERT solo como borrador, y `altByLocale` con valores de texto acotados.
+ *
+ * PENDIENTES DE M3-03 / M3-04 (hallazgos BAJOS, no son de la base):
+ * - 6: ignorar `id` y todo campo no declarado del body al crear o duplicar.
+ * - 7: privacidad de la ubicacion exacta (`showExactLocation`) en los DTO publicos; el panel ve todo.
+ * - 8: validar `agentId` del body contra los usuarios activos del tenant (la FK solo garantiza el tenant).
+ * - M3-04: construir el prefijo de Cloudinary desde la sesion y firmar la subida restringida a esa carpeta.
+ * - Duplicar o importar una publicacion: crear el borrador y publicar con la transicion.
  */
 
 const TENANT_TABLES = [
@@ -96,6 +109,25 @@ function transitionAllowedSql(): string {
 export const migration: Migration = {
   name: "015-inventory",
   async up(run) {
+    // Objeto cuyas claves son idiomas conocidos y cuyos valores son texto de 1 a ALT_TEXT_MAX caracteres.
+    // CASE (no AND): recorrer un escalar lanzaria un error. IMMUTABLE y sin SECURITY DEFINER.
+    await run(`
+      CREATE FUNCTION property_media_alt_valid(alt jsonb) RETURNS boolean
+        LANGUAGE sql IMMUTABLE PARALLEL SAFE
+        SET search_path = pg_catalog, pg_temp
+        AS $fn$
+          SELECT CASE WHEN jsonb_typeof(alt) = 'object' THEN NOT EXISTS (
+            SELECT 1 FROM jsonb_each(alt) AS e
+            WHERE e.key <> ALL (ARRAY[${sqlList(LISTING_LOCALES)}])
+              OR jsonb_typeof(e.value) <> 'string'
+              OR char_length(btrim(e.value #>> '{}')) NOT BETWEEN 1 AND ${ALT_TEXT_MAX}
+          ) ELSE false END
+        $fn$;
+      ALTER FUNCTION property_media_alt_valid(jsonb) OWNER TO migrator;
+      REVOKE ALL ON FUNCTION property_media_alt_valid(jsonb) FROM PUBLIC;
+      GRANT EXECUTE ON FUNCTION property_media_alt_valid(jsonb) TO app;
+    `);
+
     await run(`
       CREATE TABLE "Property" (
         "id" uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -154,6 +186,26 @@ export const migration: Migration = {
       -- Busqueda del panel por direccion (unaccent + pg_trgm, igual que las ubicaciones).
       CREATE INDEX "Property_addressNorm_trgm_idx" ON "Property" USING gin ("addressNorm" gin_trgm_ops);
 
+      -- El barrio debe existir BAJO LA RLS de quien escribe y ser de la localidad del inmueble. Mismo mensaje
+      -- exista o no (cierra el oraculo de existencia de la FK, que ignora RLS). No es SECURITY DEFINER.
+      CREATE FUNCTION property_validate_neighborhood() RETURNS trigger
+        LANGUAGE plpgsql
+        SET search_path = pg_catalog, pg_temp
+        AS $fn$
+        BEGIN
+          IF NEW."neighborhoodId" IS NOT NULL AND NOT EXISTS (
+            SELECT 1 FROM public."Neighborhood" n
+            WHERE n."id" = NEW."neighborhoodId" AND n."localityId" IS NOT DISTINCT FROM NEW."localityId"
+          ) THEN
+            RAISE EXCEPTION 'el barrio no es valido para esa localidad'
+              USING ERRCODE = 'check_violation', CONSTRAINT = 'Property_neighborhood_visible_check';
+          END IF;
+          RETURN NEW;
+        END
+        $fn$;
+      CREATE TRIGGER property_validate_neighborhood BEFORE INSERT OR UPDATE OF "neighborhoodId", "localityId"
+        ON "Property" FOR EACH ROW EXECUTE FUNCTION property_validate_neighborhood();
+
       CREATE TABLE "PropertyMedia" (
         "id" uuid PRIMARY KEY DEFAULT gen_random_uuid(),
         "tenantId" uuid NOT NULL REFERENCES "Tenant" ("id"),
@@ -167,15 +219,16 @@ export const migration: Migration = {
         CONSTRAINT "PropertyMedia_property_fkey" FOREIGN KEY ("propertyId", "tenantId")
           REFERENCES "Property" ("id", "tenantId") ON DELETE CASCADE,
         CONSTRAINT "PropertyMedia_type_check" CHECK ("type" IN (${sqlList(MEDIA_TYPES)})),
+        -- Carpeta del tenant y del inmueble (revision de seguridad): sin ".." ni "//" ni controles.
+        -- M3-04 arma el prefijo desde la sesion y firma la subida restringida a esa carpeta.
+        CONSTRAINT "PropertyMedia_cloudinaryId_folder_check" CHECK (
+          "cloudinaryId" LIKE ('${CLOUDINARY_ROOT_FOLDER}/' || "tenantId"::text || '/properties/' || "propertyId"::text || '/%')
+          AND "cloudinaryId" !~ '[.][.]' AND "cloudinaryId" !~ '//' AND "cloudinaryId" !~ '[[:cntrl:]]'
+        ),
         CONSTRAINT "PropertyMedia_cloudinaryId_check"
           CHECK (char_length("cloudinaryId") <= 255 AND "cloudinaryId" ~ '${pgRegex(CLOUDINARY_ID_REGEX)}'),
         CONSTRAINT "PropertyMedia_position_check" CHECK ("position" >= 0),
-        -- Objeto cuyas claves son idiomas conocidos. CASE (no AND): restar claves a un escalar lanzaria un error.
-        CONSTRAINT "PropertyMedia_altByLocale_check" CHECK (
-          CASE WHEN jsonb_typeof("altByLocale") = 'object'
-            THEN ("altByLocale" - ARRAY[${sqlList(LISTING_LOCALES)}]) = '{}'::jsonb
-            ELSE false END
-        ),
+        CONSTRAINT "PropertyMedia_altByLocale_check" CHECK (property_media_alt_valid("altByLocale")),
         -- DEFERRABLE (inicialmente inmediato): reordenar con un solo UPDATE funciona (se verifica al final de
         -- la sentencia) y con varias sentencias se usa SET CONSTRAINTS ... DEFERRED en la transaccion.
         CONSTRAINT "PropertyMedia_property_position_key" UNIQUE ("propertyId", "position")
@@ -260,18 +313,38 @@ export const migration: Migration = {
       CREATE UNIQUE INDEX "Listing_open_property_operation_key"
         ON "Listing" ("propertyId", "operation") WHERE "status" <> 'closed';
 
-      -- L02 en la base: solo las aristas de LISTING_TRANSITIONS; closed es final y draft no se alcanza por UPDATE.
+      -- L02 y la inmutabilidad en la base. INSERT solo como borrador (duplicar o importar pasan por borrador y
+      -- se publican con la transicion). UPDATE: propertyId, operacion y tenant no cambian; solo las aristas de
+      -- LISTING_TRANSITIONS; closed es final y congela todo campo de negocio (solo updatedAt, y agentId a NULL
+      -- cuando la baja del usuario lo anula por la FK).
       CREATE FUNCTION listing_enforce_transition() RETURNS trigger
         LANGUAGE plpgsql
         SET search_path = pg_catalog, pg_temp
         AS $fn$
         BEGIN
-          IF NEW."status" IS NOT DISTINCT FROM OLD."status" THEN
+          IF TG_OP = 'INSERT' THEN
+            IF NEW."status" <> 'draft' THEN
+              RAISE EXCEPTION 'una publicacion nace como borrador'
+                USING ERRCODE = 'check_violation', CONSTRAINT = 'Listing_insert_draft_check';
+            END IF;
             RETURN NEW;
           END IF;
+          IF NEW."propertyId" IS DISTINCT FROM OLD."propertyId"
+             OR NEW."operation" IS DISTINCT FROM OLD."operation"
+             OR NEW."tenantId" IS DISTINCT FROM OLD."tenantId" THEN
+            RAISE EXCEPTION 'el inmueble, la operacion y el tenant de una publicacion no cambian'
+              USING ERRCODE = 'check_violation', CONSTRAINT = 'Listing_immutable_columns_check';
+          END IF;
           IF OLD."status" = 'closed' THEN
-            RAISE EXCEPTION 'una publicacion cerrada no se reabre'
-              USING ERRCODE = 'check_violation', CONSTRAINT = 'Listing_closed_is_final_check';
+            IF (to_jsonb(NEW) - 'updatedAt' - 'agentId') IS DISTINCT FROM (to_jsonb(OLD) - 'updatedAt' - 'agentId')
+               OR (NEW."agentId" IS NOT NULL AND NEW."agentId" IS DISTINCT FROM OLD."agentId") THEN
+              RAISE EXCEPTION 'una publicacion cerrada no se reabre ni se modifica'
+                USING ERRCODE = 'check_violation', CONSTRAINT = 'Listing_closed_is_final_check';
+            END IF;
+            RETURN NEW;
+          END IF;
+          IF NEW."status" IS NOT DISTINCT FROM OLD."status" THEN
+            RETURN NEW;
           END IF;
           IF NEW."status" = 'draft' THEN
             RAISE EXCEPTION 'una publicacion no vuelve a borrador'
@@ -284,8 +357,24 @@ export const migration: Migration = {
           RETURN NEW;
         END
         $fn$;
-      CREATE TRIGGER listing_enforce_transition BEFORE UPDATE OF "status" ON "Listing"
+      CREATE TRIGGER listing_enforce_transition BEFORE INSERT OR UPDATE ON "Listing"
         FOR EACH ROW EXECUTE FUNCTION listing_enforce_transition();
+
+      -- Solo se borra un borrador (canDeleteListing). La purga de un tenant (D11) se resolvera con una decision propia.
+      CREATE FUNCTION listing_forbid_delete_after_draft() RETURNS trigger
+        LANGUAGE plpgsql
+        SET search_path = pg_catalog, pg_temp
+        AS $fn$
+        BEGIN
+          IF OLD."status" <> 'draft' THEN
+            RAISE EXCEPTION 'solo se elimina un borrador'
+              USING ERRCODE = 'check_violation', CONSTRAINT = 'Listing_delete_draft_only_check';
+          END IF;
+          RETURN OLD;
+        END
+        $fn$;
+      CREATE TRIGGER listing_forbid_delete_after_draft BEFORE DELETE ON "Listing"
+        FOR EACH ROW EXECUTE FUNCTION listing_forbid_delete_after_draft();
 
       CREATE TABLE "ListingTranslation" (
         "id" uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -351,6 +440,11 @@ export const migration: Migration = {
     for (const table of [...TENANT_TABLES].reverse()) {
       await run(`DROP TABLE IF EXISTS "${table}";`);
     }
-    await run(`DROP FUNCTION IF EXISTS listing_enforce_transition();`);
+    await run(`
+      DROP FUNCTION IF EXISTS listing_enforce_transition();
+      DROP FUNCTION IF EXISTS listing_forbid_delete_after_draft();
+      DROP FUNCTION IF EXISTS property_validate_neighborhood();
+      DROP FUNCTION IF EXISTS property_media_alt_valid(jsonb);
+    `);
   },
 };

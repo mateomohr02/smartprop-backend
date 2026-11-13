@@ -75,19 +75,27 @@ describe("migracion 015 · inventario (Postgres real)", () => {
     );
   }
 
+  /** Una publicacion nace como borrador (trigger de la 015) y llega al estado pedido por las transiciones de L02. */
   async function newListing(
     tenantId: string,
     propertyId: string,
     options: { operation?: string; status?: string; price?: number | null } = {},
   ): Promise<string> {
-    const status = options.status ?? "draft";
-    const price = options.price === undefined ? (status === "draft" ? null : 1000) : options.price;
-    const reason = status === "closed" ? "sold" : null;
-    return id(
-      `INSERT INTO "Listing" ("tenantId","propertyId","operation","status","closedReason","priceAmount","priceCurrency")
-       VALUES ($1,$2,$3,$4,$5,$6,'USD') RETURNING "id"`,
-      [tenantId, propertyId, options.operation ?? "sale", status, reason, price],
+    const target = options.status ?? "draft";
+    const price = options.price === undefined ? (target === "draft" ? null : 1000) : options.price;
+    const listing = await id(
+      `INSERT INTO "Listing" ("tenantId","propertyId","operation","priceAmount","priceCurrency")
+       VALUES ($1,$2,$3,$4,'USD') RETURNING "id"`,
+      [tenantId, propertyId, options.operation ?? "sale", price],
     );
+    const update = (set: string) =>
+      migrator.query(`UPDATE "Listing" SET ${set} WHERE "id" = $1`, [listing]);
+    if (target !== "draft") await update(`"status" = 'published', "publishedAt" = now()`);
+    if (target === "paused") await update(`"status" = 'paused'`);
+    if (target === "closed") {
+      await update(`"status" = 'closed', "closedReason" = 'sold', "closedAt" = now()`);
+    }
+    return listing;
   }
 
   const newTenant = async (slug: string): Promise<string> =>
@@ -369,7 +377,8 @@ describe("migracion 015 · inventario (Postgres real)", () => {
         `INSERT INTO "Property" ("tenantId","propertyTypeId","address","neighborhoodId") VALUES ($1,$2,'Calle 1',$3)`,
         [tenantA, propertyType, neighborhood],
         "23514",
-        "Property_neighborhood_needs_locality_check",
+        // El trigger (BEFORE) corre antes que el CHECK: exige la localidad del barrio.
+        "Property_neighborhood_visible_check",
       );
       expect(
         await failure(
@@ -479,8 +488,8 @@ describe("migracion 015 · inventario (Postgres real)", () => {
       const big = await newProperty(tenantA);
       expect(
         await failure(
-          `INSERT INTO "Listing" ("tenantId","propertyId","operation","priceCurrency","status","priceAmount")
-           VALUES ($1,$2,'sale','ARS','published',${MAX_AMOUNT})`,
+          `INSERT INTO "Listing" ("tenantId","propertyId","operation","priceCurrency","priceAmount")
+           VALUES ($1,$2,'sale','ARS',${MAX_AMOUNT})`,
           [tenantA, big],
         ),
       ).toBeNull();
@@ -507,12 +516,13 @@ describe("migracion 015 · inventario (Postgres real)", () => {
       const bad = (column: string, value: string) =>
         failure(
           `INSERT INTO "Listing" ("tenantId","propertyId","operation","priceCurrency","status","priceAmount")
-           VALUES ($1,$2,${column === "operation" ? `'${value}'` : "'sale'"},${column === "priceCurrency" ? `'${value}'` : "'USD'"},${column === "status" ? `'${value}'` : "'published'"},10)`,
+           VALUES ($1,$2,${column === "operation" ? `'${value}'` : "'sale'"},${column === "priceCurrency" ? `'${value}'` : "'USD'"},${column === "status" ? `'${value}'` : "'draft'"},10)`,
           [tenantA, property],
         );
       expect((await bad("operation", "swap"))?.constraint).toBe("Listing_operation_check");
       expect((await bad("priceCurrency", "GBP"))?.constraint).toBe("Listing_priceCurrency_check");
-      expect((await bad("status", "archived"))?.constraint).toBe("Listing_status_check");
+      // El trigger de INSERT (solo borrador) corre antes que el CHECK del enum.
+      expect((await bad("status", "archived"))?.constraint).toBe("Listing_insert_draft_check");
       expect(
         (
           await failure(
@@ -524,28 +534,27 @@ describe("migracion 015 · inventario (Postgres real)", () => {
     });
 
     it("closedReason: existe si y solo si esta cerrada; closedAt solo si esta cerrada", async () => {
-      const p = await newProperty(tenantA);
-      const closed = (reason: string | null, extra = "") =>
-        failure(
-          `INSERT INTO "Listing" ("tenantId","propertyId","operation","priceCurrency","status","priceAmount","closedReason" ${extra})
-           VALUES ($1,$2,'sale','USD','closed',10,$3 ${extra ? ",now()" : ""})`,
-          [tenantA, p, reason],
-        );
-      expect((await closed(null))?.constraint).toBe("Listing_closed_reason_check");
-      expect((await closed("expired"))?.constraint).toBe("Listing_closedReason_check");
-      expect(await closed("sold", `,"closedAt"`)).toBeNull();
-      const q = await newProperty(tenantA);
+      const toClosed = async (set: string) => {
+        const l = await newListing(tenantA, await newProperty(tenantA), { status: "published" });
+        return failure(`UPDATE "Listing" SET "status" = 'closed', ${set} WHERE "id" = $1`, [l]);
+      };
+      expect((await toClosed(`"closedAt" = now()`))?.constraint).toBe(
+        "Listing_closed_reason_check",
+      );
+      expect((await toClosed(`"closedReason" = 'expired'`))?.constraint).toBe(
+        "Listing_closedReason_check",
+      );
+      expect(await toClosed(`"closedReason" = 'sold', "closedAt" = now()`)).toBeNull();
+      const q = await newListing(tenantA, await newProperty(tenantA), { price: 10 });
       await violates(
-        `INSERT INTO "Listing" ("tenantId","propertyId","operation","priceCurrency","status","priceAmount","closedReason")
-         VALUES ($1,$2,'sale','USD','published',10,'sold')`,
-        [tenantA, q],
+        `UPDATE "Listing" SET "status" = 'published', "closedReason" = 'sold' WHERE "id" = $1`,
+        [q],
         "23514",
         "Listing_closed_reason_check",
       );
       await violates(
-        `INSERT INTO "Listing" ("tenantId","propertyId","operation","priceCurrency","status","priceAmount","closedAt")
-         VALUES ($1,$2,'sale','USD','published',10,now())`,
-        [tenantA, q],
+        `UPDATE "Listing" SET "status" = 'published', "closedAt" = now() WHERE "id" = $1`,
+        [q],
         "23514",
         "Listing_closedAt_check",
       );
@@ -589,12 +598,106 @@ describe("migracion 015 · inventario (Postgres real)", () => {
       expect(error?.constraint).toBe("Listing_closed_is_final_check");
     });
 
-    it("una cerrada admite otros cambios que no tocan el estado (p. ej. destacada)", async () => {
+    it("una cerrada se congela: closedReason, closedAt, publishedAt, precio, destacada y agente no cambian; solo updatedAt", async () => {
       const p = await newProperty(tenantA);
       const listing = await newListing(tenantA, p, { status: "closed" });
+      for (const set of [
+        `"closedReason" = 'rented'`,
+        `"closedAt" = now() + interval '1 day'`,
+        `"closedAt" = NULL`,
+        `"publishedAt" = now() + interval '1 day'`,
+        `"priceAmount" = 5`,
+        `"priceCurrency" = 'ARS'`,
+        `"priceVisible" = false`,
+        `"expensesAmountArs" = 7`,
+        `"isFeatured" = true`,
+        `"agentId" = '${agentB}'`,
+      ]) {
+        const error = await failure(`UPDATE "Listing" SET ${set} WHERE "id" = $1`, [listing]);
+        expect(error?.constraint, set).toBe("Listing_closed_is_final_check");
+      }
       expect(
-        await failure(`UPDATE "Listing" SET "isFeatured" = true WHERE "id" = $1`, [listing]),
+        await failure(`UPDATE "Listing" SET "updatedAt" = now() WHERE "id" = $1`, [listing]),
       ).toBeNull();
+    });
+
+    it("una cerrada con agente: la baja del usuario puede anular agentId (FK), pero no reasignarlo", async () => {
+      const own = await newUser(tenantA, "agente-cerrada@example.com");
+      const draft = await newListing(tenantA, await newProperty(tenantA), { price: 10 });
+      await migrator.query(`UPDATE "Listing" SET "agentId" = $2 WHERE "id" = $1`, [draft, own]);
+      await migrator.query(`UPDATE "Listing" SET "status" = 'published' WHERE "id" = $1`, [draft]);
+      await migrator.query(
+        `UPDATE "Listing" SET "status" = 'closed', "closedReason" = 'sold' WHERE "id" = $1`,
+        [draft],
+      );
+      await migrator.query(`DELETE FROM "User" WHERE "id" = $1`, [own]);
+      expect(
+        await scalar<string | null>(`SELECT "agentId" AS v FROM "Listing" WHERE "id" = $1`, [
+          draft,
+        ]),
+      ).toBeNull();
+    });
+
+    it("propertyId y operation son inmutables tras el INSERT (en cualquier estado)", async () => {
+      const p = await newProperty(tenantA);
+      const other = await newProperty(tenantA);
+      for (const status of ["draft", "published", "paused"]) {
+        const listing = await newListing(tenantA, p, { operation: "rent", status });
+        const moved = await failure(`UPDATE "Listing" SET "propertyId" = $2 WHERE "id" = $1`, [
+          listing,
+          other,
+        ]);
+        expect(moved?.constraint, status).toBe("Listing_immutable_columns_check");
+        const changed = await failure(`UPDATE "Listing" SET "operation" = 'sale' WHERE "id" = $1`, [
+          listing,
+        ]);
+        expect(changed?.constraint, status).toBe("Listing_immutable_columns_check");
+        await migrator.query(`DELETE FROM "Listing" WHERE "id" = $1 AND "status" = 'draft'`, [
+          listing,
+        ]);
+        if (status !== "draft") break; // una sola publicacion viva por (inmueble, operacion)
+      }
+    });
+
+    it("el INSERT directo solo admite borrador: published, paused y closed se rechazan (duplicar e importar pasan por borrador)", async () => {
+      const p = await newProperty(tenantA);
+      for (const [status, extra] of [
+        ["published", ""],
+        ["paused", ""],
+        ["closed", `,'sold'`],
+      ]) {
+        const error = await failure(
+          `INSERT INTO "Listing" ("tenantId","propertyId","operation","priceCurrency","priceAmount","status" ${extra ? ',"closedReason"' : ""})
+           VALUES ($1,$2,'sale','USD',10,'${status}' ${extra})`,
+          [tenantA, p],
+        );
+        expect(error?.constraint, status).toBe("Listing_insert_draft_check");
+      }
+    });
+
+    it("solo se borra un borrador: DELETE de publicada, pausada o cerrada falla y el historial queda intacto", async () => {
+      for (const status of ["published", "paused", "closed"]) {
+        const listing = await newListing(tenantA, await newProperty(tenantA), { status });
+        await migrator.query(
+          `INSERT INTO "ListingStatusHistory" ("tenantId","listingId","toStatus") VALUES ($1,$2,'draft')`,
+          [tenantA, listing],
+        );
+        const error = await failure(`DELETE FROM "Listing" WHERE "id" = $1`, [listing]);
+        expect(error?.code, status).toBe("23514");
+        expect(error?.constraint, status).toBe("Listing_delete_draft_only_check");
+        expect(
+          await scalar<number>(
+            `SELECT count(*)::int AS v FROM "ListingStatusHistory" WHERE "listingId" = $1`,
+            [listing],
+          ),
+          status,
+        ).toBe(1);
+        expect(
+          await scalar<number>(`SELECT count(*)::int AS v FROM "Listing" WHERE "id" = $1`, [
+            listing,
+          ]),
+        ).toBe(1);
+      }
     });
 
     it("draft no se alcanza por UPDATE desde published ni paused (Listing_no_return_to_draft_check)", async () => {
@@ -614,11 +717,6 @@ describe("migracion 015 · inventario (Postgres real)", () => {
         "Listing_transition_check",
       );
       expect(await status(listing)).toBe("draft");
-    });
-
-    it("la creacion no pasa por el trigger: se puede insertar directamente publicada (p. ej. duplicar o importar)", async () => {
-      const p = await newProperty(tenantA);
-      expect(await newListing(tenantA, p, { status: "published", price: 99 })).toBeTruthy();
     });
   });
 
@@ -734,7 +832,7 @@ describe("migracion 015 · inventario (Postgres real)", () => {
           tenantA,
           propertyId,
           extra.type ?? "image",
-          extra.cloudinaryId ?? `tenants/${tenantA}/foto_${position}`,
+          extra.cloudinaryId ?? `smartprop/${tenantA}/properties/${propertyId}/foto_${position}`,
           position,
           extra.alt ?? "{}",
         ],
@@ -748,14 +846,15 @@ describe("migracion 015 · inventario (Postgres real)", () => {
       expect((await media(property, 0, { type: "audio" }))?.constraint).toBe(
         "PropertyMedia_type_check",
       );
+      const folder = `smartprop/${tenantA}/properties/${property}`;
       for (const cloudinaryId of [
         "sin-carpeta",
-        "tenants/con espacio",
-        "/tenants/a",
-        `t/${"a".repeat(260)}`,
+        `${folder}/con espacio`,
+        `/${folder}/a`,
+        `${folder}/${"a".repeat(260)}`,
       ]) {
-        expect((await media(property, 0, { cloudinaryId }))?.constraint, cloudinaryId).toBe(
-          "PropertyMedia_cloudinaryId_check",
+        expect((await media(property, 0, { cloudinaryId }))?.constraint, cloudinaryId).toMatch(
+          /^PropertyMedia_cloudinaryId_(folder_)?check$/,
         );
       }
       expect((await media(property, -1))?.constraint).toBe("PropertyMedia_position_check");
@@ -775,13 +874,63 @@ describe("migracion 015 · inventario (Postgres real)", () => {
       expect(await media(p, 0, { alt: '{"es":"Frente","en":"Front","pt":"Frente"}' })).toBeNull();
     });
 
+    it("altByLocale: cada valor es texto de 1 a 200 caracteres", async () => {
+      const p = await newProperty(tenantA);
+      for (const alt of [
+        '{"es":1}',
+        '{"es":null}',
+        '{"es":["x"]}',
+        '{"es":{"a":"b"}}',
+        '{"es":""}',
+        '{"es":"   "}',
+        `{"es":"${"a".repeat(201)}"}`,
+      ]) {
+        expect((await media(p, 0, { alt }))?.constraint, alt).toBe(
+          "PropertyMedia_altByLocale_check",
+        );
+      }
+      expect(await media(p, 0, { alt: `{"es":"${"a".repeat(200)}"}` })).toBeNull();
+    });
+
+    it("la carpeta del medio es la del tenant y del inmueble: B no registra la carpeta de A ni la de otra propiedad propia (23514)", async () => {
+      const propertyA = await newProperty(tenantA);
+      const propertyB = await newProperty(tenantB);
+      const otherB = await newProperty(tenantB);
+      const insertB = (propertyId: string, cloudinaryId: string) =>
+        failure(
+          `INSERT INTO "PropertyMedia" ("tenantId","propertyId","type","cloudinaryId","position") VALUES ($1,$2,'image',$3,0)`,
+          [tenantB, propertyId, cloudinaryId],
+        );
+      const own = `smartprop/${tenantB}/properties/${propertyB}`;
+      for (const cloudinaryId of [
+        `smartprop/${tenantA}/properties/${propertyA}/robada`, // carpeta de A
+        `smartprop/${tenantA}/properties/${propertyB}/robada`, // tenant de A, inmueble propio
+        `smartprop/${tenantB}/properties/${otherB}/otra`, // otra propiedad del mismo tenant
+        `tenants/${tenantB}/properties/${propertyB}/vieja`, // raiz distinta
+        `smartprop/${tenantB}/${propertyB}/sin-properties`,
+        `${own}/../${propertyA}/x`,
+        `${own}//x`,
+        `${own}/x\u0001y`,
+        `${own}`,
+        `${own}/`,
+      ]) {
+        const error = await insertB(propertyB, cloudinaryId);
+        expect(error?.code, cloudinaryId).toBe("23514");
+      }
+      expect(
+        (await insertB(propertyB, `smartprop/${tenantA}/properties/${propertyA}/x`))?.constraint,
+      ).toBe("PropertyMedia_cloudinaryId_folder_check");
+      expect(await insertB(propertyB, `${own}/foto_1.jpg`)).toBeNull();
+    });
+
     it("la posicion es unica por inmueble y se puede reordenar (intercambio en un UPDATE, o diferido en varias sentencias)", async () => {
       const p = await newProperty(tenantA);
       expect(await media(p, 0)).toBeNull();
       expect(await media(p, 1)).toBeNull();
-      expect((await media(p, 1, { cloudinaryId: `tenants/${tenantA}/otra` }))?.constraint).toBe(
-        "PropertyMedia_property_position_key",
-      );
+      expect(
+        (await media(p, 1, { cloudinaryId: `smartprop/${tenantA}/properties/${p}/otra` }))
+          ?.constraint,
+      ).toBe("PropertyMedia_property_position_key");
       // Mismo numero en OTRO inmueble: permitido.
       expect(await media(await newProperty(tenantA), 0)).toBeNull();
 
@@ -881,7 +1030,7 @@ describe("migracion 015 · inventario (Postgres real)", () => {
     it("medios, ambientes y comodidades de B no pueden colgar de una Property de A", async () => {
       await violates(
         `INSERT INTO "PropertyMedia" ("tenantId","propertyId","type","cloudinaryId","position") VALUES ($1,$2,'image',$3,0)`,
-        [tenantB, propertyA, `tenants/${tenantB}/x`],
+        [tenantB, propertyA, `smartprop/${tenantB}/properties/${propertyA}/x`],
         "23503",
         "PropertyMedia_property_fkey",
       );
@@ -962,7 +1111,7 @@ describe("migracion 015 · inventario (Postgres real)", () => {
       const p = await newProperty(tenantA);
       await migrator.query(
         `INSERT INTO "PropertyMedia" ("tenantId","propertyId","type","cloudinaryId","position") VALUES ($1,$2,'image',$3,0)`,
-        [tenantA, p, `tenants/${tenantA}/borrar`],
+        [tenantA, p, `smartprop/${tenantA}/properties/${p}/borrar`],
       );
       await migrator.query(
         `INSERT INTO "PropertyRoom" ("tenantId","propertyId","roomTypeId","quantity") VALUES ($1,$2,$3,2)`,
@@ -1127,8 +1276,34 @@ describe("migracion 015 · inventario (Postgres real)", () => {
     });
   });
 
-  describe("property neighborhood FK · la verificacion de la FK ignora RLS (hallazgo para M3-03)", () => {
+  describe("property neighborhood FK · el trigger exige un barrio visible bajo RLS y de la localidad (cierra el oraculo de la FK)", () => {
     let pendingOfA: string;
+    let approved: string;
+    let otherLocality: string;
+    let approvedOtherLocality: string;
+    const GENERIC = /el barrio no es valido para esa localidad/;
+
+    const insertProperty = (
+      c: Client,
+      tenantId: string,
+      loc: string | null,
+      neighborhood: string,
+    ) =>
+      c.query(
+        `INSERT INTO "Property" ("tenantId","propertyTypeId","address","localityId","neighborhoodId") VALUES ($1,$2,'Calle 9',$3,$4)`,
+        [tenantId, propertyType, loc, neighborhood],
+      );
+
+    /** Error de la sentencia (por SQLSTATE y mensaje) o null; siempre dentro de un contexto que termina en ROLLBACK. */
+    const attempt = (tenantId: string, loc: string | null, neighborhood: string) =>
+      inContext(app, { tenantId }, async (c) => {
+        try {
+          await insertProperty(c, tenantId, loc, neighborhood);
+          return null;
+        } catch (error) {
+          return error as { code?: string; message: string; constraint?: string };
+        }
+      });
 
     beforeAll(async () => {
       pendingOfA = await id(
@@ -1136,53 +1311,111 @@ describe("migracion 015 · inventario (Postgres real)", () => {
          VALUES ($1,'barrio-secreto-de-a','Barrio secreto de A','pending_review',$2) RETURNING "id"`,
         [locality, tenantA],
       );
-    });
-
-    it("B NO ve el barrio pendiente de A bajo RLS (0 filas)...", async () => {
-      await inContext(app, { tenantId: tenantB }, async (c) => {
-        const { rowCount } = await c.query(`SELECT 1 FROM "Neighborhood" WHERE "id" = $1`, [
-          pendingOfA,
-        ]);
-        expect(rowCount).toBe(0);
-      });
-      await inContext(app, { tenantId: tenantA }, async (c) => {
-        const { rowCount } = await c.query(`SELECT 1 FROM "Neighborhood" WHERE "id" = $1`, [
-          pendingOfA,
-        ]);
-        expect(rowCount).toBe(1);
-      });
-    });
-
-    it("...pero B puede insertar una Property que lo referencia (la FK lo ve) y un UUID inexistente da 23503: es un oraculo de existencia", async () => {
-      await inContext(app, { tenantId: tenantB }, async (c) => {
-        const inserted = await c.query(
-          `INSERT INTO "Property" ("tenantId","propertyTypeId","address","localityId","neighborhoodId") VALUES ($1,$2,'Calle 9',$3,$4)`,
-          [tenantB, propertyType, locality, pendingOfA],
-        );
-        expect(inserted.rowCount).toBe(1);
-      });
-      await inContext(app, { tenantId: tenantB }, (c) =>
-        expectSqlState(
-          c.query(
-            `INSERT INTO "Property" ("tenantId","propertyTypeId","address","localityId","neighborhoodId") VALUES ($1,$2,'Calle 9',$3,gen_random_uuid())`,
-            [tenantB, propertyType, locality],
-          ),
-          "23503",
-        ),
-      );
-    });
-
-    it("M3-03 debe validar el barrio con un SELECT bajo RLS antes de insertar: ese SELECT devuelve 0 filas para B y 1 para el creador y los aprobados", async () => {
-      const approved = await id(
+      approved = await id(
         `INSERT INTO "Neighborhood" ("localityId","slug","name","reviewStatus") VALUES ($1,'aprobado-comun','Aprobado comun','approved') RETURNING "id"`,
         [locality],
       );
+      const department = await scalar<string>(
+        `SELECT "departmentId" AS v FROM "Locality" WHERE "id" = $1`,
+        [locality],
+      );
+      otherLocality = await id(
+        `INSERT INTO "Locality" ("departmentId","externalSource","externalId","slug","name")
+         VALUES ($1,'georef','3000200','otra-localidad','Otra localidad') RETURNING "id"`,
+        [department],
+      );
+      approvedOtherLocality = await id(
+        `INSERT INTO "Neighborhood" ("localityId","slug","name","reviewStatus") VALUES ($1,'aprobado-lejano','Aprobado lejano','approved') RETURNING "id"`,
+        [otherLocality],
+      );
+    });
+
+    it("B no ve el barrio pendiente de A bajo RLS (0 filas), A si", async () => {
       await inContext(app, { tenantId: tenantB }, async (c) => {
-        const visible = await c.query<{ id: string }>(
-          `SELECT "id" FROM "Neighborhood" WHERE "id" = ANY($1::uuid[])`,
-          [[pendingOfA, approved]],
+        expect(
+          (await c.query(`SELECT 1 FROM "Neighborhood" WHERE "id" = $1`, [pendingOfA])).rowCount,
+        ).toBe(0);
+      });
+      await inContext(app, { tenantId: tenantA }, async (c) => {
+        expect(
+          (await c.query(`SELECT 1 FROM "Neighborhood" WHERE "id" = $1`, [pendingOfA])).rowCount,
+        ).toBe(1);
+      });
+    });
+
+    it("B no puede referenciar el pendiente de A ni un uuid inexistente ni un barrio de otra localidad: error identico", async () => {
+      const errors = [
+        await attempt(tenantB, locality, pendingOfA),
+        await attempt(tenantB, locality, "00000000-0000-4000-8000-000000000000"),
+        await attempt(tenantB, locality, approvedOtherLocality),
+        await attempt(tenantB, null, approved),
+      ];
+      for (const error of errors) {
+        expect(error?.code).toBe("23514");
+        expect(error?.constraint).toBe("Property_neighborhood_visible_check");
+        expect(error?.message).toMatch(GENERIC);
+      }
+      // Mismo codigo, restriccion y mensaje: no hay oraculo de existencia.
+      expect(new Set(errors.map((e) => `${e?.code}|${e?.constraint}|${e?.message}`)).size).toBe(1);
+    });
+
+    it("el creador y cualquier tenant con un barrio aprobado de la misma localidad si pueden", async () => {
+      expect(await attempt(tenantA, locality, pendingOfA)).toBeNull();
+      expect(await attempt(tenantA, locality, approved)).toBeNull();
+      expect(await attempt(tenantB, locality, approved)).toBeNull();
+    });
+
+    it("tambien al actualizar: cambiar el barrio o la localidad de un inmueble existente revalida", async () => {
+      const own = await id(
+        `INSERT INTO "Property" ("tenantId","propertyTypeId","address","localityId","neighborhoodId") VALUES ($1,$2,'Calle 10',$3,$4) RETURNING "id"`,
+        [tenantB, propertyType, locality, approved],
+      );
+      await inContext(app, { tenantId: tenantB }, async (c) => {
+        await expect(
+          c.query(`UPDATE "Property" SET "neighborhoodId" = $2 WHERE "id" = $1`, [own, pendingOfA]),
+        ).rejects.toMatchObject({
+          code: "23514",
+          constraint: "Property_neighborhood_visible_check",
+        });
+      });
+      await inContext(app, { tenantId: tenantB }, async (c) => {
+        await expect(
+          c.query(`UPDATE "Property" SET "localityId" = $2 WHERE "id" = $1`, [own, otherLocality]),
+        ).rejects.toMatchObject({
+          code: "23514",
+          constraint: "Property_neighborhood_visible_check",
+        });
+      });
+      // Otros campos no disparan el trigger (y por tanto no cuestan una consulta).
+      await inContext(app, { tenantId: tenantB }, async (c) => {
+        expect(
+          (await c.query(`UPDATE "Property" SET "address" = 'Calle 11' WHERE "id" = $1`, [own]))
+            .rowCount,
+        ).toBe(1);
+      });
+    });
+
+    it("la reasignacion por fusion de M3-05 sigue funcionando: el worker de un tenant (ve aprobados) pasa un barrio a su destino aprobado", async () => {
+      const merged = await id(
+        `INSERT INTO "Neighborhood" ("localityId","slug","name","reviewStatus","createdByTenantId")
+         VALUES ($1,'centro-fusionado','Centro fusionado','pending_review',$2) RETURNING "id"`,
+        [locality, tenantB],
+      );
+      const prop = await id(
+        `INSERT INTO "Property" ("tenantId","propertyTypeId","address","localityId","neighborhoodId") VALUES ($1,$2,'Calle 12',$3,$4) RETURNING "id"`,
+        [tenantB, propertyType, locality, merged],
+      );
+      // El superadmin aprueba la fusion: el pendiente pasa a ser alias del destino aprobado.
+      await migrator.query(
+        `UPDATE "Neighborhood" SET "reviewStatus" = 'approved', "aliasOfId" = $2, "createdByTenantId" = NULL WHERE "id" = $1`,
+        [merged, approved],
+      );
+      await inContext(app, { tenantId: tenantB }, async (c) => {
+        const moved = await c.query(
+          `UPDATE "Property" SET "neighborhoodId" = $2 WHERE "id" = $1 AND "neighborhoodId" = $3`,
+          [prop, approved, merged],
         );
-        expect(visible.rows.map((row) => row.id)).toEqual([approved]);
+        expect(moved.rowCount).toBe(1);
       });
     });
   });
@@ -1204,11 +1437,15 @@ describe("migracion 015 · inventario (Postgres real)", () => {
           tenantId: tenantA,
           propertyId: property.id,
           operation: "sale",
-          status: "published",
           priceAmount: price,
           priceCurrency: "USD",
           expensesAmountArs: 120_000,
         });
+        // Nace borrador (trigger de la 015); se publica con la transicion.
+        await ListingModel.update(
+          { status: "published" },
+          { where: { id: listing.id, tenantId: tenantA } },
+        );
         await ListingTranslationModel.create({
           tenantId: tenantA,
           listingId: listing.id,
@@ -1269,17 +1506,18 @@ describe("migracion 015 · inventario (Postgres real)", () => {
           tenantId: tenantA,
           propertyId: property.id,
           operation: "sale",
-          status: "closed",
-          closedReason: "sold",
           priceAmount: 10,
           priceCurrency: "USD",
         });
+        const where = { id: listing.id, tenantId: tenantA };
+        await ListingModel.update({ status: "published" }, { where });
+        await ListingModel.update({ status: "closed", closedReason: "sold" }, { where });
         await expect(
           ListingModel.update(
             { status: "published", closedReason: null },
             { where: { id: listing.id, tenantId: tenantA } },
           ),
-        ).rejects.toThrow(/cerrada no se reabre/);
+        ).rejects.toThrow(/cerrada no se reabre ni se modifica/);
       });
     });
   });
