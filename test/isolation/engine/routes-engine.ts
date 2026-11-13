@@ -152,6 +152,9 @@ const bearer = (token: string): Record<string, string> => ({ Authorization: `Bea
 /** Textos que identifican los datos de un tenant (ids, emails, nombres, hashes, slug). Largos: sin falsos positivos. */
 export function tenantMarkers(world: IsolationWorld, key: TenantKey): string[] {
   const tenant = world.seed[key];
+  // Valores que A y B comparten A PROPOSITO (p. ej. el slug de la traduccion sembrada: es unico por tenant +
+  // idioma, no global) no identifican a ninguno: serian falsos positivos en las respuestas propias.
+  const other = new Set<string>(Object.values(world.seed[key === "a" ? "b" : "a"]));
   const values = [
     ...Object.values(tenant),
     world.adminIds[key],
@@ -162,7 +165,7 @@ export function tenantMarkers(world: IsolationWorld, key: TenantKey): string[] {
     `invitado-${key}@example.com`,
     `Invitado ${key}`,
   ];
-  return [...new Set(values.filter((value) => value.length >= 8))];
+  return [...new Set(values.filter((value) => value.length >= 8 && !other.has(value)))];
 }
 
 /** Datos de usuarios y tokens de AMBOS tenants: el backoffice no debe devolverlos (SEC-11/SEC-15). */
