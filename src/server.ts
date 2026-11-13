@@ -90,6 +90,10 @@ function main(): void {
         similarityThreshold: env.CATALOG_SEARCH_MIN_SIMILARITY,
         wordSimilarityThreshold: env.CATALOG_SEARCH_MIN_WORD_SIMILARITY,
       },
+      inventory: {
+        writePerTenantPerMinute: env.INVENTORY_WRITE_RATE_LIMIT_TENANT_PER_MINUTE,
+        writePerUserPerMinute: env.INVENTORY_WRITE_RATE_LIMIT_USER_PER_MINUTE,
+      },
       invitationTtlDays: env.INVITATION_TTL_DAYS,
       siteSignatureToleranceSeconds: env.SITE_SIGNATURE_TOLERANCE_SECONDS,
       smartpropServerSecrets: secrets.smartpropServerSecrets,

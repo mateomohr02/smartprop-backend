@@ -97,6 +97,9 @@ const EnvSchema = z.object({
   /** Umbrales de pg_trgm (0.1 a 1): similarity (typos) y word_similarity (autocompletado por prefijo). */
   CATALOG_SEARCH_MIN_SIMILARITY: z.coerce.number().min(0.1).max(1).default(0.3),
   CATALOG_SEARCH_MIN_WORD_SIMILARITY: z.coerce.number().min(0.1).max(1).default(0.6),
+  /** Inventario (M3-03): escrituras (alta, edicion, baja, duplicar, transiciones) por minuto, por inmobiliaria y por usuario. */
+  INVENTORY_WRITE_RATE_LIMIT_TENANT_PER_MINUTE: z.coerce.number().int().min(1).default(600),
+  INVENTORY_WRITE_RATE_LIMIT_USER_PER_MINUTE: z.coerce.number().int().min(1).default(120),
 });
 
 export type Env = z.infer<typeof EnvSchema>;
