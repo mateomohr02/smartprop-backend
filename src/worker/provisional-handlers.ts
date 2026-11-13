@@ -9,18 +9,23 @@ import {
 /**
  * HANDLERS PROVISIONALES (M2-05). Evitan que los avisos al superadmin terminen `failed` mientras no exista
  * la integracion de email (M5). NO ENVIAN NADA: validan el payload (solo ids y etiquetas, sin datos
- * personales), dejan una linea de log sin datos personales y marcan el job `done`.
+ * personales), lo cruzan con el tenant del job, dejan un log `warn` con los ids (no son datos personales) y
+ * marcan el job `done`.
  *
  * TODO(M5): reemplazar por el envio real de email al superadmin con la interfaz de email (implementacion
  * real y fake). Hasta entonces el aviso "hay un barrio por revisar" se ve en la bandeja del backoffice
  * (`GET /admin/catalog/reviews`) y el aviso de bloqueo de 2FA (`superadmin_2fa_locked`, D21.1) NO llega
- * por email: D21.1 sigue incompleta de punta a punta hasta M5.
+ * por email: D21.1 SIGUE ABIERTA hasta M5. Por eso ambos avisos quedan en el log a nivel `warn` con sus ids
+ * (`userId`, `kind`, `neighborhoodId`): sin eso el bloqueo de 2FA se perderia sin rastro.
  *
- * Ambos avisos viajan como `admin_alert`; se distinguen por la forma del payload:
- * - alta de un barrio (M2-04):   `{ neighborhoodId, event: "neighborhood.pending_review" }` (job del tenant creador).
- * - 2FA bloqueado (M1-10, D21.1): `{ template: "superadmin_2fa_locked", userId, kind }` (job global, sin tenant).
- * Cualquier otra forma, o una clave que sugiera datos personales, se rechaza: el job falla en vez de
- * descartarse en silencio.
+ * Ambos avisos viajan como `admin_alert`; se distinguen por la forma del payload y deben coincidir con el
+ * tenant del job (el tenant sale de la columna `tenantId`, nunca del payload):
+ * - alta de un barrio (M2-04):   `{ neighborhoodId, event: "neighborhood.pending_review" }`, job del tenant
+ *   creador (`tenantId` NO nulo).
+ * - 2FA bloqueado (M1-10, D21.1): `{ template: "superadmin_2fa_locked", userId, kind }`, job global
+ *   (`tenantId` NULO).
+ * Cualquier otra forma, una clave que sugiera datos personales o un tenant que no corresponde se rechaza: el
+ * job falla en vez de descartarse en silencio.
  */
 const NeighborhoodPendingAlert = z.strictObject({
   neighborhoodId: z.uuid(),
@@ -35,7 +40,7 @@ const SuperadminTwoFactorLockedAlert = z.strictObject({
 
 /** Lo unico que el handler necesita del logger (compatible con `pino`). */
 export interface AlertLogger {
-  info(obj: Record<string, unknown>, msg: string): void;
+  warn(obj: Record<string, unknown>, msg: string): void;
 }
 
 export class AdminAlertPayloadError extends Error {
@@ -45,13 +50,23 @@ export class AdminAlertPayloadError extends Error {
   }
 }
 
+export type AdminAlertKind = "neighborhood.pending_review" | "superadmin_2fa_locked";
+
+export interface AdminAlertInfo {
+  alert: AdminAlertKind;
+  /** Solo identificadores y etiquetas tecnicas (nunca datos personales). */
+  ids: Record<string, string>;
+}
+
 /**
- * Clasifica el payload de un `admin_alert`. Lanza `AdminAlertPayloadError` (con un mensaje que nombra la
- * clave y nunca el valor) si no es ninguna de las formas conocidas.
+ * Clasifica el payload de un `admin_alert` y lo cruza con el tenant del job. Lanza `AdminAlertPayloadError`
+ * (con un mensaje que nombra la clave y nunca el valor) si no es ninguna de las formas conocidas o si el
+ * tenant no corresponde.
  */
-export function classifyAdminAlert(
+export function describeAdminAlert(
   payload: Readonly<Record<string, unknown>>,
-): "neighborhood.pending_review" | "superadmin_2fa_locked" {
+  tenantId: string | null,
+): AdminAlertInfo {
   // Primero la lista blanca general del outbox (rechaza claves con pinta de dato personal por su nombre).
   const general = OutboxPayloadSchema.safeParse(payload);
   if (!general.success) {
@@ -60,21 +75,41 @@ export function classifyAdminAlert(
       `payload de admin_alert invalido${issue?.path.length ? ` (${issue.path.join(".")})` : ""}`,
     );
   }
-  if (NeighborhoodPendingAlert.safeParse(payload).success) return "neighborhood.pending_review";
-  if (SuperadminTwoFactorLockedAlert.safeParse(payload).success) return "superadmin_2fa_locked";
+  const neighborhood = NeighborhoodPendingAlert.safeParse(payload);
+  if (neighborhood.success) {
+    if (tenantId === null) {
+      throw new AdminAlertPayloadError(
+        "neighborhood.pending_review exige un job de tenant (tenantId no nulo)",
+      );
+    }
+    return {
+      alert: "neighborhood.pending_review",
+      ids: { neighborhoodId: neighborhood.data.neighborhoodId },
+    };
+  }
+  const locked = SuperadminTwoFactorLockedAlert.safeParse(payload);
+  if (locked.success) {
+    if (tenantId !== null) {
+      throw new AdminAlertPayloadError("superadmin_2fa_locked exige un job global (tenantId nulo)");
+    }
+    return {
+      alert: "superadmin_2fa_locked",
+      ids: { userId: locked.data.userId, kind: locked.data.kind },
+    };
+  }
   throw new AdminAlertPayloadError(
     "admin_alert desconocido: no coincide con ningun aviso conocido",
   );
 }
 
-/** Handler provisional de `admin_alert`: valida, registra sin datos personales y termina (job `done`). */
+/** Handler provisional de `admin_alert`: valida, registra los ids y termina (job `done`). */
 export function createAdminAlertHandler(logger: AlertLogger): JobHandler {
   return (job: JobContext): Promise<void> => {
     try {
-      const alert = classifyAdminAlert(job.payload);
-      logger.info(
-        { jobId: job.id, type: job.type, alert, attempt: job.attempt },
-        "admin alert recibido: el envio de email llega con la integracion de email (M5)",
+      const { alert, ids } = describeAdminAlert(job.payload, job.tenantId);
+      logger.warn(
+        { jobId: job.id, type: job.type, alert, ...ids, attempt: job.attempt },
+        "admin alert sin envio de email (pendiente de M5): queda solo en el log",
       );
       return Promise.resolve();
     } catch (error) {

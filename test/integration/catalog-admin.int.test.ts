@@ -13,7 +13,12 @@ import request from "supertest";
 import { z } from "zod";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { createApp } from "../../src/app.js";
-import { createCatalogReferenceRegistry } from "../../src/modules/catalog/catalog-references.js";
+import { createCatalogAdminRepository } from "../../src/db/repositories/catalog-admin.repository.js";
+import {
+  CatalogReferenceError,
+  createCatalogReferenceRegistry,
+} from "../../src/modules/catalog/catalog-references.js";
+import { withSuperadminContext, withTenantContext } from "../../src/shared/tenancy/index.js";
 import { createRouteRegistry, listRoutes } from "../../src/shared/http/route-registry.js";
 import {
   cookieHeader,
@@ -1179,31 +1184,269 @@ describe("modulo catalog · backoffice: reviews, approve, correct y merge (D9, D
       expect((await row(source)).aliasOfId).toBeNull();
     });
 
-    // HUECO DE DISENO (ver reporte): el unico parcial `Neighborhood_approved_name_key` alcanza tambien a los
-    // alias aprobados. Fusionar un pendiente cuyo nombre normalizado ya existe entre los aprobados (el caso
-    // tipico: dos tenants proponen "Centro") no puede dejarse como alias. Se rechaza con 409 en vez de
-    // inventar una regla (borrar el origen, o dejarlo pendiente con alias).
-    it("HUECO DE DISENO: un origen con el mismo nombre normalizado que un aprobado no se puede fusionar (409 MERGE_CONFLICT) y no queda a medias", async () => {
-      const target = await seedNeighborhood({
+    // Correccion de D9 (migracion 014): un alias aprobado puede compartir el nombre normalizado de su destino.
+    it("dos tenants proponen 'Centro': se aprueba uno, el otro se fusiona en el como alias (sin 500 ni atascarse) y buscar 'centro' devuelve UN resultado", async () => {
+      const centroA = await seedNeighborhood({
         localityId: localityA,
         name: "Centro",
         slug: "centro",
+        tenant: "a",
+        createdAt: "2026-11-01T10:00:00Z",
+      });
+      const centroB = await seedNeighborhood({
+        localityId: localityA,
+        name: "CENTRO",
+        slug: "centro",
+        tenant: "b",
+        createdAt: "2026-11-02T10:00:00Z",
+      });
+      expect((await admin.approve(centroA)).status).toBe(200);
+
+      // Aprobar el segundo seria un duplicado: 409 MERGE_CONFLICT sugiriendo fusionar (no un 500).
+      const dup = await admin.approve(centroB);
+      expect(dup.status).toBe(409);
+      expect(errorCode(dup)).toBe("MERGE_CONFLICT");
+      // Fusionarlo si funciona: queda como alias aprobado con un slug propio (el de 'Centro' ya esta usado).
+      const merged = await admin.merge(centroB, { targetId: centroA });
+      expect(merged.status).toBe(200);
+      expect(await row(centroB)).toMatchObject({
+        aliasOfId: centroA,
+        reviewStatus: "approved",
+        createdByTenantId: null,
+        slug: "centro-2",
+      });
+
+      // El buscador deduplica por destino: alias y destino comparten nombre, pero sale UNA fila.
+      for (const credential of [h.passwords.ownerA, h.passwords.ownerB]) {
+        const res = await request(app)
+          .get("/api/v1/catalog/locations")
+          .query({ q: "centro", kind: "neighborhood" })
+          .set(as(await signIn(credential)));
+        const hits = SearchEnvelope.parse(res.body).data!.filter((r) => r.name === "Centro");
+        expect(hits.map((r) => r.id)).toEqual([centroA]);
+        expect(SearchEnvelope.parse(res.body).data!.some((r) => r.id === centroB)).toBe(false);
+      }
+      // El alta de M2-04 de B con ese nombre devuelve el barrio aprobado (sin crear otro ni ambiguedad).
+      const again = await request(app)
+        .post("/api/v1/catalog/neighborhoods")
+        .set(as(await signIn(h.passwords.ownerB)))
+        .send({ localityId: localityA, name: "Centro" });
+      expect(again.status).toBe(200);
+      expect((again.body as { data: { neighborhood: { id: string } } }).data.neighborhood.id).toBe(
+        centroA,
+      );
+    });
+
+    it("ambiguedad: no se fusiona en un destino si otro aprobado con el mismo nombre normalizado apunta a OTRO barrio (409 MERGE_CONFLICT)", async () => {
+      const x = await seedNeighborhood({
+        localityId: localityA,
+        name: "Destino Equis",
+        slug: "destino-equis",
+        status: "approved",
+      });
+      const y = await seedNeighborhood({
+        localityId: localityA,
+        name: "Destino Ye",
+        slug: "destino-ye",
+        status: "approved",
+      });
+      await seedNeighborhood({
+        localityId: localityA,
+        name: "Nombre Dudoso",
+        slug: "nombre-dudoso",
+        status: "approved",
+        aliasOfId: x,
+      });
+      const source = await seedNeighborhood({
+        localityId: localityA,
+        name: "NOMBRE DUDOSO",
+        slug: "nombre-dudoso-b",
+        tenant: "a",
+      });
+      const res = await admin.merge(source, { targetId: y });
+      expect(res.status).toBe(409);
+      expect(errorCode(res)).toBe("MERGE_CONFLICT");
+      expect((await row(source)).aliasOfId).toBeNull();
+      // Hacia el mismo destino del alias existente tampoco: dos alias con el mismo nombre al mismo destino
+      // chocan con `Neighborhood_alias_name_key`; se responde 409 (no 500) y el pendiente no cambia.
+      const dup = await admin.merge(source, { targetId: x });
+      expect(dup.status).toBe(409);
+      expect(errorCode(dup)).toBe("MERGE_CONFLICT");
+      expect((await row(source)).aliasOfId).toBeNull();
+    });
+
+    it("approve y correct no crean un no-alias con un nombre que ya usa un alias de otro destino (409 MERGE_CONFLICT)", async () => {
+      const x = await seedNeighborhood({
+        localityId: localityA,
+        name: "Barrio Destino Real",
+        slug: "barrio-destino-real",
+        status: "approved",
+      });
+      await seedNeighborhood({
+        localityId: localityA,
+        name: "Nombre Viejo Usado",
+        slug: "nombre-viejo-usado",
+        status: "approved",
+        aliasOfId: x,
+      });
+      const pending = await seedNeighborhood({
+        localityId: localityA,
+        name: "NOMBRE VIEJO USADO",
+        slug: "nombre-viejo-usado-b",
+        tenant: "a",
+      });
+      expect(errorCode(await admin.approve(pending))).toBe("MERGE_CONFLICT");
+      const other = await seedNeighborhood({
+        localityId: localityA,
+        name: "Otro Pendiente",
+        slug: "otro-pendiente",
+        tenant: "b",
+      });
+      expect(errorCode(await admin.correct(other, { name: "Nombre Viejo Usado" }))).toBe(
+        "MERGE_CONFLICT",
+      );
+    });
+
+    it("el alias recibe un slug libre: fusionar 'Villa Gral. Mitre' en 'Villa Gral Mitre' (mismo slug, distinto nameNorm) no da 500", async () => {
+      const target = await seedNeighborhood({
+        localityId: localityA,
+        name: "Villa Gral Mitre",
+        slug: "villa-gral-mitre",
         status: "approved",
       });
       const source = await seedNeighborhood({
         localityId: localityA,
-        name: "CENTRO",
-        slug: "centro-b",
-        tenant: "b",
+        name: "Villa Gral. Mitre",
+        slug: "villa-gral-mitre",
+        tenant: "a",
       });
       const res = await admin.merge(source, { targetId: target });
-      expect(res.status).toBe(409);
-      expect(errorCode(res)).toBe("MERGE_CONFLICT");
-      expect(await row(source)).toMatchObject({
-        aliasOfId: null,
-        reviewStatus: "pending_review",
-        createdByTenantId: h.seed.b.id,
+      expect(res.status).toBe(200);
+      expect(await row(source)).toMatchObject({ aliasOfId: target, slug: "villa-gral-mitre-2" });
+      expect((await row(target)).slug).toBe("villa-gral-mitre");
+    });
+
+    it("approve compara el slug EXACTO del pendiente (no solo por prefijo de la base del nombre): un choque con un slug ajeno al nombre no da 500", async () => {
+      await seedNeighborhood({
+        localityId: localityA,
+        name: "Otro Nombre Totalmente",
+        slug: "slug-personalizado",
+        status: "approved",
       });
+      const id = await seedNeighborhood({
+        localityId: localityA,
+        name: "Barrio Zeta",
+        slug: "slug-personalizado",
+        tenant: "a",
+      });
+      const res = await admin.approve(id);
+      expect(res.status).toBe(200);
+      expect(ResultEnvelope.parse(res.body).data!.neighborhood.slug).toBe("barrio-zeta");
+    });
+
+    it("un slug truncado por largo tambien se resuelve (el candidato con sufijo no empieza con la base completa)", async () => {
+      const long = `barrio-${"largo-".repeat(18)}`
+        .replace(/-$/, "")
+        .slice(0, 120)
+        .replace(/-+$/, "");
+      await seedNeighborhood({
+        localityId: localityA,
+        name: "Un Nombre Cualquiera Para El Slug",
+        slug: long,
+        status: "approved",
+      });
+      const id = await seedNeighborhood({
+        localityId: localityA,
+        name: `Barrio ${"Largo ".repeat(12)}`.trim(),
+        slug: long,
+        tenant: "a",
+      });
+      const res = await admin.approve(id);
+      expect(res.status).toBe(200);
+      const { slug } = ResultEnvelope.parse(res.body).data!.neighborhood;
+      expect(slug).not.toBe(long);
+      expect(slug.length).toBeLessThanOrEqual(120);
+    });
+  });
+
+  /* ---- Endurecimiento (revision de seguridad de M2-05) -------------------------------------- */
+
+  describe("endurecimiento", () => {
+    it("un :id que no es UUID responde 404 aunque el cuerpo tambien sea invalido (el id se valida antes que el cuerpo)", async () => {
+      expect((await admin.correct("no-es-uuid", {})).status).toBe(404);
+      expect((await admin.merge("no-es-uuid", {})).status).toBe(404);
+      expect((await admin.approve("no-es-uuid", { note: "x".repeat(600) })).status).toBe(404);
+    });
+
+    it("el repositorio del backoffice exige el contexto superadmin: en uno de tenant lanza y no consulta nada", async () => {
+      const repository = createCatalogAdminRepository(h.sequelize);
+      await expect(
+        withTenantContext(h.sequelize, h.seed.a.id, () =>
+          repository.listReviews({ status: "pending_review", limit: 10, offset: 0 }),
+        ),
+      ).rejects.toThrow(/contexto superadmin/);
+      await expect(
+        withTenantContext(h.sequelize, h.seed.a.id, () => repository.findById(randomUUID())),
+      ).rejects.toThrow(/contexto superadmin/);
+      // Con el contexto correcto funciona.
+      await expect(
+        withSuperadminContext(h.sequelize, () =>
+          repository.listReviews({ status: "pending_review", limit: 10, offset: 0 }),
+        ),
+      ).resolves.toMatchObject({ total: 0 });
+    });
+
+    it("el registro rechaza una tabla de tenant con RLS FORCE (la fusion no podria reasignarla): error y no se mueve nada", async () => {
+      await h.migrator.query(`
+        CREATE TABLE "TestTenantRef" (
+          "id" uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+          "tenantId" uuid NOT NULL,
+          "neighborhoodId" uuid REFERENCES "Neighborhood" ("id")
+        );
+        GRANT SELECT, INSERT, UPDATE, DELETE ON "TestTenantRef" TO app;
+        ALTER TABLE "TestTenantRef" ENABLE ROW LEVEL SECURITY;
+        ALTER TABLE "TestTenantRef" FORCE ROW LEVEL SECURITY;
+        CREATE POLICY tenant_isolation ON "TestTenantRef"
+          USING ("tenantId" = NULLIF(current_setting('app.tenant_id', true), '')::uuid);
+      `);
+      try {
+        const { source, target } = await (async () => {
+          const t = await seedNeighborhood({
+            localityId: localityA,
+            name: "Destino Rls",
+            slug: "destino-rls",
+            status: "approved",
+          });
+          const sId = await seedNeighborhood({
+            localityId: localityA,
+            name: "Origen Rls",
+            slug: "origen-rls",
+            tenant: "a",
+          });
+          return { source: sId, target: t };
+        })();
+        await q(`INSERT INTO "TestTenantRef" ("tenantId","neighborhoodId") VALUES ($1,$2)`, [
+          h.seed.a.id,
+          source,
+        ]);
+        const registry = createCatalogReferenceRegistry();
+        registry.register({ table: "TestTenantRef", column: "neighborhoodId" });
+        const repository = createCatalogAdminRepository(h.sequelize);
+        await expect(
+          withSuperadminContext(h.sequelize, () => registry.reassign(repository, source, target)),
+        ).rejects.toThrow(CatalogReferenceError);
+        expect((await q(`SELECT "neighborhoodId" FROM "TestTenantRef"`))[0]!.neighborhoodId).toBe(
+          source,
+        );
+        // Y una tabla global sin RLS pasa la misma validacion.
+        const ok = createCatalogReferenceRegistry();
+        ok.register({ table: "TestPropertyRef", column: "neighborhoodId" });
+        await expect(
+          withSuperadminContext(h.sequelize, () => ok.reassign(repository, source, target)),
+        ).resolves.toEqual({ TestPropertyRef: 0 });
+      } finally {
+        await h.migrator.query(`DROP TABLE "TestTenantRef"`);
+      }
     });
   });
 

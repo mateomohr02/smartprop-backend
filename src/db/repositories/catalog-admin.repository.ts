@@ -70,6 +70,14 @@ export interface ReferenceTarget {
   column: string;
 }
 
+export interface ReferenceTableInfo {
+  exists: boolean;
+  /** `pg_class.relforcerowsecurity`: la tabla tiene RLS forzado (tabla de tenant o catalogo con politicas). */
+  forceRowSecurity: boolean;
+  /** La columna existe y es `uuid`. */
+  columnIsUuid: boolean;
+}
+
 export interface CatalogAdminRepository {
   /** Pendientes (o aprobados con creador) mas viejos primero, paginados, con el slug del tenant creador. */
   listReviews(plan: ReviewListPlan): Promise<{ rows: ReviewRow[]; total: number }>;
@@ -82,8 +90,15 @@ export interface CatalogAdminRepository {
   /** Barrio con `FOR UPDATE`. */
   findForUpdate(id: string): Promise<AdminNeighborhoodRow | null>;
   findById(id: string): Promise<AdminNeighborhoodRow | null>;
-  /** Id de un barrio aprobado (o alias aprobado) con ese nombre normalizado en la localidad, distinto de `excludeId`. */
-  findApprovedByName(localityId: string, name: string, excludeId: string): Promise<string | null>;
+  /**
+   * Aprobados (no alias y alias) de la localidad con ese nombre normalizado, distintos de `excludeId`, con el
+   * barrio final al que resuelve cada uno (`resolvesTo`).
+   */
+  findApprovedByName(
+    localityId: string,
+    name: string,
+    excludeId: string,
+  ): Promise<{ id: string; resolvesTo: string }[]>;
   /** Id de otro pendiente del mismo creador con ese nombre normalizado en la localidad. */
   findCreatorPendingByName(
     localityId: string,
@@ -91,15 +106,17 @@ export interface CatalogAdminRepository {
     creatorTenantId: string,
     excludeId: string,
   ): Promise<string | null>;
-  /** Slugs (`base`, `base-2`...) que chocan entre los aprobados de la localidad. */
-  takenApprovedSlugs(localityId: string, base: string): Promise<string[]>;
-  /** Slugs que chocan entre los aprobados y los pendientes del mismo creador, sin contar `excludeId`. */
-  takenSlugsForCreator(
+  /**
+   * `true` si el slug exacto ya esta en uso en la localidad: entre los aprobados (alias incluidos, comparten
+   * el unico `Neighborhood_approved_slug_key`) o, si se da `creatorTenantId`, entre los pendientes del mismo
+   * creador. Comparacion EXACTA (no por prefijo): un slug truncado por largo no empieza con la base completa.
+   */
+  isSlugTaken(
     localityId: string,
-    base: string,
-    creatorTenantId: string,
+    slug: string,
     excludeId: string,
-  ): Promise<string[]>;
+    creatorTenantId: string | null,
+  ): Promise<boolean>;
   /** Aprueba: `approved`, `createdByTenantId = NULL` y el slug dado. `null` si ya no estaba pendiente. */
   markApproved(id: string, slug: string, now: Date): Promise<AdminNeighborhoodRow | null>;
   /** Cambia el nombre y el slug de un pendiente (sigue `pending_review`). `null` si ya no estaba pendiente. */
@@ -109,8 +126,18 @@ export interface CatalogAdminRepository {
     slug: string,
     now: Date,
   ): Promise<AdminNeighborhoodRow | null>;
-  /** Deja el pendiente como alias aprobado del destino (`createdByTenantId = NULL`). `null` si ya no estaba pendiente. */
-  markAlias(id: string, targetId: string, now: Date): Promise<AdminNeighborhoodRow | null>;
+  /**
+   * Deja el pendiente como alias aprobado del destino (`createdByTenantId = NULL`) con un slug libre (el unico
+   * de slugs aprobados incluye a los alias). `null` si ya no estaba pendiente.
+   */
+  markAlias(
+    id: string,
+    targetId: string,
+    slug: string,
+    now: Date,
+  ): Promise<AdminNeighborhoodRow | null>;
+  /** Estado de una tabla registrada como referencia (para rechazar tablas de tenant con RLS forzado). */
+  inspectReferenceTable(reference: ReferenceTarget): Promise<ReferenceTableInfo>;
   /** Reasigna `column` de `table` del origen al destino. Devuelve las filas movidas. */
   reassignReference(
     reference: ReferenceTarget,
@@ -138,11 +165,20 @@ const LOCALITY_CHAIN = `JOIN "Locality" l ON l.id = n."localityId"
   JOIN "Country" c ON c.id = p."countryId"`;
 
 export function createCatalogAdminRepository(sequelize: Sequelize): CatalogAdminRepository {
+  /** Contexto `superadmin` o error: este repositorio nunca corre en un contexto de tenant ni `system`. */
+  const superadminTransaction = () => {
+    const context = requireContext();
+    if (context.kind !== "superadmin") {
+      throw new Error("El repositorio de backoffice de catalogo exige el contexto superadmin");
+    }
+    return context.transaction;
+  };
+
   const select = async <T extends object>(sql: string, bind: unknown[] = []): Promise<T[]> =>
     sequelize.query<T>(sql, {
       bind,
       type: QueryTypes.SELECT,
-      transaction: requireContext().transaction,
+      transaction: superadminTransaction(),
     });
 
   const one = async (id: string): Promise<AdminNeighborhoodRow | null> =>
@@ -192,7 +228,7 @@ export function createCatalogAdminRepository(sequelize: Sequelize): CatalogAdmin
         {
           bind: [String(plan.similarityThreshold), String(plan.wordSimilarityThreshold)],
           type: QueryTypes.SELECT,
-          transaction: requireContext().transaction,
+          transaction: superadminTransaction(),
         },
       );
       // `m` es la fila que coincide por nombre (puede ser un alias); `t` el barrio final al que apunta. NO
@@ -254,14 +290,12 @@ export function createCatalogAdminRepository(sequelize: Sequelize): CatalogAdmin
     findById: one,
 
     async findApprovedByName(localityId, name, excludeId) {
-      const rows = await select<{ id: string }>(
-        `SELECT id FROM "Neighborhood"
+      return select<{ id: string; resolvesTo: string }>(
+        `SELECT id, COALESCE("aliasOfId", id) AS "resolvesTo" FROM "Neighborhood"
          WHERE "localityId" = $1::uuid AND "reviewStatus" = 'approved'
-           AND "nameNorm" = catalog_norm($2::text) AND id <> $3::uuid
-         LIMIT 1`,
+           AND "nameNorm" = catalog_norm($2::text) AND id <> $3::uuid`,
         [localityId, name, excludeId],
       );
-      return rows[0]?.id ?? null;
     },
 
     async findCreatorPendingByName(localityId, name, creatorTenantId, excludeId) {
@@ -276,26 +310,18 @@ export function createCatalogAdminRepository(sequelize: Sequelize): CatalogAdmin
       return rows[0]?.id ?? null;
     },
 
-    async takenApprovedSlugs(localityId, base) {
-      const rows = await select<{ slug: string }>(
-        `SELECT slug FROM "Neighborhood"
-         WHERE "localityId" = $1::uuid AND "reviewStatus" = 'approved'
-           AND (slug = $2::text OR slug LIKE $2::text || '-%')`,
-        [localityId, base],
+    async isSlugTaken(localityId, slug, excludeId, creatorTenantId) {
+      const rows = await select<{ taken: boolean }>(
+        `SELECT EXISTS (
+           SELECT 1 FROM "Neighborhood"
+           WHERE "localityId" = $1::uuid AND slug = $2::text AND id <> $3::uuid
+             AND ("reviewStatus" = 'approved'
+                  OR ($4::uuid IS NOT NULL AND "reviewStatus" = 'pending_review'
+                      AND "createdByTenantId" = $4::uuid))
+         ) AS taken`,
+        [localityId, slug, excludeId, creatorTenantId],
       );
-      return rows.map((row) => row.slug);
-    },
-
-    async takenSlugsForCreator(localityId, base, creatorTenantId, excludeId) {
-      const rows = await select<{ slug: string }>(
-        `SELECT slug FROM "Neighborhood"
-         WHERE "localityId" = $1::uuid AND id <> $4::uuid
-           AND ("reviewStatus" = 'approved'
-                OR ("reviewStatus" = 'pending_review' AND "createdByTenantId" = $3::uuid))
-           AND (slug = $2::text OR slug LIKE $2::text || '-%')`,
-        [localityId, base, creatorTenantId, excludeId],
-      );
-      return rows.map((row) => row.slug);
+      return rows[0]?.taken === true;
     },
 
     markApproved(id, slug, now) {
@@ -320,15 +346,33 @@ export function createCatalogAdminRepository(sequelize: Sequelize): CatalogAdmin
       );
     },
 
-    markAlias(id, targetId, now) {
+    markAlias(id, targetId, slug, now) {
       return updated(
         `UPDATE "Neighborhood"
          SET "aliasOfId" = $2::uuid, "reviewStatus" = 'approved', "createdByTenantId" = NULL,
-             "updatedAt" = $3::timestamptz
+             slug = $3::text, "updatedAt" = $4::timestamptz
          WHERE id = $1::uuid AND "reviewStatus" = 'pending_review' AND "aliasOfId" IS NULL
          RETURNING id`,
-        [id, targetId, now],
+        [id, targetId, slug, now],
       );
+    },
+
+    async inspectReferenceTable({ table, column }) {
+      const t = assertIdentifier(table, "tabla");
+      const c = assertIdentifier(column, "columna");
+      const rows = await select<{ forceRowSecurity: boolean; columnIsUuid: boolean }>(
+        `SELECT cl.relforcerowsecurity AS "forceRowSecurity",
+                EXISTS (SELECT 1 FROM pg_attribute a
+                        WHERE a.attrelid = cl.oid AND a.attname = $2::text AND NOT a.attisdropped
+                          AND a.atttypid = 'uuid'::regtype) AS "columnIsUuid"
+         FROM pg_class cl JOIN pg_namespace ns ON ns.oid = cl.relnamespace
+         WHERE ns.nspname = 'public' AND cl.relkind IN ('r','p') AND cl.relname = $1::text`,
+        [t, c],
+      );
+      const row = rows[0];
+      return row
+        ? { exists: true, ...row }
+        : { exists: false, forceRowSecurity: false, columnIsUuid: false };
     },
 
     async reassignReference({ table, column }, sourceId, targetId) {

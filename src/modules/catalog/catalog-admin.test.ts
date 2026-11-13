@@ -10,7 +10,11 @@ import {
   type ReviewRow,
 } from "../../db/repositories/catalog-admin.repository.js";
 import { toNeighborhoodAdminDto, toReviewItemDto, toSimilarDto } from "./catalog-admin.mapper.js";
-import { createCatalogReferenceRegistry } from "./catalog-references.js";
+import {
+  CatalogReferenceError,
+  FORBIDDEN_TABLES,
+  createCatalogReferenceRegistry,
+} from "./catalog-references.js";
 
 const ID = "5a5a0000-0000-4000-8000-000000000001";
 const TENANT = "7e7e0000-0000-4000-8000-0000000000aa";
@@ -93,10 +97,12 @@ describe("CatalogReviewListQuerySchema (contrato de la bandeja)", () => {
   });
 });
 
+const OK_TABLE = { exists: true, forceRowSecurity: false, columnIsUuid: true };
+
 describe("CatalogReferenceRegistry", () => {
   it("arranca vacio y reasignar no toca nada", async () => {
     const registry = createCatalogReferenceRegistry();
-    const repository = { reassignReference: vi.fn() };
+    const repository = { reassignReference: vi.fn(), inspectReferenceTable: vi.fn() };
     expect(registry.list()).toEqual([]);
     expect(await registry.reassign(repository, ID, TENANT)).toEqual({});
     expect(repository.reassignReference).not.toHaveBeenCalled();
@@ -113,6 +119,7 @@ describe("CatalogReferenceRegistry", () => {
     const counts: Record<string, number> = { Property: 3, MetricSummary: 0 };
     const repository = {
       reassignReference: vi.fn((ref: { table: string }) => Promise.resolve(counts[ref.table]!)),
+      inspectReferenceTable: vi.fn(() => Promise.resolve(OK_TABLE)),
     };
     expect(await registry.reassign(repository, ID, LOCALITY)).toEqual({
       Property: 3,
@@ -128,8 +135,45 @@ describe("CatalogReferenceRegistry", () => {
   it("una referencia que falla corta la fusion (propaga el error, para que la transaccion haga rollback)", async () => {
     const registry = createCatalogReferenceRegistry();
     registry.register({ table: "Property", column: "neighborhoodId" });
-    const repository = { reassignReference: vi.fn(() => Promise.reject(new Error("boom"))) };
+    const repository = {
+      reassignReference: vi.fn(() => Promise.reject(new Error("boom"))),
+      inspectReferenceTable: vi.fn(() => Promise.resolve(OK_TABLE)),
+    };
     await expect(registry.reassign(repository, ID, LOCALITY)).rejects.toThrow("boom");
+  });
+
+  it("rechaza tablas de sistema, auditoria, autenticacion y catalogos (sin importar mayusculas)", () => {
+    const registry = createCatalogReferenceRegistry();
+    for (const table of FORBIDDEN_TABLES) {
+      expect(() => registry.register({ table, column: "neighborhoodId" }), table).toThrow(
+        CatalogReferenceError,
+      );
+    }
+    for (const table of ["Neighborhood", "AuditLog", "OutboxJob", "RefreshToken"]) {
+      expect(FORBIDDEN_TABLES).toContain(table);
+      expect(() => registry.register({ table: table.toLowerCase(), column: "x" })).toThrow(
+        CatalogReferenceError,
+      );
+    }
+  });
+
+  it("reasignar rechaza (sin tocar nada) una tabla con RLS forzado, una que no existe o con columna que no es uuid", async () => {
+    for (const info of [
+      { exists: true, forceRowSecurity: true, columnIsUuid: true },
+      { exists: false, forceRowSecurity: false, columnIsUuid: false },
+      { exists: true, forceRowSecurity: false, columnIsUuid: false },
+    ]) {
+      const registry = createCatalogReferenceRegistry();
+      registry.register({ table: "Property", column: "neighborhoodId" });
+      const repository = {
+        reassignReference: vi.fn(() => Promise.resolve(1)),
+        inspectReferenceTable: vi.fn(() => Promise.resolve(info)),
+      };
+      await expect(registry.reassign(repository, ID, LOCALITY)).rejects.toBeInstanceOf(
+        CatalogReferenceError,
+      );
+      expect(repository.reassignReference).not.toHaveBeenCalled();
+    }
   });
 
   it("rechaza una tabla repetida y identificadores que no son nombres simples (nunca llegan a una consulta)", () => {

@@ -19,10 +19,47 @@ import {
  * - La reasignacion corre DENTRO de la transaccion de la fusion (mismo contexto `superadmin`): si falla,
  *   el alias tampoco queda.
  * - Hoy no hay ninguna tabla que referencie barrios: el registro de produccion arranca vacio.
+ * - SOLO TABLAS GLOBALES (sin RLS forzado) hasta M3. La fusion corre como superadmin y la politica
+ *   `tenant_isolation` no le concede nada (D20): un `UPDATE` sobre una tabla de tenant afectaria 0 filas SIN
+ *   error. Por eso `reassign` consulta `pg_class.relforcerowsecurity` y rechaza (error, rollback de la fusion)
+ *   cualquier tabla con RLS forzado. Para tablas de tenant (`Property.neighborhoodId`) la reasignacion se hara
+ *   POR TENANT desde el worker: un job por tenant, con ids, que abre su transaccion con
+ *   `SET LOCAL app.tenant_id` y hace el `UPDATE` bajo RLS. Mientras tanto el alias resuelve igual, via
+ *   `COALESCE(aliasOfId, id)`.
+ * - Tablas de sistema, auditoria o autenticacion nunca se registran (`FORBIDDEN_TABLES`).
  */
 export interface CatalogReference extends ReferenceTarget {
   /** Texto para el README/diagnostico; no se expone en ninguna respuesta. */
   description?: string;
+}
+
+/** Tablas que jamas pueden ser una referencia reasignable (sistema, auditoria, autenticacion, catalogos). */
+export const FORBIDDEN_TABLES: readonly string[] = [
+  "Neighborhood",
+  "Locality",
+  "Department",
+  "Province",
+  "Country",
+  "PropertyType",
+  "Amenity",
+  "RoomType",
+  "AuditLog",
+  "ErrorLog",
+  "OutboxJob",
+  "RefreshToken",
+  "PasswordResetToken",
+  "Invitation",
+  "User",
+  "Tenant",
+  "LoginRateLimit",
+  "SequelizeMeta",
+];
+
+export class CatalogReferenceError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "CatalogReferenceError";
+  }
 }
 
 export interface CatalogReferenceRegistry {
@@ -30,7 +67,7 @@ export interface CatalogReferenceRegistry {
   list(): readonly CatalogReference[];
   /** Reasigna todas las referencias del origen al destino y devuelve las filas movidas por tabla. */
   reassign(
-    repository: Pick<CatalogAdminRepository, "reassignReference">,
+    repository: Pick<CatalogAdminRepository, "reassignReference" | "inspectReferenceTable">,
     sourceId: string,
     targetId: string,
   ): Promise<Record<string, number>>;
@@ -42,6 +79,11 @@ export function createCatalogReferenceRegistry(): CatalogReferenceRegistry {
     register(reference) {
       assertIdentifier(reference.table, "tabla");
       assertIdentifier(reference.column, "columna");
+      if (FORBIDDEN_TABLES.some((t) => t.toLowerCase() === reference.table.toLowerCase())) {
+        throw new CatalogReferenceError(
+          `La tabla ${reference.table} es de sistema, auditoria, autenticacion o catalogo: no puede ser una referencia a Neighborhood`,
+        );
+      }
       if (references.has(reference.table)) {
         throw new Error(`La tabla ${reference.table} ya registro su referencia a Neighborhood`);
       }
@@ -51,6 +93,21 @@ export function createCatalogReferenceRegistry(): CatalogReferenceRegistry {
       return [...references.values()];
     },
     async reassign(repository, sourceId, targetId) {
+      // Primero se valida TODO (nada se toca si una referencia no es admisible).
+      for (const reference of references.values()) {
+        const info = await repository.inspectReferenceTable(reference);
+        if (!info.exists || !info.columnIsUuid) {
+          throw new CatalogReferenceError(
+            `La referencia ${reference.table}.${reference.column} no existe o su columna no es uuid`,
+          );
+        }
+        if (info.forceRowSecurity) {
+          throw new CatalogReferenceError(
+            `La tabla ${reference.table} tiene RLS forzado: el superadmin no puede reasignarla en la fusion; ` +
+              "las tablas de tenant se reasignan por tenant desde el worker (SET LOCAL app.tenant_id)",
+          );
+        }
+      }
       const reassigned: Record<string, number> = {};
       for (const reference of references.values()) {
         reassigned[reference.table] = await repository.reassignReference(

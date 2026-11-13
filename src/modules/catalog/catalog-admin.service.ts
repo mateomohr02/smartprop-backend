@@ -64,6 +64,30 @@ export function createCatalogAdminService({
     return row;
   }
 
+  /**
+   * Slug libre para `row`: el actual si no lo usa nadie (comparacion EXACTA, no por prefijo: un slug truncado
+   * por largo no empieza con la base completa); si no, `base`, `base-2`... hasta uno libre. `creatorTenantId`
+   * suma los pendientes del mismo creador (unico de slugs pendientes); sin el, solo los aprobados (alias incluidos).
+   */
+  async function freeSlug(
+    row: AdminNeighborhoodRow,
+    name: string,
+    preferred: string | null,
+    creatorTenantId: string | null,
+  ): Promise<string> {
+    const taken = (slug: string) =>
+      repository.isSlugTaken(row.localityId, slug, row.id, creatorTenantId);
+    if (preferred !== null && !(await taken(preferred))) return preferred;
+    const base = baseSlug(name);
+    const tried = new Set<string>(preferred === null ? [] : [preferred]);
+    for (let attempt = 0; attempt < 1000; attempt += 1) {
+      const candidate = pickFreeSlug(base, tried);
+      if (!(await taken(candidate))) return candidate;
+      tried.add(candidate);
+    }
+    throw new CodedError("No se pudo asignar un slug libre.", 409, "CONFLICT");
+  }
+
   return {
     /**
      * Bandeja de revision. `total` es el conteo GLOBAL de la bandeja con ese filtro: con el filtro por
@@ -98,14 +122,13 @@ export function createCatalogAdminService({
      */
     async approve(actor: SessionLocals, id: string): Promise<CatalogReviewResultDto> {
       const row = await loadPendingForReview(id);
-      if (await repository.findApprovedByName(row.localityId, row.name, row.id)) {
+      // Un aprobado (o un alias aprobado, que resuelve a otro destino) con ese nombre: no se crea un duplicado.
+      if ((await repository.findApprovedByName(row.localityId, row.name, row.id)).length > 0) {
         throw mergeConflict(
           "Ya existe un barrio aprobado con ese nombre en la localidad: fusione el pendiente con el existente.",
         );
       }
-      const base = baseSlug(row.name);
-      const taken = await repository.takenApprovedSlugs(row.localityId, base);
-      const slug = taken.includes(row.slug) ? pickFreeSlug(base, taken) : row.slug;
+      const slug = await freeSlug(row, row.name, row.slug, null);
       const approved = await repository.markApproved(row.id, slug, clock.now());
       if (!approved) throw alreadyReviewed();
       await writeAudit({
@@ -137,7 +160,7 @@ export function createCatalogAdminService({
       const row = await loadPendingForReview(id);
       if (input.name === row.name) return { neighborhood: toNeighborhoodAdminDto(row) };
 
-      if (await repository.findApprovedByName(row.localityId, input.name, row.id)) {
+      if ((await repository.findApprovedByName(row.localityId, input.name, row.id)).length > 0) {
         throw mergeConflict(
           "Ya existe un barrio aprobado con ese nombre en la localidad: fusione el pendiente con el existente.",
         );
@@ -157,11 +180,7 @@ export function createCatalogAdminService({
           "CONFLICT",
         );
       }
-      const base = baseSlug(input.name);
-      const slug = pickFreeSlug(
-        base,
-        await repository.takenSlugsForCreator(row.localityId, base, creatorTenantId, row.id),
-      );
+      const slug = await freeSlug(row, input.name, null, creatorTenantId);
       const renamed = await repository.renamePending(row.id, input.name, slug, clock.now());
       if (!renamed) throw alreadyReviewed();
       await writeAudit({
@@ -207,15 +226,27 @@ export function createCatalogAdminService({
           "El barrio destino todavía no está aprobado: apruebe el destino primero.",
         );
       }
-      // Un alias aprobado no puede repetir el nombre normalizado de un aprobado de la localidad (unico
-      // parcial `Neighborhood_approved_name_key`). Es un hueco del diseno (se reporta): no se resuelve a mano.
-      if (await repository.findApprovedByName(source.localityId, source.name, source.id)) {
+      // Un alias puede compartir el nombre normalizado de su destino (o de otro alias del mismo destino), pero
+      // NO el de un aprobado que resuelva a otro barrio: la busqueda por ese nombre seria ambigua.
+      const sameName = await repository.findApprovedByName(
+        source.localityId,
+        source.name,
+        source.id,
+      );
+      if (sameName.some((other) => other.resolvesTo !== target.id)) {
         throw mergeConflict(
-          "Ya existe un barrio aprobado con el mismo nombre normalizado: no se puede dejar como alias.",
+          "Otro barrio aprobado con el mismo nombre apunta a un destino distinto: la fusion dejaria la busqueda ambigua.",
         );
       }
-
-      const alias = await repository.markAlias(source.id, target.id, clock.now());
+      // Un mismo destino no admite dos alias con el mismo nombre normalizado (`Neighborhood_alias_name_key`).
+      if (sameName.some((other) => other.id !== target.id && other.resolvesTo === target.id)) {
+        throw mergeConflict(
+          "Ya existe un alias con ese nombre hacia el mismo destino: el pendiente es un duplicado de un alias.",
+        );
+      }
+      // El alias comparte el unico de slugs aprobados: conserva el suyo solo si esta libre.
+      const slug = await freeSlug(source, source.name, source.slug, null);
+      const alias = await repository.markAlias(source.id, target.id, slug, clock.now());
       if (!alias) throw alreadyReviewed();
       const reassigned = await references.reassign(repository, source.id, target.id);
       await writeAudit({

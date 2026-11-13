@@ -29,7 +29,7 @@ describe("worker · handler provisional de admin_alert (outbox, runOnce)", () =>
     await h?.close();
   });
 
-  const logger = { info: vi.fn() };
+  const logger = { warn: vi.fn() };
   const runner = (maxAttempts = 5) => {
     const registry = new HandlerRegistry();
     registerProvisionalHandlers(registry, logger);
@@ -59,15 +59,15 @@ describe("worker · handler provisional de admin_alert (outbox, runOnce)", () =>
     ).rows[0]!.payload as Record<string, unknown>;
     expect(Object.keys(payload).sort()).toEqual(["event", "neighborhoodId"]);
 
-    logger.info.mockClear();
+    logger.warn.mockClear();
     const first = await runner().runOnce(h.clock);
     expect(first).toMatchObject({ claimed: 1, done: 1, failed: 0 });
     const [done] = await adminAlerts();
     expect(done).toMatchObject({ status: "done" });
     expect(done!.lastError).toBeNull();
     // Un log por job, sin datos personales (ni el nombre del barrio, ni emails).
-    expect(logger.info).toHaveBeenCalledTimes(1);
-    expect(JSON.stringify(logger.info.mock.calls)).not.toMatch(/Barrio Con Aviso|@example\.com/);
+    expect(logger.warn).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(logger.warn.mock.calls)).not.toMatch(/Barrio Con Aviso|@example\.com/);
 
     // Idempotente: volver a correr no procesa nada mas.
     expect(await runner().runOnce(h.clock)).toMatchObject({ claimed: 0 });
@@ -114,6 +114,57 @@ describe("worker · handler provisional de admin_alert (outbox, runOnce)", () =>
     expect(job).toMatchObject({ status: "failed" });
     expect(job!.lastError).toContain("email");
     expect(job!.lastError).not.toContain(email);
-    expect(JSON.stringify(logger.info.mock.calls)).not.toContain(email);
+    expect(JSON.stringify(logger.warn.mock.calls)).not.toContain(email);
+  });
+
+  it("el payload se cruza con el tenant del job: aviso de barrio sin tenant y aviso de 2FA con tenant fallan", async () => {
+    await insertJob(h.migrator, {
+      tenantId: null,
+      type: "admin_alert",
+      key: "cross:1",
+      nextRunAt: h.clock.now(),
+      payload: {
+        neighborhoodId: "5a5a0000-0000-4000-8000-000000000001",
+        event: "neighborhood.pending_review",
+      },
+    });
+    await insertJob(h.migrator, {
+      tenantId: h.seed.a.id,
+      type: "admin_alert",
+      key: "cross:2",
+      nextRunAt: h.clock.now(),
+      payload: {
+        template: "superadmin_2fa_locked",
+        userId: h.seed.superadminId,
+        kind: "lock_repeat",
+      },
+    });
+    const summary = await runner(1).runOnce(h.clock);
+    expect(summary).toMatchObject({ done: 0, failed: 2 });
+    for (const key of ["cross:1", "cross:2"]) {
+      const [job] = await outboxRows(h.migrator, `"idempotencyKey" LIKE '%${key}'`);
+      expect(job).toMatchObject({ status: "failed" });
+    }
+  });
+
+  it("el aviso de 2FA deja un warn con userId y kind (sin ese rastro el bloqueo se perderia hasta M5)", async () => {
+    await insertJob(h.migrator, {
+      tenantId: null,
+      type: "admin_alert",
+      key: "warn:1",
+      nextRunAt: h.clock.now(),
+      payload: {
+        template: "superadmin_2fa_locked",
+        userId: h.seed.superadminId,
+        kind: "lock_first",
+      },
+    });
+    logger.warn.mockClear();
+    await runner().runOnce(h.clock);
+    expect(logger.warn.mock.calls[0]![0]).toMatchObject({
+      alert: "superadmin_2fa_locked",
+      userId: h.seed.superadminId,
+      kind: "lock_first",
+    });
   });
 });

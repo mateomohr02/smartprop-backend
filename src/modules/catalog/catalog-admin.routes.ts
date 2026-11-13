@@ -18,6 +18,7 @@ import { requireSession } from "../../shared/http/locals.js";
 import type { RouteRegistry } from "../../shared/http/route-registry.js";
 import { sendResponse } from "../../shared/http/sendResponse.js";
 import { requireUuidParam } from "../../shared/middlewares/requireUuidParam.js";
+import { validateBody } from "../../shared/middlewares/validateBody.js";
 import { catchAsync } from "../../shared/utils/catchAsync.js";
 import { createCatalogAdminService } from "./catalog-admin.service.js";
 import {
@@ -96,8 +97,8 @@ export function registerCatalogAdminRoutes(
       method: "post",
       path: "/api/v1/admin/catalog/:id/approve",
       surface: "admin",
-      body: ApproveBodySchema,
-      middlewares: [idParam],
+      // `:id` antes que el cuerpo: un id invalido es 404 aunque el cuerpo tambien lo sea (no 422).
+      middlewares: [idParam, validateBody(ApproveBodySchema)],
       handler: catchAsync(async (req, res) => {
         sendResponse(
           res,
@@ -111,8 +112,8 @@ export function registerCatalogAdminRoutes(
       method: "post",
       path: "/api/v1/admin/catalog/:id/correct",
       surface: "admin",
-      body: CorrectCatalogNameSchema,
-      middlewares: [idParam],
+      // `:id` antes que el cuerpo: un id invalido es 404 aunque el cuerpo tambien lo sea (no 422).
+      middlewares: [idParam, validateBody(CorrectCatalogNameSchema)],
       handler: catchAsync(async (req, res) => {
         sendResponse(
           res,
@@ -130,8 +131,8 @@ export function registerCatalogAdminRoutes(
       method: "post",
       path: "/api/v1/admin/catalog/:id/merge",
       surface: "admin",
-      body: MergeCatalogItemsSchema,
-      middlewares: [idParam, rejectSelfMerge],
+      // `:id` antes que el cuerpo: un id invalido es 404 aunque el cuerpo tambien lo sea (no 422).
+      middlewares: [idParam, validateBody(MergeCatalogItemsSchema), rejectSelfMerge],
       handler: catchAsync(async (req, res) => {
         sendResponse(
           res,
