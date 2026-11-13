@@ -1,4 +1,3 @@
-import { randomUUID } from "node:crypto";
 import type { Clock } from "../../shared/clock/index.js";
 import { enqueue } from "../../shared/outbox/index.js";
 
@@ -22,13 +21,23 @@ export function needsRevalidation(status: string): boolean {
  * cambio: dos cambios seguidos generan dos jobs; el worker (M3-05) los consolida al ejecutarlos.
  */
 export async function enqueueRevalidation(
-  input: { listingId: string; propertyId: string; event: RevalidationEvent },
+  input: {
+    listingId: string;
+    propertyId: string;
+    event: RevalidationEvent;
+    /**
+     * Version de la fila que cambio (su `updatedAt`): identifica ESTE cambio. Un reintento del mismo cambio da
+     * la misma clave (el outbox ignora el duplicado) y dos cambios distintos, claves distintas: un cambio
+     * posterior nunca se pierde por caer en el mismo cubo de tiempo que uno ya procesado.
+     */
+    version: Date;
+  },
   clock: Clock,
 ): Promise<void> {
   await enqueue(
     {
       type: "revalidate",
-      idempotencyKey: `revalidate:listing:${input.listingId}:${randomUUID()}`,
+      idempotencyKey: `revalidate:${input.event}:${input.listingId}:${String(input.version.getTime())}`,
       payload: { listingId: input.listingId, propertyId: input.propertyId, event: input.event },
     },
     clock,

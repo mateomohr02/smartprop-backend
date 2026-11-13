@@ -1,6 +1,6 @@
 import { SLUG_MAX } from "@smartprop/shared";
 import { describe, expect, it } from "vitest";
-import { allocateSlug, slugCandidates } from "./listing.slugs.js";
+import { allocateSlug, randomSlugCandidate, slugCandidates } from "./listing.slugs.js";
 
 describe("slugCandidates", () => {
   it("el primero es el slug base y los siguientes llevan sufijo numerico desde -2", () => {
@@ -53,5 +53,51 @@ describe("allocateSlug", () => {
     });
     expect(slug).toBe("casa-62");
     expect(queries).toBeGreaterThan(1);
+  });
+});
+
+describe("allocateSlug: tope de tandas y sufijo aleatorio", () => {
+  const isNumeric = (c: string): boolean => !/-[0-9a-f]{6}$/.test(c) || /-\d{6}$/.test(c);
+
+  it("tras 8 tandas con sufijo numerico usa un sufijo aleatorio corto (consultas acotadas)", async () => {
+    let queries = 0;
+    const slug = await allocateSlug(
+      "Casa Linda",
+      (candidates) => {
+        queries += 1;
+        // Todo candidato numerico esta ocupado; el aleatorio, libre.
+        return Promise.resolve(new Set(candidates.filter((c) => !c.endsWith("-a1b2c3"))));
+      },
+      () => "a1b2c3",
+    );
+    expect(slug).toBe("casa-linda-a1b2c3");
+    expect(queries).toBe(9);
+    expect(isNumeric("casa-linda-2")).toBe(true);
+  });
+
+  it("reintenta el aleatorio si choca y se rinde con un error tras 5 choques", async () => {
+    const seen: string[] = [];
+    let n = 0;
+    const slug = await allocateSlug(
+      "Casa",
+      (candidates) => Promise.resolve(new Set(candidates.filter((c) => !c.includes("-bb")))),
+      () => (n++ < 2 ? "aa0000" : "bb0000"),
+    );
+    expect(slug).toBe("casa-bb0000");
+    seen.push(slug);
+    await expect(
+      allocateSlug(
+        "Casa",
+        (candidates) => Promise.resolve(new Set(candidates)),
+        () => "cc0000",
+      ),
+    ).rejects.toThrow("No se pudo asignar");
+  });
+
+  it("el sufijo aleatorio cabe en SLUG_MAX", () => {
+    const long = "a".repeat(200);
+    const candidate = randomSlugCandidate(long, () => "abcdef");
+    expect(candidate.length).toBeLessThanOrEqual(120);
+    expect(candidate.endsWith("-abcdef")).toBe(true);
   });
 });

@@ -28,3 +28,9 @@ export const INVENTORY_SCOPES = {
   writeTenant: "inventory:write:tenant",
   writeUser: "inventory:write:user",
 } as const;
+
+/**
+ * Pagina maxima de los listados. El contrato (`@smartprop/shared`) no la acota y un `page` enorme obliga a la
+ * base a recorrer y descartar `OFFSET` filas; con 1000 paginas de hasta 100 filas sobra para cualquier cartera.
+ */
+export const MAX_LIST_PAGE = 1000;

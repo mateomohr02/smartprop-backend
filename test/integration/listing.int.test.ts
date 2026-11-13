@@ -601,7 +601,8 @@ describe("modulo listing: /listings (D12, D10, D15)", () => {
         isFeatured: false,
       });
       expect(res.status).toBe(422);
-      expect(fieldsOf(res)).toEqual(["priceAmount"]);
+      expect(codeOf(res)).toBe("PUBLISH_VALIDATION_FAILED");
+      expect(fieldsOf(res)).toEqual(["listing.priceAmount"]);
       expect(
         (
           await w.q<{ priceAmount: string }>(

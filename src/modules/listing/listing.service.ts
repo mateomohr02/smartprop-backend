@@ -1,6 +1,5 @@
 import {
   checkTransition,
-  validatePublishable,
   type CreateListingInput,
   type ListingDto,
   type ListingListQuery,
@@ -17,7 +16,6 @@ import { Op, Transaction } from "sequelize";
 import { ListingModel } from "../../db/models/listing.model.js";
 import { ListingStatusHistoryModel } from "../../db/models/listing-status-history.model.js";
 import { ListingTranslationModel } from "../../db/models/listing-translation.model.js";
-import { PropertyMediaModel } from "../../db/models/property-media.model.js";
 import { PropertyModel } from "../../db/models/property.model.js";
 import { UserModel } from "../../db/models/user.model.js";
 import type { ListingRepository } from "../../db/repositories/listing.repository.js";
@@ -26,7 +24,9 @@ import { CodedError, forbidden, notFound, validationError } from "../../shared/h
 import type { SessionLocals } from "../../shared/http/locals.js";
 import { requireContext, requireTenantId } from "../../shared/tenancy/index.js";
 import { writeAudit } from "../auth/audit.js";
+import { MAX_LIST_PAGE } from "./listing.config.js";
 import { AGENT_INVALID, conflict } from "./listing.errors.js";
+import { assertPublishable, publishValidationError } from "./listing.publishable.js";
 import type { ListingDetailDto } from "./listing.dto.js";
 import {
   loadHistory,
@@ -232,6 +232,7 @@ export function createListingService({ repository, clock, mediaUrls }: ListingSe
 
     /** Cartera de publicaciones (P2) con filtros, orden y paginacion. Nunca filas de otro tenant. */
     async list(query: ListingListQuery): Promise<Paginated<ListingListItemDto>> {
+      assertPageInRange(query.page);
       const { time } = await timeContext();
       const { rows, total } = await repository.search({
         q: query.q,
@@ -306,12 +307,26 @@ export function createListingService({ repository, clock, mediaUrls }: ListingSe
           "LISTING_CLOSED",
         );
       }
-      await assertAgent(input.agentId);
-      if (listing.status !== "draft" && (input.priceAmount ?? null) === null) {
+      // Solo se valida el agente si CAMBIA: reeditar una publicacion no falla porque el agente actual se dio de baja.
+      if (input.agentId && input.agentId !== listing.agentId) await assertAgent(input.agentId);
+      const live = listing.status !== "draft";
+      if (live && (input.priceAmount ?? null) === null) {
         // El precio es obligatorio para todo lo que no sea borrador (D15.8): se avisa antes de que lo rechace la base.
-        throw new CodedError("Datos invalidos", 422, "VALIDATION_ERROR", [
-          { field: "priceAmount", message: "El precio es obligatorio aunque no se muestre" },
+        throw publishValidationError([
+          {
+            field: "listing.priceAmount",
+            code: "PRICE_REQUIRED",
+            message: "El precio es obligatorio aunque no se muestre",
+          },
         ]);
+      }
+      if (live) {
+        // Orden de locks: listing (ya tomado) y luego property, como al publicar.
+        await PropertyModel.findOne({
+          where: { id: listing.propertyId, tenantId: requireTenantId() },
+          lock: Transaction.LOCK.NO_KEY_UPDATE,
+          transaction: requireContext().transaction,
+        });
       }
       const before = {
         priceAmount: listing.priceAmount,
@@ -331,6 +346,10 @@ export function createListingService({ repository, clock, mediaUrls }: ListingSe
       };
       await listing.update(next);
       if (input.translations) await writeTranslations(listing, input.translations);
+      // Una publicacion fuera del borrador debe seguir siendo publicable tras la edicion (descripcion vacia,
+      // titulo corto, precio invalido...): se valida con lo escrito en esta transaccion y, si falla, el 422
+      // deshace todo.
+      if (live) await assertPublishable(listing, (await timeContext()).tenant);
 
       const changed = (Object.keys(next) as (keyof typeof next)[]).filter(
         (key) => before[key] !== next[key],
@@ -346,9 +365,15 @@ export function createListingService({ repository, clock, mediaUrls }: ListingSe
           ...(input.translations ? { translationsEdited: true } : {}),
         },
       });
-      if (needsRevalidation(listing.status)) {
+      // Sin cambios reales (mismos datos y sin traducciones en el body) no hay nada que revalidar.
+      if (needsRevalidation(listing.status) && (changed.length > 0 || input.translations)) {
         await enqueueRevalidation(
-          { listingId: listing.id, propertyId: listing.propertyId, event: "listing.updated" },
+          {
+            listingId: listing.id,
+            propertyId: listing.propertyId,
+            event: "listing.updated",
+            version: listing.updatedAt,
+          },
           clock,
         );
       }
@@ -414,40 +439,15 @@ export function createListingService({ repository, clock, mediaUrls }: ListingSe
       const tenantId = requireTenantId();
       const { time, tenant } = await timeContext();
       if (input.to === "published") {
+        // Orden de locks: listing (ya tomado) y luego property. Con el inmueble bloqueado, quitar la ultima
+        // foto o la localidad en otra transaccion espera a este commit (y luego ve una publicada y la rechaza).
         const property = await PropertyModel.findOne({
           where: { id: listing.propertyId, tenantId },
+          lock: Transaction.LOCK.NO_KEY_UPDATE,
+          transaction: requireContext().transaction,
         });
         if (!property) throw notFound();
-        const [media, translations] = await Promise.all([
-          PropertyMediaModel.findAll({ where: { tenantId, propertyId: property.id } }),
-          ListingTranslationModel.findAll({ where: { tenantId, listingId: listing.id } }),
-        ]);
-        const errors = validatePublishable(
-          {
-            priceAmount: listing.priceAmount,
-            translations: translations.map((t) => ({
-              locale: t.locale,
-              title: t.title,
-              description: t.description,
-              status: t.status,
-            })),
-          },
-          {
-            propertyTypeId: property.propertyTypeId,
-            localityId: property.localityId,
-            address: property.address,
-          },
-          media.map((m) => ({ type: m.type, position: m.position, altByLocale: m.altByLocale })),
-          { brokerLicense: tenant.brokerLicense },
-        );
-        if (errors.length > 0) {
-          throw new CodedError(
-            "La publicación está incompleta: complete los datos obligatorios para publicarla",
-            422,
-            "PUBLISH_VALIDATION_FAILED",
-            errors,
-          );
-        }
+        await assertPublishable(listing, tenant);
       }
 
       const now = clock.now();
@@ -479,7 +479,12 @@ export function createListingService({ repository, clock, mediaUrls }: ListingSe
           ? "listing.reactivated"
           : EVENT_BY_TARGET[input.to];
       await enqueueRevalidation(
-        { listingId: listing.id, propertyId: listing.propertyId, event },
+        {
+          listingId: listing.id,
+          propertyId: listing.propertyId,
+          event,
+          version: listing.updatedAt,
+        },
         clock,
       );
       return buildDto(listing, time);
@@ -496,4 +501,13 @@ function pick<T extends object, K extends keyof T>(
   const out: Record<string, unknown> = {};
   for (const key of keys) out[String(key)] = source[key];
   return out;
+}
+
+/** 422 si la pagina pedida supera el tope (ver `MAX_LIST_PAGE`). Compartido por los listados de inmuebles y publicaciones. */
+export function assertPageInRange(page: number): void {
+  if (page > MAX_LIST_PAGE) {
+    throw validationError([
+      { field: "page", message: `La página no puede superar ${String(MAX_LIST_PAGE)}` },
+    ]);
+  }
 }
