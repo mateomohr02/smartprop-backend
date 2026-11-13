@@ -81,8 +81,9 @@ describe("migracion 011 · titular unico, paso TOTP y marca de 2FA de la sesion 
   it("`down` quita columnas e indice; `up` los restaura y marca las sesiones de superadmin existentes", async () => {
     const api = createMigrator(sequelize);
     // La 015 (inventario), la 014 y la 013 (catalogos) van encima de la 011: se revierten primero.
-    const reverted = await api.down({ step: 4 });
+    const reverted = await api.down({ step: 5 });
     expect(reverted.map((m) => m.name)).toEqual([
+      "016-property-media-unique",
       "015-inventory",
       "014-catalog-alias-names",
       "013-catalog",
@@ -126,6 +127,7 @@ describe("migracion 011 · titular unico, paso TOTP y marca de 2FA de la sesion 
       "013-catalog",
       "014-catalog-alias-names",
       "015-inventory",
+      "016-property-media-unique",
     ]);
     expect(await columns()).toEqual(["RefreshToken.mfaVerifiedAt", "User.totpLastStep"]);
     expect(await ownerIndex()).toHaveLength(1);

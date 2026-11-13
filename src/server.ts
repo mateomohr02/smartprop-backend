@@ -97,12 +97,14 @@ function main(): void {
         wordSimilarityThreshold: env.CATALOG_SEARCH_MIN_WORD_SIMILARITY,
       },
       media: {
-        // Sin credenciales (solo fuera de produccion, `loadEnv` las exige alli): almacen falso en memoria.
+        // Sin credenciales solo con NODE_ENV=test o MEDIA_STORAGE=fake y base local (`requireSecurityEnv`): almacen falso.
         storage: createMediaStorage(secrets.cloudinary),
         config: {
           maxPerProperty: env.MEDIA_MAX_PER_PROPERTY,
           ratePerTenantPerHour: env.MEDIA_RATE_LIMIT_TENANT_PER_HOUR,
           ratePerUserPerHour: env.MEDIA_RATE_LIMIT_USER_PER_HOUR,
+          verifyConcurrency: env.MEDIA_VERIFY_CONCURRENCY,
+          globalRatePerHour: env.MEDIA_GLOBAL_RATE_LIMIT_PER_HOUR,
         },
       },
       inventory: {

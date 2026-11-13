@@ -196,8 +196,8 @@ describe("migracion 015 · inventario (Postgres real)", () => {
     it("down quita las tablas y el trigger; up los restaura (y el down no toca los catalogos)", async () => {
       const api = createMigrator(sequelize);
       // Con la base vacia de inventario: se prueba el ciclo completo.
-      const reverted = await api.down({ step: 1 });
-      expect(reverted.map((m) => m.name)).toEqual(["015-inventory"]);
+      const reverted = await api.down({ step: 2 });
+      expect(reverted.map((m) => m.name)).toEqual(["016-property-media-unique", "015-inventory"]);
       expect(await present()).toEqual([]);
       expect(
         await scalar<number>(
@@ -206,7 +206,7 @@ describe("migracion 015 · inventario (Postgres real)", () => {
       ).toBe(0);
       expect(await scalar<number>(`SELECT count(*)::int AS v FROM "PropertyType"`)).toBe(1);
       const applied = await api.up();
-      expect(applied.map((m) => m.name)).toEqual(["015-inventory"]);
+      expect(applied.map((m) => m.name)).toEqual(["015-inventory", "016-property-media-unique"]);
       expect(await present()).toEqual(TABLES);
     });
 

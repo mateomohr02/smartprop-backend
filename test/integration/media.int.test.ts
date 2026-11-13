@@ -165,7 +165,11 @@ describe("modulo media: /properties/:id/media (sign, registro, edicion, orden, b
         // La firma cubre carpeta + timestamp del servidor (reloj inyectado), y no hay secreto en la respuesta.
         expect(data.timestamp).toBe(Math.floor(h.clock.now().getTime() / 1000));
         expect(data.signature).toBe(
-          h.mediaStorage.expectedSignature({ folder: data.folder, timestamp: data.timestamp }),
+          h.mediaStorage.expectedSignature({
+            folder: data.folder,
+            timestamp: data.timestamp,
+            allowed_formats: "jpg,png,webp",
+          }),
         );
         expect(Object.keys(data).sort()).toEqual([
           "apiKey",
@@ -222,6 +226,7 @@ describe("modulo media: /properties/:id/media (sign, registro, edicion, orden, b
         folder: folderA(),
         resourceType: "image",
         timestamp: data.timestamp,
+        allowedFormats: ["jpg", "png", "webp"],
       });
     });
 

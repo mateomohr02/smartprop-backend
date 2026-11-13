@@ -2,11 +2,11 @@ import type {
   MediaOrderInput,
   MediaRegisterInput,
   MediaSignRequest,
-  MediaSignResponseDto,
   PropertyMediaDto,
   UpdateMediaInput,
 } from "@smartprop/shared";
 import type { Logger } from "pino";
+import { Semaphore, SemaphoreFullError } from "../../shared/crypto/semaphore.js";
 import type { MediaRepository } from "../../db/repositories/media.repository.js";
 import {
   MediaStorageError,
@@ -19,12 +19,13 @@ import { CodedError, notFound, validationError } from "../../shared/http/errors.
 import type { SessionLocals } from "../../shared/http/locals.js";
 import { enqueue } from "../../shared/outbox/index.js";
 import type { MediaConfig } from "./media.config.js";
-import { toMediaDto, toMediaDtos, toSignResponse } from "./media.mapper.js";
+import { toMediaDto, toMediaDtos, toSignResponse, type MediaSignResponse } from "./media.mapper.js";
 import {
   deletionBreaksCover,
   describeUploadProblem,
   isOwnMediaId,
   mediaFolder,
+  SIGNED_ALLOWED_FORMATS,
 } from "./media.rules.js";
 
 export interface MediaServiceDeps {
@@ -33,6 +34,8 @@ export interface MediaServiceDeps {
   clock: Clock;
   config: MediaConfig;
   logger: Logger;
+  /** Tope de verificaciones simultaneas contra Cloudinary (sin cola). Por defecto, uno propio con `config.verifyConcurrency`. */
+  verifyGate?: Semaphore;
 }
 
 /** Borrado pendiente en el proveedor: el handler lo ejecuta DESPUES de confirmar la transaccion. */
@@ -45,7 +48,7 @@ export interface MediaService {
     session: SessionLocals,
     propertyId: string,
     input: MediaSignRequest,
-  ): Promise<MediaSignResponseDto>;
+  ): Promise<MediaSignResponse>;
   addUploaded(
     session: SessionLocals,
     propertyId: string,
@@ -64,6 +67,15 @@ const unavailable = (): CodedError =>
   // El errorHandler solo deja pasar este mensaje en un 5xx (y no expone `code`).
   new CodedError("Servicio no disponible", 503, "SERVICE_UNAVAILABLE");
 
+/** Demasiadas verificaciones en curso contra Cloudinary: 503 con `Retry-After` (el errorHandler lo envia). */
+export class MediaBusyError extends CodedError {
+  readonly retryAfterSeconds = 1;
+  constructor() {
+    super("Servicio no disponible", 503, "SERVICE_UNAVAILABLE");
+    this.name = "MediaBusyError";
+  }
+}
+
 function tenantOf(session: SessionLocals): string {
   // Las rutas de panel siempre tienen tenant; un superadmin no llega aca (restrictTo).
   if (!session.tenantId) throw notFound();
@@ -72,6 +84,26 @@ function tenantOf(session: SessionLocals): string {
 
 export function createMediaService(deps: MediaServiceDeps): MediaService {
   const { repository, storage, clock, config, logger } = deps;
+  const verifyGate = deps.verifyGate ?? new Semaphore(config.verifyConcurrency, 0);
+
+  /** Borra un archivo de Cloudinary sin propagar el fallo: el archivo huerfano no afecta a nadie. Sin ids ni datos en el log. */
+  async function destroyQuietly(
+    publicId: string,
+    resourceType: CloudinaryResourceType,
+  ): Promise<void> {
+    try {
+      await storage.destroy(publicId, resourceType);
+    } catch (error) {
+      if (error instanceof MediaStorageError) {
+        logger.warn(
+          { op: error.operation, errorCode: error.code, status: error.status },
+          "media destroy failed",
+        );
+      } else {
+        logger.warn({ op: "destroy" }, "media destroy failed");
+      }
+    }
+  }
 
   /** Cambios de medios con una publicacion `published`: el sitio debe regenerar la ficha (mismo job que M3-03). */
   async function revalidateIfLive(propertyId: string): Promise<void> {
@@ -109,6 +141,8 @@ export function createMediaService(deps: MediaServiceDeps): MediaService {
         folder: mediaFolder(tenantId, propertyId),
         resourceType: resourceTypeOf(input.type),
         timestamp: Math.floor(clock.now().getTime() / 1000),
+        // Firmado: sin esto la misma firma serviria en /raw/upload o /auto/upload (el tipo va en la URL).
+        allowedFormats: SIGNED_ALLOWED_FORMATS[input.type],
       });
       return toSignResponse(signed);
     },
@@ -123,10 +157,16 @@ export function createMediaService(deps: MediaServiceDeps): MediaService {
         ]);
       }
       // El archivo tiene que existir en Cloudinary y cumplir tipo, formato y tamaño segun el PROVEEDOR.
+      // Esta llamada corre DENTRO de la transaccion del request (retiene una conexion): por eso tiene un
+      // presupuesto total corto (ver `CloudinaryStorage`) y un tope de verificaciones simultaneas SIN cola, para
+      // que un Cloudinary lento no agote el pool.
       let resource;
       try {
-        resource = await storage.verifyUploaded(input.cloudinaryId, resourceTypeOf(input.type));
+        resource = await verifyGate.run(() =>
+          storage.verifyUploaded(input.cloudinaryId, resourceTypeOf(input.type)),
+        );
       } catch (error) {
+        if (error instanceof SemaphoreFullError) throw new MediaBusyError();
         if (error instanceof MediaStorageError) {
           logger.warn(
             { op: error.operation, errorCode: error.code, status: error.status },
@@ -142,7 +182,12 @@ export function createMediaService(deps: MediaServiceDeps): MediaService {
         ]);
       }
       const problem = describeUploadProblem(input.type, resource);
-      if (problem) throw validationError([{ field: "cloudinaryId", message: problem }]);
+      if (problem) {
+        // El archivo existe pero no cumple: se borra de Cloudinary (best-effort, sin esperar ni cambiar la
+        // respuesta). El id ya paso la validacion de prefijo: es de la carpeta de este inmueble.
+        void destroyQuietly(input.cloudinaryId, resourceTypeOf(input.type));
+        throw validationError([{ field: "cloudinaryId", message: problem }]);
+      }
 
       // Con el inmueble bloqueado: tope, duplicado y posicion final sin carreras.
       if (!(await repository.lockProperty(propertyId))) throw notFound();
@@ -219,19 +264,7 @@ export function createMediaService(deps: MediaServiceDeps): MediaService {
             );
             return;
           }
-          try {
-            await storage.destroy(publicId, resourceType);
-          } catch (error) {
-            // La fila ya se borro: el archivo huerfano en Cloudinary no afecta a nadie. Se registra sin ids ni datos.
-            if (error instanceof MediaStorageError) {
-              logger.warn(
-                { op: error.operation, errorCode: error.code, status: error.status },
-                "media destroy failed",
-              );
-            } else {
-              logger.warn({ op: "destroy" }, "media destroy failed");
-            }
-          }
+          await destroyQuietly(publicId, resourceType);
         },
       };
     },

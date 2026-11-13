@@ -119,10 +119,17 @@ export function registerMediaRoutes(registry: RouteRegistry, deps: MediaModuleDe
       surface: "panel",
       resource: property,
       body: MediaRegisterSchema,
-      middlewares: limits({
-        tenant: MEDIA_SCOPES.registerTenant,
-        user: MEDIA_SCOPES.registerUser,
-      }),
+      middlewares: [
+        ...limits({ tenant: MEDIA_SCOPES.registerTenant, user: MEDIA_SCOPES.registerUser }),
+        // Cuota de la Admin API de Cloudinary: la cuenta es una sola para todas las inmobiliarias.
+        rateLimit({
+          limiter: deps.limiter,
+          limit: config.globalRatePerHour,
+          windowMs: HOUR_MS,
+          failOpen: false,
+          keys: () => [{ scope: MEDIA_SCOPES.registerGlobal, value: "all" }],
+        }),
+      ],
       handler: catchAsync(async (req, res) => {
         const created = await service.addUploaded(
           requireSession(res),

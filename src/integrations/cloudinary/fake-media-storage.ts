@@ -26,6 +26,7 @@ export class FakeMediaStorage implements MediaStorage {
   readonly apiKey: string;
   private readonly secret = randomBytes(24).toString("hex");
   private resources = new Map<string, UploadedResource>();
+  private verifyGate: Promise<void> | undefined;
 
   readonly signed: SignUploadInput[] = [];
   readonly verified: { publicId: string; resourceType: CloudinaryResourceType }[] = [];
@@ -55,6 +56,7 @@ export class FakeMediaStorage implements MediaStorage {
     this.destroyed.length = 0;
     this.failVerify = 0;
     this.failDestroy = 0;
+    this.verifyGate = undefined;
   }
 
   /** Firma de la propia instancia: permite a las pruebas comprobar la firma sin conocer el secreto. */
@@ -64,31 +66,54 @@ export class FakeMediaStorage implements MediaStorage {
 
   signUpload(input: SignUploadInput): SignedUpload {
     this.signed.push({ ...input });
+    const allowedFormats = input.allowedFormats?.join(",");
     return {
       cloudName: this.cloudName,
       apiKey: this.apiKey,
       timestamp: input.timestamp,
       signature: signCloudinaryParams(
-        { folder: input.folder, public_id: input.publicId, timestamp: input.timestamp },
+        {
+          folder: input.folder,
+          public_id: input.publicId,
+          timestamp: input.timestamp,
+          allowed_formats: allowedFormats,
+        },
         this.secret,
       ),
       folder: input.folder,
       ...(input.publicId === undefined ? {} : { publicId: input.publicId }),
+      ...(allowedFormats ? { allowedFormats } : {}),
       resourceType: input.resourceType,
     };
   }
 
-  verifyUploaded(
+  /**
+   * Congela `verifyUploaded` (simula un Cloudinary lento) hasta que se llame a la funcion devuelta. Sirve para
+   * probar que un proveedor lento no agota el pool de conexiones.
+   */
+  blockVerify(): () => void {
+    let release: () => void = () => undefined;
+    this.verifyGate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    return () => {
+      this.verifyGate = undefined;
+      release();
+    };
+  }
+
+  async verifyUploaded(
     publicId: string,
     resourceType: CloudinaryResourceType,
   ): Promise<UploadedResource | null> {
     this.verified.push({ publicId, resourceType });
+    if (this.verifyGate) await this.verifyGate;
     if (this.failVerify > 0) {
       this.failVerify -= 1;
-      return Promise.reject(new MediaStorageError("unavailable", "verify", 503));
+      throw new MediaStorageError("unavailable", "verify", 503);
     }
     const found = this.resources.get(`${resourceType}:${publicId}`);
-    return Promise.resolve(found ? { ...found } : null);
+    return found ? { ...found } : null;
   }
 
   destroy(publicId: string, resourceType: CloudinaryResourceType): Promise<void> {

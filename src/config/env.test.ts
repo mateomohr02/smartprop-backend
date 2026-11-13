@@ -59,6 +59,9 @@ describe("loadEnv", () => {
       MEDIA_RATE_LIMIT_USER_PER_HOUR: 200,
       INVENTORY_WRITE_RATE_LIMIT_TENANT_PER_MINUTE: 600,
       INVENTORY_WRITE_RATE_LIMIT_USER_PER_MINUTE: 120,
+      MEDIA_GLOBAL_RATE_LIMIT_PER_HOUR: 1500,
+      MEDIA_VERIFY_CONCURRENCY: 4,
+      MEDIA_VERIFY_BUDGET_MS: 3000,
     });
   });
 
@@ -112,13 +115,15 @@ describe("loadEnv", () => {
       }
     });
 
-    it("requireSecurityEnv: con credenciales las entrega; sin ellas fuera de produccion es undefined (almacen falso)", () => {
+    it("requireSecurityEnv: con credenciales las entrega (con preset y presupuesto de verificacion)", () => {
       const withCloud = requireSecurityEnv(
         loadEnv({
           ...valid,
           ...secretsOnly,
           ...cloud,
           CLOUDINARY_API_BASE_URL: "http://127.0.0.1:9/cloudinary",
+          CLOUDINARY_UPLOAD_PRESET: "preset-firmado",
+          MEDIA_VERIFY_BUDGET_MS: "2500",
         }),
       );
       expect(withCloud.cloudinary).toEqual({
@@ -126,8 +131,109 @@ describe("loadEnv", () => {
         apiKey: cloud.CLOUDINARY_API_KEY,
         apiSecret: cloud.CLOUDINARY_API_SECRET,
         apiBaseUrl: "http://127.0.0.1:9/cloudinary",
+        uploadPreset: "preset-firmado",
+        verifyBudgetMs: 2500,
       });
-      expect(requireSecurityEnv(loadEnv({ ...valid, ...secretsOnly })).cloudinary).toBeUndefined();
+    });
+
+    describe("almacen falso (M3-04b): solo NODE_ENV=test o MEDIA_STORAGE=fake, con base de loopback", () => {
+      const remoteDb = "postgresql://u:p@db.ejemplo.com:5432/x";
+      const sec = { ...valid, ...secretsOnly };
+
+      it("NODE_ENV=test con base local arranca con el falso (cloudinary undefined)", () => {
+        expect(
+          requireSecurityEnv(loadEnv({ ...sec, NODE_ENV: "test" })).cloudinary,
+        ).toBeUndefined();
+      });
+
+      it("desarrollo sin claves y sin MEDIA_STORAGE=fake NO arranca (antes caia al falso en silencio)", () => {
+        expect(() => requireSecurityEnv(loadEnv(sec))).toThrow(
+          /CLOUDINARY_API_SECRET.*obligatorias para arrancar/,
+        );
+      });
+
+      it("MEDIA_STORAGE=fake explicito con base local arranca con el falso, aunque haya claves", () => {
+        expect(
+          requireSecurityEnv(loadEnv({ ...sec, MEDIA_STORAGE: "fake" })).cloudinary,
+        ).toBeUndefined();
+        expect(
+          requireSecurityEnv(loadEnv({ ...sec, ...cloud, MEDIA_STORAGE: "fake" })).cloudinary,
+        ).toBeUndefined();
+      });
+
+      it("con una base que no es de loopback no hay almacen falso ni con NODE_ENV=test ni con MEDIA_STORAGE=fake", () => {
+        for (const extra of [{ NODE_ENV: "test" }, { MEDIA_STORAGE: "fake" }]) {
+          expect(() =>
+            requireSecurityEnv(loadEnv({ ...sec, DATABASE_URL: remoteDb, ...extra })),
+          ).toThrow(/obligatorias para arrancar/);
+        }
+      });
+
+      it("en produccion MEDIA_STORAGE se rechaza (loadEnv) aunque haya claves", () => {
+        expect(() => loadEnv({ ...prod, ...cloud, MEDIA_STORAGE: "fake" })).toThrow(
+          /MEDIA_STORAGE.*produccion/,
+        );
+      });
+    });
+
+    it("en produccion las URLs de Cloudinary deben ser https y de un host *.cloudinary.com", () => {
+      const ok = { ...prod, ...cloud };
+      expect(() =>
+        loadEnv({
+          ...ok,
+          CLOUDINARY_API_BASE_URL: "https://api.cloudinary.com",
+          CLOUDINARY_DELIVERY_BASE_URL: "https://res.cloudinary.com",
+        }),
+      ).not.toThrow();
+      for (const bad of [
+        "http://api.cloudinary.com",
+        "https://api.cloudinary.com.evil.example",
+        "https://evilcloudinary.com",
+        "https://cloudinary.com.example/x",
+        "https://u:p@api.cloudinary.com",
+        "https://api.cloudinary.com:8443",
+        "https://127.0.0.1",
+        "ftp://api.cloudinary.com",
+      ]) {
+        expect(() => loadEnv({ ...ok, CLOUDINARY_API_BASE_URL: bad }), bad).toThrow(
+          /CLOUDINARY_API_BASE_URL.*https/,
+        );
+        expect(() => loadEnv({ ...ok, CLOUDINARY_DELIVERY_BASE_URL: bad }), bad).toThrow(
+          /CLOUDINARY_DELIVERY_BASE_URL.*https/,
+        );
+      }
+      // Fuera de produccion apuntar al servidor de fakes sigue siendo valido.
+      expect(() =>
+        loadEnv({
+          ...valid,
+          ...cloud,
+          CLOUDINARY_API_BASE_URL: "http://127.0.0.1:4000/cloudinary",
+        }),
+      ).not.toThrow();
+    });
+
+    it("limites nuevos: concurrencia, presupuesto y cuota global se validan", () => {
+      expect(
+        loadEnv({
+          ...valid,
+          MEDIA_VERIFY_CONCURRENCY: "2",
+          MEDIA_VERIFY_BUDGET_MS: "1500",
+          MEDIA_GLOBAL_RATE_LIMIT_PER_HOUR: "100",
+        }),
+      ).toMatchObject({
+        MEDIA_VERIFY_CONCURRENCY: 2,
+        MEDIA_VERIFY_BUDGET_MS: 1500,
+        MEDIA_GLOBAL_RATE_LIMIT_PER_HOUR: 100,
+      });
+      for (const bad of [
+        { MEDIA_VERIFY_CONCURRENCY: "0" },
+        { MEDIA_VERIFY_CONCURRENCY: "33" },
+        { MEDIA_VERIFY_BUDGET_MS: "100" },
+        { MEDIA_VERIFY_BUDGET_MS: "20000" },
+        { MEDIA_GLOBAL_RATE_LIMIT_PER_HOUR: "0" },
+      ]) {
+        expect(() => loadEnv({ ...valid, ...bad })).toThrow(Object.keys(bad)[0]!);
+      }
     });
 
     it("el tope de medios por inmueble se acota al maximo del contrato", () => {
@@ -212,7 +318,7 @@ describe("loadEnv", () => {
     });
     expect(requireSecurityEnv(ok).smartpropServerSecrets).toEqual([serverSecret, "pp".repeat(20)]);
     // Fuera de produccion es opcional: sin ella los headers firmados se ignoran.
-    const dev = requireSecurityEnv(loadEnv({ ...valid, ...secretsOnly }));
+    const dev = requireSecurityEnv(loadEnv({ ...valid, ...secretsOnly, MEDIA_STORAGE: "fake" }));
     expect(dev.smartpropServerSecrets).toEqual([]);
   });
 
@@ -436,6 +542,7 @@ describe("loadEnv", () => {
       JWT_ACCESS_SECRET: "a".repeat(32),
       JWT_ACCESS_SECRET_PREVIOUS: "b".repeat(32),
       DATA_ENCRYPTION_KEY: "clave-actual",
+      MEDIA_STORAGE: "fake",
     });
     expect(requireSecurityEnv(env)).toEqual({
       jwtAccessSecrets: ["a".repeat(32), "b".repeat(32)],
