@@ -124,7 +124,7 @@ export function registerMediaRoutes(registry: RouteRegistry, deps: MediaModuleDe
         user: MEDIA_SCOPES.registerUser,
       }),
       handler: catchAsync(async (req, res) => {
-        const created = await service.register(
+        const created = await service.addUploaded(
           requireSession(res),
           id(req),
           req.body as MediaRegisterInput,

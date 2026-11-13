@@ -30,10 +30,7 @@ export function toMediaDto(
   });
 }
 
-export function toMediaDtos(
-  rows: readonly MediaRow[],
-  storage: MediaStorage,
-): PropertyMediaDto[] {
+export function toMediaDtos(rows: readonly MediaRow[], storage: MediaStorage): PropertyMediaDto[] {
   return rows.map((row) => toMediaDto(row, rows, storage));
 }
 

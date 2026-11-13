@@ -41,9 +41,21 @@ export interface PendingDestroy {
 }
 
 export interface MediaService {
-  sign(session: SessionLocals, propertyId: string, input: MediaSignRequest): Promise<MediaSignResponseDto>;
-  register(session: SessionLocals, propertyId: string, input: MediaRegisterInput): Promise<PropertyMediaDto>;
-  updateAlt(propertyId: string, mediaId: string, input: UpdateMediaInput): Promise<PropertyMediaDto>;
+  sign(
+    session: SessionLocals,
+    propertyId: string,
+    input: MediaSignRequest,
+  ): Promise<MediaSignResponseDto>;
+  addUploaded(
+    session: SessionLocals,
+    propertyId: string,
+    input: MediaRegisterInput,
+  ): Promise<PropertyMediaDto>;
+  updateAlt(
+    propertyId: string,
+    mediaId: string,
+    input: UpdateMediaInput,
+  ): Promise<PropertyMediaDto>;
   reorder(propertyId: string, input: MediaOrderInput): Promise<PropertyMediaDto[]>;
   remove(session: SessionLocals, propertyId: string, mediaId: string): Promise<PendingDestroy>;
 }
@@ -101,7 +113,7 @@ export function createMediaService(deps: MediaServiceDeps): MediaService {
       return toSignResponse(signed);
     },
 
-    async register(session, propertyId, input) {
+    async addUploaded(session, propertyId, input) {
       const tenantId = tenantOf(session);
       if (!(await repository.propertyExists(propertyId))) throw notFound();
       // No se confia en el id del cliente: debe ser de la carpeta de ESTE inmueble (prefijo reconstruido).
@@ -116,7 +128,10 @@ export function createMediaService(deps: MediaServiceDeps): MediaService {
         resource = await storage.verifyUploaded(input.cloudinaryId, resourceTypeOf(input.type));
       } catch (error) {
         if (error instanceof MediaStorageError) {
-          logger.warn({ op: error.operation, errorCode: error.code, status: error.status }, "media verify failed");
+          logger.warn(
+            { op: error.operation, errorCode: error.code, status: error.status },
+            "media verify failed",
+          );
           throw unavailable();
         }
         throw error;
@@ -198,7 +213,10 @@ export function createMediaService(deps: MediaServiceDeps): MediaService {
       return {
         run: async () => {
           if (!own) {
-            logger.error({ op: "destroy" }, "media destroy skipped: id outside the property folder");
+            logger.error(
+              { op: "destroy" },
+              "media destroy skipped: id outside the property folder",
+            );
             return;
           }
           try {
@@ -206,7 +224,10 @@ export function createMediaService(deps: MediaServiceDeps): MediaService {
           } catch (error) {
             // La fila ya se borro: el archivo huerfano en Cloudinary no afecta a nadie. Se registra sin ids ni datos.
             if (error instanceof MediaStorageError) {
-              logger.warn({ op: error.operation, errorCode: error.code, status: error.status }, "media destroy failed");
+              logger.warn(
+                { op: error.operation, errorCode: error.code, status: error.status },
+                "media destroy failed",
+              );
             } else {
               logger.warn({ op: "destroy" }, "media destroy failed");
             }

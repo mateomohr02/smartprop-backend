@@ -2,7 +2,12 @@ import { randomUUID } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { CLOUDINARY_ID_REGEX } from "@smartprop/shared";
 import { MEDIA_SCOPES, resolveMediaConfig } from "./media.config.js";
-import { deletionBreaksCover, describeUploadProblem, isOwnMediaId, mediaFolder } from "./media.rules.js";
+import {
+  deletionBreaksCover,
+  describeUploadProblem,
+  isOwnMediaId,
+  mediaFolder,
+} from "./media.rules.js";
 
 const tenant = randomUUID();
 const otherTenant = randomUUID();
@@ -30,7 +35,10 @@ describe("mediaFolder / isOwnMediaId (el prefijo se reconstruye desde la sesion)
     ["carpeta propia sin archivo", `${mediaFolder(tenant, property)}/`],
     ["subcarpeta", own("sub/abc")],
     ["traversal ..", `${mediaFolder(tenant, property)}/../abc`],
-    ["traversal entre carpetas", `smartprop/${tenant}/properties/${property}/../${otherProperty}/abc`],
+    [
+      "traversal entre carpetas",
+      `smartprop/${tenant}/properties/${property}/../${otherProperty}/abc`,
+    ],
     ["segmento de puntos", own("..")],
     ["punto simple", own(".")],
     ["archivo con punto", own("a.b")],
@@ -54,7 +62,9 @@ describe("describeUploadProblem (lo que dice Cloudinary, no el cliente)", () => 
       expect(describeUploadProblem("image", { ...ok, format })).toBeNull();
       expect(describeUploadProblem("floorplan", { ...ok, format })).toBeNull();
     }
-    expect(describeUploadProblem("video", { ...ok, resourceType: "video", format: "mp4" })).toBeNull();
+    expect(
+      describeUploadProblem("video", { ...ok, resourceType: "video", format: "mp4" }),
+    ).toBeNull();
   });
 
   it("rechaza formatos que no corresponden al tipo (gif, svg, mp4 como imagen, jpg como video)", () => {
@@ -67,13 +77,20 @@ describe("describeUploadProblem (lo que dice Cloudinary, no el cliente)", () => 
   it("rechaza archivos que superan el limite del tipo (10 MB imagen, 100 MB video) y vacios", () => {
     expect(describeUploadProblem("image", { ...ok, bytes: 10 * 1024 * 1024 })).toBeNull();
     expect(describeUploadProblem("image", { ...ok, bytes: 10 * 1024 * 1024 + 1 })).toMatch(/10 MB/);
-    expect(describeUploadProblem("video", { ...ok, format: "mp4", bytes: 100 * 1024 * 1024 + 1 })).toMatch(/100 MB/);
+    expect(
+      describeUploadProblem("video", { ...ok, format: "mp4", bytes: 100 * 1024 * 1024 + 1 }),
+    ).toMatch(/100 MB/);
     expect(describeUploadProblem("image", { ...ok, bytes: 0 })).toMatch(/vacío/);
   });
 });
 
 describe("deletionBreaksCover (regla de portada de L02)", () => {
-  const m = (id: string, position: number, alt: Record<string, string> = { es: "texto" }, type: "image" | "video" | "floorplan" = "image") => ({
+  const m = (
+    id: string,
+    position: number,
+    alt: Record<string, string> = { es: "texto" },
+    type: "image" | "video" | "floorplan" = "image",
+  ) => ({
     id,
     type,
     position,
@@ -94,7 +111,12 @@ describe("deletionBreaksCover (regla de portada de L02)", () => {
   });
 
   it("videos y planos no son portada: con solo un video detras, borrar la imagen rompe la portada", () => {
-    expect(deletionBreaksCover([m("a", 0), m("v", 1, { es: "x" }, "video"), m("p", 2, { es: "x" }, "floorplan")], "a")).toBe(true);
+    expect(
+      deletionBreaksCover(
+        [m("a", 0), m("v", 1, { es: "x" }, "video"), m("p", 2, { es: "x" }, "floorplan")],
+        "a",
+      ),
+    ).toBe(true);
   });
 
   it("borrar un medio que NO es la portada nunca la rompe (aunque la portada actual sea invalida)", () => {
