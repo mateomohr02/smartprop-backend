@@ -22,6 +22,7 @@ import {
  * tenant del job (el tenant sale de la columna `tenantId`, nunca del payload):
  * - alta de un barrio (M2-04):   `{ neighborhoodId, event: "neighborhood.pending_review" }`, job del tenant
  *   creador (`tenantId` NO nulo).
+ * - revalidacion agotada (M3-05): `{ propertyId, event: "revalidation.failed" }`, job del tenant del inmueble.
  * - 2FA bloqueado (M1-10, D21.1): `{ template: "superadmin_2fa_locked", userId, kind }`, job global
  *   (`tenantId` NULO).
  * Cualquier otra forma, una clave que sugiera datos personales o un tenant que no corresponde se rechaza: el
@@ -30,6 +31,12 @@ import {
 const NeighborhoodPendingAlert = z.strictObject({
   neighborhoodId: z.uuid(),
   event: z.literal("neighborhood.pending_review"),
+});
+
+/** M3-05 (L08): la revalidacion del sitio agoto sus reintentos. Job del tenant del inmueble; solo su id. */
+const RevalidationFailedAlert = z.strictObject({
+  propertyId: z.uuid(),
+  event: z.literal("revalidation.failed"),
 });
 
 const SuperadminTwoFactorLockedAlert = z.strictObject({
@@ -50,7 +57,8 @@ export class AdminAlertPayloadError extends Error {
   }
 }
 
-export type AdminAlertKind = "neighborhood.pending_review" | "superadmin_2fa_locked";
+export type AdminAlertKind =
+  "neighborhood.pending_review" | "revalidation.failed" | "superadmin_2fa_locked";
 
 export interface AdminAlertInfo {
   alert: AdminAlertKind;
@@ -86,6 +94,15 @@ export function describeAdminAlert(
       alert: "neighborhood.pending_review",
       ids: { neighborhoodId: neighborhood.data.neighborhoodId },
     };
+  }
+  const revalidation = RevalidationFailedAlert.safeParse(payload);
+  if (revalidation.success) {
+    if (tenantId === null) {
+      throw new AdminAlertPayloadError(
+        "revalidation.failed exige un job de tenant (tenantId no nulo)",
+      );
+    }
+    return { alert: "revalidation.failed", ids: { propertyId: revalidation.data.propertyId } };
   }
   const locked = SuperadminTwoFactorLockedAlert.safeParse(payload);
   if (locked.success) {

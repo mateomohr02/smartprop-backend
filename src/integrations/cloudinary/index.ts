@@ -14,6 +14,7 @@ export {
   resourceTypeOf,
   type CloudinaryResourceType,
   type DeliveryUrls,
+  type ListedResources,
   type MediaStorage,
   type MediaStorageErrorCode,
   type SignUploadInput,

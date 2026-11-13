@@ -1,14 +1,16 @@
+import { randomUUID } from "node:crypto";
 import type { Clock } from "../../shared/clock/index.js";
 import { enqueue } from "../../shared/outbox/index.js";
 
-/** Etiquetas tecnicas del evento (el handler de M3-05 las usa para armar los tags `tenant:<id>:*`). */
+/** Etiquetas tecnicas del evento (el handler del worker arma con ellas los tags `tenant:<id>:*`). */
 export type RevalidationEvent =
   | "listing.updated"
   | "listing.published"
   | "listing.reactivated"
   | "listing.paused"
   | "listing.closed"
-  | "property.updated";
+  | "property.updated"
+  | "media.changed";
 
 /** Estados que ya fueron publicos alguna vez: un borrador nunca lo fue, no hay nada que revalidar. */
 export function needsRevalidation(status: string): boolean {
@@ -16,29 +18,33 @@ export function needsRevalidation(status: string): boolean {
 }
 
 /**
- * L08 · encola, EN LA TRANSACCION DEL CAMBIO, el job `revalidate` de una publicacion. El payload lleva solo
- * IDs y la etiqueta del evento (nunca datos del inmueble ni el tenant: lo fija el contexto). Una clave por
- * cambio: dos cambios seguidos generan dos jobs; el worker (M3-05) los consolida al ejecutarlos.
+ * L08 · encola, EN LA TRANSACCION DEL CAMBIO, el job `revalidate` del inmueble. UNICO punto de encolado de
+ * revalidacion (publicaciones, inmueble y medios). El payload lleva solo IDs y la etiqueta del evento (nunca
+ * datos del inmueble ni el tenant: lo fija el contexto).
+ *
+ * CADA CAMBIO ES UN JOB: la clave lleva un UUID propio del cambio. No se deriva de `updatedAt` ni del reloj:
+ * un cambio que no toca columnas de la fila (p. ej. solo traducciones) no mueve `updatedAt`, y una clave
+ * repetida seria descartada por el outbox (`ON CONFLICT DO NOTHING`) dejando contenido viejo en el sitio.
+ * Los jobs repetidos se consolidan al ejecutarse (ver `worker/handlers/revalidate.handler.ts`).
  */
 export async function enqueueRevalidation(
   input: {
-    listingId: string;
     propertyId: string;
+    /** Ausente en los cambios de medios (afectan a todas las publicaciones del inmueble). */
+    listingId?: string;
     event: RevalidationEvent;
-    /**
-     * Version de la fila que cambio (su `updatedAt`): identifica ESTE cambio. Un reintento del mismo cambio da
-     * la misma clave (el outbox ignora el duplicado) y dos cambios distintos, claves distintas: un cambio
-     * posterior nunca se pierde por caer en el mismo cubo de tiempo que uno ya procesado.
-     */
-    version: Date;
   },
   clock: Clock,
 ): Promise<void> {
   await enqueue(
     {
       type: "revalidate",
-      idempotencyKey: `revalidate:${input.event}:${input.listingId}:${String(input.version.getTime())}`,
-      payload: { listingId: input.listingId, propertyId: input.propertyId, event: input.event },
+      idempotencyKey: `revalidate:${input.event}:${input.listingId ?? input.propertyId}:${randomUUID()}`,
+      payload: {
+        propertyId: input.propertyId,
+        ...(input.listingId ? { listingId: input.listingId } : {}),
+        event: input.event,
+      },
     },
     clock,
   );

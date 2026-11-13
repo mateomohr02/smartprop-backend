@@ -4,6 +4,7 @@ import {
   MediaStorageError,
   type CloudinaryResourceType,
   type DeliveryUrls,
+  type ListedResources,
   type MediaStorage,
   type SignUploadInput,
   type SignedUpload,
@@ -50,6 +51,17 @@ const ResourceResponse = z.object({
   bytes: z.number().int().nonnegative(),
   resource_type: z.enum(["image", "video", "raw"]),
   type: z.string().optional(),
+});
+const ListResponse = z.object({
+  resources: z.array(
+    z.object({
+      public_id: z.string(),
+      created_at: z.string().optional(),
+      bytes: z.number().int().nonnegative().optional(),
+      format: z.string().optional(),
+    }),
+  ),
+  next_cursor: z.string().optional(),
 });
 const DestroyResponse = z.object({ result: z.string() });
 
@@ -154,6 +166,39 @@ export class CloudinaryStorage implements MediaStorage {
     };
   }
 
+  async listResources(
+    prefix: string,
+    resourceType: CloudinaryResourceType,
+    cursor?: string,
+  ): Promise<ListedResources> {
+    const query = new URLSearchParams({ prefix, max_results: "100" });
+    if (cursor) query.set("next_cursor", cursor);
+    const url = `${this.apiBaseUrl}/v1_1/${encodeURIComponent(this.cloudName)}/resources/${resourceType}/upload?${query.toString()}`;
+    const basic = Buffer.from(`${this.apiKey}:${this.apiSecret}`).toString("base64");
+    const res = await this.send(
+      "list",
+      url,
+      { method: "GET", headers: { Authorization: `Basic ${basic}`, Accept: "application/json" } },
+      { retries: this.maxRetries },
+    );
+    if (res.status !== 200) throw new MediaStorageError("rejected", "list", res.status);
+    const parsed = ListResponse.safeParse(res.body);
+    if (!parsed.success) throw new MediaStorageError("invalid_response", "list", res.status);
+    return {
+      resources: parsed.data.resources.map((item) => {
+        const created = item.created_at ? new Date(item.created_at) : undefined;
+        return {
+          publicId: item.public_id,
+          resourceType,
+          format: (item.format ?? "").toLowerCase(),
+          bytes: item.bytes ?? 0,
+          ...(created && !Number.isNaN(created.getTime()) ? { createdAt: created } : {}),
+        };
+      }),
+      ...(parsed.data.next_cursor ? { nextCursor: parsed.data.next_cursor } : {}),
+    };
+  }
+
   async destroy(publicId: string, resourceType: CloudinaryResourceType): Promise<void> {
     const timestamp = Math.floor(this.now() / 1000);
     // `invalidate`: el CDN deja de servir la copia en cache de un archivo ya borrado.
@@ -201,7 +246,7 @@ export class CloudinaryStorage implements MediaStorage {
    * llamador decide sobre los 4xx). Agotados los reintentos lanza `unavailable`.
    */
   private async send(
-    operation: "verify" | "destroy",
+    operation: "verify" | "destroy" | "list",
     url: string,
     init: RequestInit,
     policy: { retries: number; budgetMs?: number },

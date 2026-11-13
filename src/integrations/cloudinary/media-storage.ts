@@ -45,6 +45,15 @@ export interface UploadedResource {
   /** Formato en minusculas (`jpg`, `png`, `webp`, `mp4`). */
   format: string;
   bytes: number;
+  /** Cuando se subio (lo informa el proveedor al listar; `verifyUploaded` no lo necesita). */
+  createdAt?: Date;
+}
+
+/** Una pagina del listado de una carpeta del proveedor. */
+export interface ListedResources {
+  resources: UploadedResource[];
+  /** Cursor para la pagina siguiente; ausente si no hay mas. */
+  nextCursor?: string;
 }
 
 export interface DeliveryUrls {
@@ -65,6 +74,16 @@ export interface MediaStorage {
     publicId: string,
     resourceType: CloudinaryResourceType,
   ): Promise<UploadedResource | null>;
+  /**
+   * Lista (Admin API) los archivos cuyo id publico empieza con `prefix`, de a una pagina. Solo lo usa el
+   * barrido de huerfanos, SIEMPRE con el prefijo de la carpeta de un tenant. Lanza `MediaStorageError` si el
+   * proveedor falla o no responde.
+   */
+  listResources(
+    prefix: string,
+    resourceType: CloudinaryResourceType,
+    cursor?: string,
+  ): Promise<ListedResources>;
   /** Borra un archivo. Que no exista no es un error. Lanza `MediaStorageError` si el proveedor falla. */
   destroy(publicId: string, resourceType: CloudinaryResourceType): Promise<void>;
   /** URLs de entrega (original y miniatura) de un archivo. Funcion pura: no llama al proveedor. */
@@ -89,10 +108,14 @@ export type MediaStorageErrorCode =
  */
 export class MediaStorageError extends Error {
   readonly code: MediaStorageErrorCode;
-  readonly operation: "verify" | "destroy";
+  readonly operation: "verify" | "destroy" | "list";
   readonly status: number | undefined;
 
-  constructor(code: MediaStorageErrorCode, operation: "verify" | "destroy", status?: number) {
+  constructor(
+    code: MediaStorageErrorCode,
+    operation: "verify" | "destroy" | "list",
+    status?: number,
+  ) {
     super(
       `Cloudinary ${operation}: ${code}${status === undefined ? "" : ` (HTTP ${String(status)})`}`,
     );

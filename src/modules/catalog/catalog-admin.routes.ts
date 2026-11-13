@@ -23,6 +23,7 @@ import { catchAsync } from "../../shared/utils/catchAsync.js";
 import { createCatalogAdminService } from "./catalog-admin.service.js";
 import {
   createCatalogReferenceRegistry,
+  registerDefaultReferences,
   type CatalogReferenceRegistry,
 } from "./catalog-references.js";
 import { type CatalogConfig, resolveCatalogConfig } from "./catalog.config.js";
@@ -60,6 +61,13 @@ const rejectSelfMerge: RequestHandler = (req, _res, next) => {
   );
 };
 
+/** Registro de produccion: las referencias por defecto (`Property.neighborhoodId`, de tenant). */
+function defaultReferences(): CatalogReferenceRegistry {
+  const registry = createCatalogReferenceRegistry();
+  registerDefaultReferences(registry);
+  return registry;
+}
+
 /**
  * Backoffice de catalogo (D9 ampliada, D20). Superficie `admin`: JWT `aud=admin`, 2FA completo y rol
  * `superadmin` (el registro monta `authenticate(admin)` + `restrictTo("superadmin")`, y abre la transaccion
@@ -70,7 +78,7 @@ export function registerCatalogAdminRoutes(
   registry: RouteRegistry,
   deps: CatalogAdminModuleDeps,
 ): { references: CatalogReferenceRegistry } {
-  const references = deps.references ?? createCatalogReferenceRegistry();
+  const references = deps.references ?? defaultReferences();
   const service = createCatalogAdminService({
     repository: createCatalogAdminRepository(deps.sequelize),
     references,

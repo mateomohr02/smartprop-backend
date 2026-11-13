@@ -372,7 +372,6 @@ export function createListingService({ repository, clock, mediaUrls }: ListingSe
             listingId: listing.id,
             propertyId: listing.propertyId,
             event: "listing.updated",
-            version: listing.updatedAt,
           },
           clock,
         );
@@ -483,7 +482,6 @@ export function createListingService({ repository, clock, mediaUrls }: ListingSe
           listingId: listing.id,
           propertyId: listing.propertyId,
           event,
-          version: listing.updatedAt,
         },
         clock,
       );

@@ -1,12 +1,22 @@
 import { pino } from "pino";
 import { EnvError, loadWorkerEnv, type WorkerEnv } from "../config/env.js";
+import { CloudinaryStorage } from "../integrations/cloudinary/index.js";
+import { HttpSiteRevalidator } from "../integrations/revalidate/index.js";
+import {
+  createCatalogReferenceRegistry,
+  registerDefaultReferences,
+} from "../modules/catalog/catalog-references.js";
+import { createAesGcmCipher } from "../shared/crypto/index.js";
 import { initModels } from "../db/models/index.js";
 import { createSequelize } from "../db/sequelize.js";
 import { SystemClock, type Clock } from "../shared/clock/index.js";
 import { createOutboxRunner, HandlerRegistry } from "../shared/outbox/index.js";
 import { PgAdvisoryLocker } from "./advisory-lock.js";
 import { registerProvisionalHandlers } from "./provisional-handlers.js";
-import { createScheduler, type ScheduledTask } from "./scheduler.js";
+import { createRevalidateHandler } from "./handlers/revalidate.handler.js";
+import { reassignMergedNeighborhoods } from "./jobs/reassign-neighborhoods.js";
+import { sweepMediaOrphans } from "./jobs/sweep-media-orphans.js";
+import { cronTask, createScheduler, type ScheduledTask } from "./scheduler.js";
 
 /**
  * Entrypoint del worker (mismo codigo que la API, proceso aparte: `pnpm start:worker`). No abre puerto
@@ -31,8 +41,24 @@ async function main(): Promise<void> {
   initModels(sequelize);
   const locker = new PgAdvisoryLocker(env.DATABASE_URL, logger);
 
-  // Los handlers reales (email, revalidate, admin_alert) se registran en los hitos que los implementan.
+  // Los handlers reales (email, admin_alert) se registran en los hitos que los implementan.
   const registry = new HandlerRegistry();
+  // L08 (M3-05): revalida el sitio del tenant. El secreto de cada tenant se descifra con la clave maestra.
+  const cipher = createAesGcmCipher(
+    [env.DATA_ENCRYPTION_KEY, env.DATA_ENCRYPTION_KEY_PREVIOUS].filter(
+      (key): key is string => !!key,
+    ),
+  );
+  registry.register(
+    "revalidate",
+    createRevalidateHandler({
+      sequelize,
+      revalidator: new HttpSiteRevalidator({ timeoutMs: env.REVALIDATE_TIMEOUT_MS }),
+      cipher,
+      logger,
+      maxAttempts: env.WORKER_MAX_ATTEMPTS,
+    }),
+  );
   // Provisional hasta M5 (integracion de email): `admin_alert` se valida, se registra sin datos personales
   // y termina `done` en vez de fallar. No envia ningun email. Ver `provisional-handlers.ts`.
   registerProvisionalHandlers(registry, logger);
@@ -49,6 +75,18 @@ async function main(): Promise<void> {
     },
   });
 
+  const references = createCatalogReferenceRegistry();
+  registerDefaultReferences(references);
+  const storage =
+    env.CLOUDINARY_CLOUD_NAME && env.CLOUDINARY_API_KEY && env.CLOUDINARY_API_SECRET
+      ? new CloudinaryStorage({
+          cloudName: env.CLOUDINARY_CLOUD_NAME,
+          apiKey: env.CLOUDINARY_API_KEY,
+          apiSecret: env.CLOUDINARY_API_SECRET,
+          ...(env.CLOUDINARY_API_BASE_URL ? { apiBaseUrl: env.CLOUDINARY_API_BASE_URL } : {}),
+        })
+      : undefined;
+
   const tasks: ScheduledTask[] = [
     {
       name: "outbox",
@@ -59,8 +97,49 @@ async function main(): Promise<void> {
           logger.info(summary, "outbox pass");
       },
     },
+    // D9: reasigna `Property.neighborhoodId` tras una fusion de barrios, una transaccion por tenant.
+    cronTask(
+      "catalog-reassign",
+      env.WORKER_CATALOG_REASSIGN_INTERVAL_MS,
+      clock,
+      async (now) => {
+        const summary = await reassignMergedNeighborhoods(
+          { sequelize, references: references.tenantReferences(), logger },
+          now,
+        );
+        if (Object.values(summary.reassigned).some((n) => n > 0) || summary.tenantErrors > 0)
+          logger.info(summary, "catalog reassign pass");
+      },
+      { locker, logger },
+    ),
     // Crons del cron nocturno (resumenes, retencion, conciliacion...): `cronTask(name, everyMs, clock, fn, { locker, logger })`.
   ];
+  if (storage) {
+    const mediaStorage = storage;
+    tasks.push(
+      cronTask(
+        "media-orphans",
+        env.WORKER_MEDIA_SWEEP_INTERVAL_MS,
+        clock,
+        async (now) => {
+          const summary = await sweepMediaOrphans(
+            {
+              sequelize,
+              storage: mediaStorage,
+              logger,
+              graceMs: env.MEDIA_ORPHAN_GRACE_HOURS * 3_600_000,
+            },
+            now,
+          );
+          if (summary.orphans > 0 || summary.tenantErrors > 0)
+            logger.info(summary, "media orphan sweep");
+        },
+        { locker, logger },
+      ),
+    );
+  } else {
+    logger.warn({}, "Cloudinary no configurado: el barrido de huerfanos de medios no se programa");
+  }
   const scheduler = createScheduler(tasks, logger);
   scheduler.start();
   logger.info({ tasks: tasks.map((task) => task.name) }, "worker started");

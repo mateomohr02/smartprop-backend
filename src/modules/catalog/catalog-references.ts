@@ -18,8 +18,8 @@ import {
  * - Los identificadores se validan al registrar (solo `[A-Za-z][A-Za-z0-9_]*`): nunca vienen de un request.
  * - La reasignacion corre DENTRO de la transaccion de la fusion (mismo contexto `superadmin`): si falla,
  *   el alias tampoco queda.
- * - Hoy no hay ninguna tabla que referencie barrios: el registro de produccion arranca vacio.
- * - SOLO TABLAS GLOBALES (sin RLS forzado) hasta M3. La fusion corre como superadmin y la politica
+ * - El registro se crea vacio; `registerDefaultReferences` agrega las de produccion (`Property`, de tenant).
+ * - La fusion SOLO reasigna tablas `global` (sin RLS forzado). La fusion corre como superadmin y la politica
  *   `tenant_isolation` no le concede nada (D20): un `UPDATE` sobre una tabla de tenant afectaria 0 filas SIN
  *   error. Por eso `reassign` consulta `pg_class.relforcerowsecurity` y rechaza (error, rollback de la fusion)
  *   cualquier tabla con RLS forzado. Para tablas de tenant (`Property.neighborhoodId`) la reasignacion se hara
@@ -31,6 +31,35 @@ import {
 export interface CatalogReference extends ReferenceTarget {
   /** Texto para el README/diagnostico; no se expone en ninguna respuesta. */
   description?: string;
+  /**
+   * `global` (por defecto): tabla sin RLS forzado, la reasigna la fusion en su propia transaccion.
+   * `tenant`: tabla de tenant (RLS forzado): la fusion NO la toca; la reasigna el worker, una transaccion por
+   * tenant con su `app.tenant_id` (`worker/jobs/reassign-neighborhoods.ts`).
+   */
+  scope?: "global" | "tenant";
+  /**
+   * Solo con `scope: "tenant"`: `"property"` indica que las filas son inmuebles (`id` = `propertyId`) y que,
+   * tras reasignarlas, hay que revalidar el sitio de los que tienen publicaciones fuera del borrador.
+   */
+  revalidates?: "property";
+}
+
+/**
+ * Referencias de produccion (se registran al armar las rutas de backoffice y las usa el worker).
+ * `Property.neighborhoodId` es de tenant: la reasigna el worker tras cada fusion (M3-05).
+ */
+export const DEFAULT_CATALOG_REFERENCES: readonly CatalogReference[] = [
+  {
+    table: "Property",
+    column: "neighborhoodId",
+    scope: "tenant",
+    revalidates: "property",
+    description: "Barrio del inmueble",
+  },
+];
+
+export function registerDefaultReferences(registry: CatalogReferenceRegistry): void {
+  for (const reference of DEFAULT_CATALOG_REFERENCES) registry.register(reference);
 }
 
 /** Tablas que jamas pueden ser una referencia reasignable (sistema, auditoria, autenticacion, catalogos). */
@@ -65,6 +94,8 @@ export class CatalogReferenceError extends Error {
 export interface CatalogReferenceRegistry {
   register(reference: CatalogReference): void;
   list(): readonly CatalogReference[];
+  /** Referencias de tablas de tenant: las reasigna el worker por tenant, no la fusion. */
+  tenantReferences(): readonly CatalogReference[];
   /** Reasigna todas las referencias del origen al destino y devuelve las filas movidas por tabla. */
   reassign(
     repository: Pick<CatalogAdminRepository, "reassignReference" | "inspectReferenceTable">,
@@ -92,9 +123,13 @@ export function createCatalogReferenceRegistry(): CatalogReferenceRegistry {
     list() {
       return [...references.values()];
     },
+    tenantReferences() {
+      return [...references.values()].filter((reference) => reference.scope === "tenant");
+    },
     async reassign(repository, sourceId, targetId) {
+      const globals = [...references.values()].filter((reference) => reference.scope !== "tenant");
       // Primero se valida TODO (nada se toca si una referencia no es admisible).
-      for (const reference of references.values()) {
+      for (const reference of globals) {
         const info = await repository.inspectReferenceTable(reference);
         if (!info.exists || !info.columnIsUuid) {
           throw new CatalogReferenceError(
@@ -109,7 +144,7 @@ export function createCatalogReferenceRegistry(): CatalogReferenceRegistry {
         }
       }
       const reassigned: Record<string, number> = {};
-      for (const reference of references.values()) {
+      for (const reference of globals) {
         reassigned[reference.table] = await repository.reassignReference(
           reference,
           sourceId,

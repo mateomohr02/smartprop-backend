@@ -3,6 +3,7 @@ import {
   MediaStorageError,
   type CloudinaryResourceType,
   type DeliveryUrls,
+  type ListedResources,
   type MediaStorage,
   type SignUploadInput,
   type SignedUpload,
@@ -34,6 +35,11 @@ export class FakeMediaStorage implements MediaStorage {
   /** Si es mayor que 0, la proxima consulta de `verifyUploaded` falla (y lo decrementa). */
   failVerify = 0;
   failDestroy = 0;
+  /** Si es mayor que 0, el proximo `listResources` falla (y lo decrementa). */
+  failList = 0;
+  /** Tamano de pagina de `listResources` (chico en las pruebas para ejercitar la paginacion). */
+  listPageSize = 100;
+  readonly listed: { prefix: string; resourceType: CloudinaryResourceType }[] = [];
 
   constructor(options: FakeMediaStorageOptions = {}) {
     this.cloudName = options.cloudName ?? "smartprop-test";
@@ -56,6 +62,8 @@ export class FakeMediaStorage implements MediaStorage {
     this.destroyed.length = 0;
     this.failVerify = 0;
     this.failDestroy = 0;
+    this.failList = 0;
+    this.listed.length = 0;
     this.verifyGate = undefined;
   }
 
@@ -114,6 +122,28 @@ export class FakeMediaStorage implements MediaStorage {
     }
     const found = this.resources.get(`${resourceType}:${publicId}`);
     return found ? { ...found } : null;
+  }
+
+  listResources(
+    prefix: string,
+    resourceType: CloudinaryResourceType,
+    cursor?: string,
+  ): Promise<ListedResources> {
+    this.listed.push({ prefix, resourceType });
+    if (this.failList > 0) {
+      this.failList -= 1;
+      return Promise.reject(new MediaStorageError("unavailable", "list", 503));
+    }
+    const all = [...this.resources.values()]
+      .filter((r) => r.resourceType === resourceType && r.publicId.startsWith(prefix))
+      .sort((a, b) => a.publicId.localeCompare(b.publicId));
+    const start = cursor ? Number(cursor) : 0;
+    const page = all.slice(start, start + this.listPageSize).map((r) => ({ ...r }));
+    const next = start + this.listPageSize;
+    return Promise.resolve({
+      resources: page,
+      ...(next < all.length ? { nextCursor: String(next) } : {}),
+    });
   }
 
   destroy(publicId: string, resourceType: CloudinaryResourceType): Promise<void> {

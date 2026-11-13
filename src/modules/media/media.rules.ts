@@ -87,3 +87,21 @@ export function deletionBreaksCover(media: readonly CoverCandidate[], mediaId: s
   const alt = next?.altByLocale[DEFAULT_LISTING_LOCALE];
   return next === undefined || alt === undefined || alt.trim() === "";
 }
+
+/** La portada (primera imagen) existe y tiene texto alternativo en el idioma por defecto. */
+export function coverIsValid(media: readonly CoverCandidate[]): boolean {
+  const alt = getCoverMedia(media)?.altByLocale[DEFAULT_LISTING_LOCALE];
+  return alt !== undefined && alt.trim() !== "";
+}
+
+/**
+ * Regla de L02 para `order` y `PUT media/:mediaId` (se suma a la de borrar): con una publicacion publicada, el
+ * cambio no puede dejar la portada sin texto alternativo si antes la tenia (reordenar puede poner otra imagen
+ * primera; editar el texto puede vaciar el de la portada). Si ya estaba mal, no se bloquea: no la empeora.
+ */
+export function changeBreaksCover(
+  before: readonly CoverCandidate[],
+  after: readonly CoverCandidate[],
+): boolean {
+  return coverIsValid(before) && !coverIsValid(after);
+}

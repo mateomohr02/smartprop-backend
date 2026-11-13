@@ -17,10 +17,12 @@ import {
 import type { Clock } from "../../shared/clock/index.js";
 import { CodedError, notFound, validationError } from "../../shared/http/errors.js";
 import type { SessionLocals } from "../../shared/http/locals.js";
-import { enqueue } from "../../shared/outbox/index.js";
+import { writeAudit } from "../auth/audit.js";
+import { enqueueRevalidation } from "../listing/listing.revalidation.js";
 import type { MediaConfig } from "./media.config.js";
 import { toMediaDto, toMediaDtos, toSignResponse, type MediaSignResponse } from "./media.mapper.js";
 import {
+  changeBreaksCover,
   deletionBreaksCover,
   describeUploadProblem,
   isOwnMediaId,
@@ -76,6 +78,15 @@ export class MediaBusyError extends CodedError {
   }
 }
 
+/** 409 compartido por reordenar y editar el texto de la portada de una publicacion publicada. */
+function coverConflict(): CodedError {
+  return new CodedError(
+    "La publicación necesita una foto de portada con texto alternativo. Mantené una imagen primera con su texto alternativo, o pausá la publicación antes de este cambio.",
+    409,
+    "CONFLICT",
+  );
+}
+
 function tenantOf(session: SessionLocals): string {
   // Las rutas de panel siempre tienen tenant; un superadmin no llega aca (restrictTo).
   if (!session.tenantId) throw notFound();
@@ -108,15 +119,7 @@ export function createMediaService(deps: MediaServiceDeps): MediaService {
   /** Cambios de medios con una publicacion `published`: el sitio debe regenerar la ficha (mismo job que M3-03). */
   async function revalidateIfLive(propertyId: string): Promise<void> {
     if (!(await repository.hasPublishedListing(propertyId))) return;
-    // TODO(M3-05): unificar con el helper de encolado de revalidacion de M3-03 (mismo tipo y forma).
-    await enqueue(
-      {
-        type: "revalidate",
-        idempotencyKey: `property:${propertyId}:media:${String(clock.now().getTime())}`,
-        payload: { propertyId, event: "media.changed" },
-      },
-      clock,
-    );
+    await enqueueRevalidation({ propertyId, event: "media.changed" }, clock);
   }
 
   function assertRoom(count: number): void {
@@ -202,11 +205,29 @@ export function createMediaService(deps: MediaServiceDeps): MediaService {
         cloudinaryId: input.cloudinaryId,
         altByLocale: input.altByLocale ?? {},
       });
+      await writeAudit({
+        userId: session.userId,
+        entity: "PropertyMedia",
+        entityId: created.id,
+        action: "media.add",
+        after: { propertyId, type: created.type },
+      });
       await revalidateIfLive(propertyId);
       return toMediaDto(created, [...current, created], storage);
     },
 
     async updateAlt(propertyId, mediaId, input) {
+      // Con el inmueble bloqueado: serializa contra publicar, reordenar y borrar (la regla de portada se
+      // comprueba sobre un estado que nadie mas cambia).
+      if (!(await repository.lockProperty(propertyId))) throw notFound();
+      const current = await repository.listMedia(propertyId);
+      if (!current.some((item) => item.id === mediaId)) throw notFound();
+      if (await repository.hasPublishedListing(propertyId)) {
+        const after = current.map((item) =>
+          item.id === mediaId ? { ...item, altByLocale: input.altByLocale } : item,
+        );
+        if (changeBreaksCover(current, after)) throw coverConflict();
+      }
       const updated = await repository.updateAlt(propertyId, mediaId, input.altByLocale);
       if (!updated) throw notFound();
       await revalidateIfLive(propertyId);
@@ -228,6 +249,11 @@ export function createMediaService(deps: MediaServiceDeps): MediaService {
           },
         ]);
       }
+      if (await repository.hasPublishedListing(propertyId)) {
+        const byId = new Map(current.map((item) => [item.id, item]));
+        const after = input.mediaIds.map((id, position) => ({ ...byId.get(id)!, position }));
+        if (changeBreaksCover(current, after)) throw coverConflict();
+      }
       await repository.reorder(propertyId, input.mediaIds);
       await revalidateIfLive(propertyId);
       return toMediaDtos(await repository.listMedia(propertyId), storage);
@@ -248,6 +274,13 @@ export function createMediaService(deps: MediaServiceDeps): MediaService {
       }
       if (!(await repository.deleteMedia(propertyId, mediaId))) throw notFound();
       await repository.compactPositions(propertyId);
+      await writeAudit({
+        userId: session.userId,
+        entity: "PropertyMedia",
+        entityId: mediaId,
+        action: "media.remove",
+        before: { propertyId, type: target.type },
+      });
       await revalidateIfLive(propertyId);
 
       // El id publico a destruir sale de la FILA del propio tenant, nunca del request; y se vuelve a

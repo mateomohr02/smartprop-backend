@@ -383,7 +383,6 @@ export function createPropertyService({
               listingId: listing.id,
               propertyId: property.id,
               event: "property.updated",
-              version: property.updatedAt,
             },
             clock,
           );

@@ -407,11 +407,42 @@ const WorkerEnvSchema = z
     WORKER_LEASE_MS: PositiveInt(60_000),
     WORKER_BACKOFF_BASE_MS: PositiveInt(30_000),
     WORKER_BACKOFF_MAX_MS: PositiveInt(3_600_000),
+    /** Clave maestra AES-256-GCM (la misma de la API): el worker descifra el `REVALIDATE_SECRET` de cada tenant. Obligatoria. */
+    DATA_ENCRYPTION_KEY: z.string().min(1),
+    DATA_ENCRYPTION_KEY_PREVIOUS: z.string().min(1).optional(),
+    /** Tope de cada llamada al sitio (ms); debe ser menor que `WORKER_LEASE_MS`. */
+    REVALIDATE_TIMEOUT_MS: PositiveInt(10_000),
+    /** Cada cuanto se reasignan los barrios fusionados en las tablas de tenant (ms). */
+    WORKER_CATALOG_REASSIGN_INTERVAL_MS: PositiveInt(300_000),
+    /** Barrido de huerfanos de Cloudinary: cada cuanto corre (ms) y antiguedad minima de un archivo para borrarlo (horas). */
+    WORKER_MEDIA_SWEEP_INTERVAL_MS: PositiveInt(86_400_000),
+    MEDIA_ORPHAN_GRACE_HOURS: PositiveInt(24),
+    /** Cuenta de Cloudinary (las mismas variables de la API). Sin ellas el barrido de huerfanos no se programa. */
+    CLOUDINARY_CLOUD_NAME: z.string().min(1).optional(),
+    CLOUDINARY_API_KEY: z.string().min(1).optional(),
+    CLOUDINARY_API_SECRET: z.string().min(1).optional(),
+    CLOUDINARY_API_BASE_URL: z.url().optional(),
   })
   .refine((env) => env.WORKER_BACKOFF_MAX_MS >= env.WORKER_BACKOFF_BASE_MS, {
     message: "WORKER_BACKOFF_MAX_MS debe ser >= WORKER_BACKOFF_BASE_MS",
     path: ["WORKER_BACKOFF_MAX_MS"],
-  });
+  })
+  .refine((env) => env.REVALIDATE_TIMEOUT_MS < env.WORKER_LEASE_MS, {
+    message: "REVALIDATE_TIMEOUT_MS debe ser menor que WORKER_LEASE_MS",
+    path: ["REVALIDATE_TIMEOUT_MS"],
+  })
+  .refine(
+    (env) =>
+      [env.CLOUDINARY_CLOUD_NAME, env.CLOUDINARY_API_KEY, env.CLOUDINARY_API_SECRET].filter(Boolean)
+        .length !== 1 &&
+      [env.CLOUDINARY_CLOUD_NAME, env.CLOUDINARY_API_KEY, env.CLOUDINARY_API_SECRET].filter(Boolean)
+        .length !== 2,
+    {
+      message:
+        "CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY y CLOUDINARY_API_SECRET deben definirse juntas",
+      path: ["CLOUDINARY_API_SECRET"],
+    },
+  );
 export type WorkerEnv = z.infer<typeof WorkerEnvSchema>;
 
 /** Entorno del proceso `worker` (no exige PORT: no abre puerto HTTP). */
