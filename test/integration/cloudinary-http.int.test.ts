@@ -25,7 +25,14 @@ describe("CloudinaryStorage contra el fake de Cloudinary", () => {
     await fakes.reset();
   });
 
-  const make = (extra: { apiSecret?: string; timeoutMs?: number; maxRetries?: number } = {}) =>
+  const make = (
+    extra: {
+      apiSecret?: string;
+      timeoutMs?: number;
+      maxRetries?: number;
+      verifyMaxRetries?: number;
+    } = {},
+  ) =>
     new CloudinaryStorage({
       cloudName: TEST_CLOUD,
       apiKey: TEST_KEY,
@@ -34,6 +41,7 @@ describe("CloudinaryStorage contra el fake de Cloudinary", () => {
       retryBaseDelayMs: 1,
       ...(extra.timeoutMs === undefined ? {} : { timeoutMs: extra.timeoutMs }),
       ...(extra.maxRetries === undefined ? {} : { maxRetries: extra.maxRetries }),
+      ...(extra.verifyMaxRetries === undefined ? {} : { verifyMaxRetries: extra.verifyMaxRetries }),
     });
 
   /** Sube como lo haria el navegador: multipart a Cloudinary con la firma que entrego `signUpload`. */
@@ -120,17 +128,15 @@ describe("CloudinaryStorage contra el fake de Cloudinary", () => {
   it("5xx transitorio: se reintenta y despues recibe la respuesta valida; el total de pedidos es acotado", async () => {
     const storage = make();
     const { body } = await browserUpload(storage);
-    await fakes.injectFault("cloudinary", 503, 2);
+    await fakes.injectFault("cloudinary", 503, 1);
     const found = await storage.verifyUploaded(body.public_id, "image");
     expect(found?.publicId).toBe(body.public_id);
-    expect((await fakes.requests("cloudinary")).map((r) => r.status).slice(-3)).toEqual([
-      503, 503, 200,
-    ]);
+    expect((await fakes.requests("cloudinary")).map((r) => r.status).slice(-2)).toEqual([503, 200]);
   });
 
   it("5xx persistente: tras los reintentos acotados falla como `unavailable`", async () => {
     await fakes.injectFault("cloudinary", 500);
-    const error = await make({ maxRetries: 2 })
+    const error = await make({ verifyMaxRetries: 2 })
       .verifyUploaded(`${FOLDER}/x`, "image")
       .catch((e: unknown) => e);
     expect(error).toMatchObject({ code: "unavailable", status: 500, operation: "verify" });
@@ -154,7 +160,7 @@ describe("CloudinaryStorage contra el fake de Cloudinary", () => {
 
   it("timeout: un proveedor lento corta el intento y, agotados los reintentos, falla como `unavailable`", async () => {
     await fakes.setLatency("cloudinary", 700);
-    const error = await make({ timeoutMs: 150, maxRetries: 1 })
+    const error = await make({ timeoutMs: 150, verifyMaxRetries: 1 })
       .verifyUploaded(`${FOLDER}/x`, "image")
       .catch((e: unknown) => e);
     expect(error).toMatchObject({ code: "unavailable", operation: "verify" });
