@@ -13,6 +13,7 @@ import { migration as m011 } from "./011-auth-hardening.js";
 import { migration as m013 } from "./013-catalog.js";
 import { migration as m014 } from "./014-catalog-alias-names.js";
 import { migration as m015 } from "./015-inventory.js";
+import { migration as m016 } from "./016-property-media-unique.js";
 
 /** Registro explicito y ordenado: funciona igual con `tsx` y con `dist/` (sin globs de archivos). */
 export const MIGRATIONS: readonly Migration[] = [
@@ -30,4 +31,5 @@ export const MIGRATIONS: readonly Migration[] = [
   m013,
   m014,
   m015,
+  m016,
 ];

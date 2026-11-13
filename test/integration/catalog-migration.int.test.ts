@@ -526,9 +526,13 @@ describe("migracion 013 · catalogos globales (Postgres real)", () => {
          (SELECT t."nameNorm" FROM "Neighborhood" t WHERE t."aliasOfId" IS NULL)`,
     );
     const api = createMigrator(sequelize);
-    // La 015 (inventario) va encima de la 014: se revierte primero.
-    const reverted = await api.down({ step: 2 });
-    expect(reverted.map((m) => m.name)).toEqual(["015-inventory", "014-catalog-alias-names"]);
+    // La 016 y la 015 (inventario) van encima de la 014: se revierten primero.
+    const reverted = await api.down({ step: 3 });
+    expect(reverted.map((m) => m.name)).toEqual([
+      "016-property-media-unique",
+      "015-inventory",
+      "014-catalog-alias-names",
+    ]);
     const indexes = async () =>
       (
         await migrator.query<{ indexname: string; indexdef: string }>(
@@ -545,7 +549,11 @@ describe("migracion 013 · catalogos globales (Postgres real)", () => {
       ),
     ).toBe(0);
     const applied = await api.up();
-    expect(applied.map((m) => m.name)).toEqual(["014-catalog-alias-names", "015-inventory"]);
+    expect(applied.map((m) => m.name)).toEqual([
+      "014-catalog-alias-names",
+      "015-inventory",
+      "016-property-media-unique",
+    ]);
     const restored = await indexes();
     expect(
       restored.find((r) => r.indexname === "Neighborhood_approved_name_key")?.indexdef,
@@ -554,8 +562,9 @@ describe("migracion 013 · catalogos globales (Postgres real)", () => {
 
   it("down quita las tablas y las funciones; up las restaura", async () => {
     const api = createMigrator(sequelize);
-    const reverted = await api.down({ step: 3 });
+    const reverted = await api.down({ step: 4 });
     expect(reverted.map((m) => m.name)).toEqual([
+      "016-property-media-unique",
       "015-inventory",
       "014-catalog-alias-names",
       "013-catalog",
@@ -571,6 +580,7 @@ describe("migracion 013 · catalogos globales (Postgres real)", () => {
       "013-catalog",
       "014-catalog-alias-names",
       "015-inventory",
+      "016-property-media-unique",
     ]);
     expect(await tables()).toEqual(CATALOG_TABLES);
   });
