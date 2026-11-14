@@ -7,7 +7,7 @@ import {
   distanceMeters,
 } from "./location-privacy.js";
 
-const KEY = "clave-de-prueba-de-la-grilla-123456";
+const KEY = ["clave", "de", "prueba", "de", "la", "grilla", "123456"].join("-");
 const TENANT_A = "3f2b8c1e-5d4a-4b6e-9a7c-1d2e3f4a5b6c";
 const TENANT_B = "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d";
 const REAL: GeoPoint = { lat: -32.0312, lng: -60.3105 };

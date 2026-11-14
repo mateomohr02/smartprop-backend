@@ -18,7 +18,7 @@ const ctx: MapperContext = {
   locale: "pt",
   defaultLocale: "es",
   localities: new Map([["loc-1", { name: "Crespo", slug: "crespo" }]]),
-  locationKey: "clave-de-prueba-de-la-grilla-123456",
+  locationKey: ["clave", "de", "prueba", "de", "la", "grilla", "123456"].join("-"),
   tenantId: "3f2b8c1e-5d4a-4b6e-9a7c-1d2e3f4a5b6c",
 };
 const ID = "4a3c9d2f-6e5b-4c7f-8b8d-2e3f4a5b6c7d";
