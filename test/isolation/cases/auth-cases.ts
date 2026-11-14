@@ -599,11 +599,14 @@ const transferOwnership: CustomCase = {
         `dos transferencias simultaneas: estados ${statuses.join(",")}; debia entrar exactamente una`,
       );
     }
-    // La perdedora lee el titular con FOR UPDATE (409) o ya no autentica porque el titular perdio sus sesiones.
+    // La perdedora lee el titular con FOR UPDATE (409), llega despues del commit y ya no es titular (404, el
+    // servicio no distingue "no es titular" de un recurso inexistente) o ya no autentica porque el titular
+    // perdio sus sesiones (401/403). Cual ocurre depende solo del orden de llegada; el invariante (un unico
+    // ganador, un unico titular, B intacto) se verifica abajo y no se relaja.
     for (const loser of results.filter((res) => res.status !== 200)) {
-      if (![401, 403, 409].includes(loser.status)) {
+      if (![401, 403, 404, 409].includes(loser.status)) {
         out.push(
-          `la transferencia perdedora respondio ${loser.status}, se esperaba 409 (o 401/403 si ya no autentica)`,
+          `la transferencia perdedora respondio ${loser.status}, se esperaba 409 (o 404/401/403 si ya no es titular o no autentica)`,
         );
       }
     }
