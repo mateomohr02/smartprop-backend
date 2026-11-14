@@ -10,10 +10,18 @@ import {
 } from "./fingerprint.js";
 import type { ErrorRecorder, RecordErrorInput } from "./errorlog.service.js";
 
+/**
+ * Costo de una tarea: el MEJOR de 5 corridas (el tope no cambia: un retroceso catastrofico tarda mucho mas en todas; un
+ * corte de CPU por otro proceso, como `pnpm test` con todos los workspaces a la vez, solo encarece algunas).
+ */
 function ms(task: () => void): number {
-  const started = performance.now();
-  task();
-  return performance.now() - started;
+  let best = Number.POSITIVE_INFINITY;
+  for (let run = 0; run < 5; run += 1) {
+    const started = performance.now();
+    task();
+    best = Math.min(best, performance.now() - started);
+  }
+  return best;
 }
 
 /** Implementacion ANTERIOR de `cleanFrame` (regex cuadratica): referencia para probar que el resultado no cambia. */

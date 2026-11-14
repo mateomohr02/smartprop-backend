@@ -60,3 +60,43 @@ describe("aislamiento · SEC-01/SEC-02 generado por ruta", () => {
     });
   }
 });
+
+/**
+ * SEC-02 sobre las rutas PUBLICAS REALES (M4-05). `routes.iso` ya genera un caso por cada ruta del registro; esto fija,
+ * ademas, QUE rutas publicas hay y que ninguna queda fuera: si una ruta `public` se registra sin pasar por el motor de
+ * SEC-02 (o se cambia su superficie para escapar de el), la suite falla con el nombre de la ruta.
+ */
+describe("aislamiento · SEC-02 · rutas publicas reales", () => {
+  const publicRoutes = routes.filter((route) => route.surface === "public");
+  const EXPECTED = [
+    "GET /api/v1/public/site",
+    "GET /api/v1/public/listings",
+    "GET /api/v1/public/listings/map",
+    "GET /api/v1/public/listings/:locale/:slug",
+    "GET /api/v1/public/locations",
+    "GET /api/v1/public/sitemap",
+  ].sort();
+
+  it("el registro tiene EXACTAMENTE las seis rutas publicas del sitio (M4-02) y ninguna ruta de /public/ con otra superficie", () => {
+    expect(publicRoutes.map(routeKey).sort()).toEqual(EXPECTED);
+    const disguised = routes.filter(
+      (route) => route.path.startsWith("/api/v1/public/") && route.surface !== "public",
+    );
+    expect(disguised.map(routeKey)).toEqual([]);
+  });
+
+  it("ninguna esta exenta y cada una tiene un caso que prueba SEC-02 (sin firma, firma de A declarando B, clave inventada, firma vencida)", () => {
+    for (const route of publicRoutes) {
+      const key = routeKey(route);
+      expect(ROUTE_EXEMPTIONS[key], `${key} no puede estar exenta`).toBeUndefined();
+      const entry = ROUTE_CASES[key];
+      if (!entry) expect.fail(`${key} necesita un caso`);
+      if (entry.kind === "custom") {
+        expect(entry.covers, `${key}: el caso propio debe cubrir SEC-02`).toContain("SEC-02");
+      } else {
+        // `public`: el motor ejecuta las cinco variantes de SEC-02 solo.
+        expect(entry.kind).toBe("public");
+      }
+    }
+  });
+});

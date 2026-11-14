@@ -13,10 +13,19 @@ const MP_TOKEN = parts(
   "1234567890123456-111111-abcdef0123456789abcdef0123456789-98765432",
 );
 
+/**
+ * Costo de una tarea: el MEJOR de 5 corridas. El tope (50 ms) no cambia: un algoritmo con retroceso catastrofico tarda
+ * mucho mas en TODAS las corridas, mientras que un corte de CPU por otro proceso (`pnpm test` corre todos los
+ * workspaces a la vez) solo encarece algunas. Con una sola medicion la prueba fallaba bajo carga (84 y 121 ms).
+ */
 function ms(task: () => void): number {
-  const started = performance.now();
-  task();
-  return performance.now() - started;
+  let best = Number.POSITIVE_INFINITY;
+  for (let run = 0; run < 5; run += 1) {
+    const started = performance.now();
+    task();
+    best = Math.min(best, performance.now() - started);
+  }
+  return best;
 }
 
 describe("scrubText · costo acotado (hallazgo 1)", () => {
