@@ -1,4 +1,5 @@
 import { timingSafeEqual } from "node:crypto";
+import { isIP } from "node:net";
 import type { RequestHandler } from "express";
 import type { Sequelize } from "sequelize";
 import { createLookups, type Lookups } from "../../db/lookups/index.js";
@@ -67,6 +68,11 @@ export interface ValidateSiteSignatureOptions {
   lookups?: Pick<Lookups, "siteKey">;
 }
 
+/** IPv4 o IPv6 de largo razonable (`isIP` ya rechaza todo lo demas, incluidas listas y espacios). */
+function isClientIp(value: string): boolean {
+  return value.length <= 45 && isIP(value) !== 0;
+}
+
 function single(value: string | string[] | undefined): string | undefined {
   return typeof value === "string" && !value.includes(",") ? value : undefined;
 }
@@ -92,7 +98,13 @@ export function validateSiteSignature(options: ValidateSiteSignatureOptions): Re
     const timestampText = single(req.headers[SITE_HEADERS.timestamp]);
     const nonce = single(req.headers[SITE_HEADERS.nonce]);
     const signature = single(req.headers[SITE_HEADERS.signature]);
+    const clientIpHeader = req.headers[SITE_HEADERS.clientIp];
+    // Opcional, pero si viene tiene que ser UNA IP valida: algo raro es 401 (no se ignora en silencio).
+    const clientIp = single(clientIpHeader)?.toLowerCase();
+    const clientIpInvalid =
+      clientIpHeader !== undefined && (clientIp === undefined || !isClientIp(clientIp));
     if (
+      clientIpInvalid ||
       !declaredTenant ||
       !isUuid(declaredTenant) ||
       !timestampText ||
@@ -134,6 +146,7 @@ export function validateSiteSignature(options: ValidateSiteSignatureOptions): Re
       nonce,
       tenantId: declaredTenant,
       body: getRawBody(req),
+      clientIp,
     };
     const expected = Buffer.from(signSiteRequest(key, input), "hex");
     const given = Buffer.from(signature, "hex");
@@ -149,7 +162,11 @@ export function validateSiteSignature(options: ValidateSiteSignatureOptions): Re
       return;
     }
 
-    res.locals.site = { tenantId: declaredTenant, tenantStatus: site?.status ?? "" };
+    res.locals.site = {
+      tenantId: declaredTenant,
+      tenantStatus: site?.status ?? "",
+      ...(clientIp === undefined ? {} : { clientIp }),
+    };
     res.locals.actor = { kind: "tenant", tenantId: declaredTenant };
     next();
   });

@@ -145,6 +145,26 @@ const EnvSchema = z.object({
   INVENTORY_WRITE_RATE_LIMIT_TENANT_PER_MINUTE: z.coerce.number().int().min(1).default(600),
   INVENTORY_WRITE_RATE_LIMIT_USER_PER_MINUTE: z.coerce.number().int().min(1).default(120),
   /**
+   * CRM de leads (M5-02). Formulario publico `POST /public/leads`: por IP del servidor del sitio (antes de la
+   * firma; generoso, los servidores de Vercel comparten IPs de salida), por inmobiliaria (despues de la firma),
+   * por IP del VISITANTE (la manda el sitio dentro de la firma) y por contacto (email o telefono). Panel: escrituras
+   * del CRM por minuto, por inmobiliaria y por usuario.
+   */
+  LEADS_PUBLIC_IP_PER_MINUTE: z.coerce.number().int().min(1).default(1_200),
+  LEADS_PUBLIC_TENANT_PER_MINUTE: z.coerce.number().int().min(1).default(120),
+  LEADS_VISITOR_IP_PER_HOUR: z.coerce.number().int().min(1).default(10),
+  LEADS_CONTACT_PER_HOUR: z.coerce.number().int().min(1).default(5),
+  LEADS_WRITE_RATE_LIMIT_TENANT_PER_MINUTE: z.coerce.number().int().min(1).default(600),
+  LEADS_WRITE_RATE_LIMIT_USER_PER_MINUTE: z.coerce.number().int().min(1).default(120),
+  /**
+   * Cloudflare Turnstile (M5-02). La clave secreta es obligatoria para arrancar la API en produccion
+   * (`requireSecurityEnv`: el verificador falso nunca se admite alli). Fuera de ella, sin clave solo se
+   * usa el verificador FALSO en memoria si es `NODE_ENV=test` o `TURNSTILE_VERIFIER=fake`, y siempre con una base
+   * de loopback (igual que el almacen de medios). Nunca sale en respuestas, logs ni errores.
+   */
+  TURNSTILE_SECRET_KEY: z.string().min(1).optional(),
+  TURNSTILE_VERIFIER: z.enum(["fake"]).optional(),
+  /**
    * Sitio publico (M4-02): pedidos por minuto de las rutas `/public/*` de lectura. Por IP (antes de la firma;
    * generoso: los servidores de Vercel comparten IPs de salida entre sitios) y por tenant (despues de la firma).
    */
@@ -208,6 +228,7 @@ function assertDistinctSecrets(env: Env): void {
     ["SMARTPROP_SERVER_SECRET_PREVIOUS", env.SMARTPROP_SERVER_SECRET_PREVIOUS],
     ["PUBLIC_LOCATION_SECRET", env.PUBLIC_LOCATION_SECRET],
     ["CLOUDINARY_API_SECRET", env.CLOUDINARY_API_SECRET],
+    ["TURNSTILE_SECRET_KEY", env.TURNSTILE_SECRET_KEY],
   ];
   const seen = new Map<string, string>();
   const clashes: string[] = [];
@@ -331,6 +352,11 @@ export interface SecurityEnv {
    * entonces el almacen de medios falso en memoria.
    */
   cloudinary: CloudinarySettings | undefined;
+  /**
+   * Clave secreta de Turnstile. `undefined` solo fuera de produccion (`loadEnv` la exige alli): la API usa
+   * entonces el verificador falso en memoria.
+   */
+  turnstileSecret: string | undefined;
 }
 
 export interface CloudinarySettings {
@@ -415,6 +441,19 @@ export function requireSecurityEnv(env: Env): SecurityEnv {
       );
     }
   }
+  // Turnstile: mismo criterio que el almacen de medios (el falso solo con NODE_ENV=test o TURNSTILE_VERIFIER=fake y base local).
+  const turnstileSecret = env.TURNSTILE_VERIFIER === "fake" ? undefined : env.TURNSTILE_SECRET_KEY;
+  if (!turnstileSecret) {
+    const fakeAllowed =
+      (env.NODE_ENV === "test" || env.TURNSTILE_VERIFIER === "fake") &&
+      env.NODE_ENV !== "production" &&
+      isLoopbackDatabaseUrl(env.DATABASE_URL);
+    if (!fakeAllowed) {
+      throw new EnvError(
+        "Configuracion de entorno invalida: TURNSTILE_SECRET_KEY: obligatoria para arrancar la API (el verificador falso solo se admite con NODE_ENV=test o TURNSTILE_VERIFIER=fake y una base de datos local)",
+      );
+    }
+  }
   const secrets = (current: string | undefined, previous: string | undefined): string[] =>
     [current, previous].filter((value): value is string => !!value);
   return {
@@ -426,6 +465,7 @@ export function requireSecurityEnv(env: Env): SecurityEnv {
     ),
     publicLocationSecret: env.PUBLIC_LOCATION_SECRET ?? randomBytes(32).toString("base64"),
     cloudinary,
+    turnstileSecret,
   };
 }
 

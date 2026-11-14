@@ -12,8 +12,11 @@ import type { CatalogReferenceRegistry } from "./modules/catalog/catalog-referen
 import type { CatalogConfig } from "./modules/catalog/catalog.config.js";
 import { registerCatalogRoutes } from "./modules/catalog/catalog.routes.js";
 import type { MediaStorage } from "./integrations/cloudinary/index.js";
+import type { TurnstileVerifier } from "./integrations/turnstile/index.js";
 import type { MediaConfig } from "./modules/media/media.config.js";
 import { registerMediaRoutes } from "./modules/media/media.routes.js";
+import type { LeadsConfig } from "./modules/leads/leads.config.js";
+import { registerLeadRoutes } from "./modules/leads/leads.routes.js";
 import type { InventoryConfig } from "./modules/listing/listing.config.js";
 import { registerListingRoutes } from "./modules/listing/listing.routes.js";
 import { registerPropertyRoutes } from "./modules/property/property.routes.js";
@@ -76,6 +79,12 @@ export interface SecurityDeps {
     features?: SiteFeatureSource;
     config?: Partial<PublicSiteConfig>;
   };
+  /**
+   * CRM de leads (M5-02): formulario publico `POST /public/leads` y rutas del panel. `turnstile` es el verificador
+   * de Cloudflare (real o falso). Sin esto las rutas de leads no se registran (arneses que no las prueban);
+   * `server.ts` siempre lo pasa.
+   */
+  leads?: { turnstile: TurnstileVerifier; config?: Partial<LeadsConfig> };
   /** Vida de las invitaciones (dias). */
   invitationTtlDays?: number;
   /**
@@ -191,6 +200,15 @@ export function registerModuleRoutes(
       locationKey: security.publicSite.locationKey,
       features: security.publicSite.features,
       config: security.publicSite.config,
+    });
+  }
+  if (security.leads) {
+    registerLeadRoutes(registry, {
+      sequelize: security.sequelize,
+      clock: deps.clock,
+      limiter: rateLimiter,
+      turnstile: security.leads.turnstile,
+      config: security.leads.config,
     });
   }
   return { observability: auth.observability };

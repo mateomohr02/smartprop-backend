@@ -490,6 +490,7 @@ export async function runPublicCase(
       declaredTenantId: declared,
       signWith,
       body: bodyText ?? "",
+      clientIp: entry.clientIp,
       ...extra,
     });
   const beforeB = await snapshotTenant(world.migrator, b);

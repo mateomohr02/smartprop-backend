@@ -2,7 +2,7 @@ import type { Client } from "pg";
 import type { Sequelize } from "sequelize";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createMigrator } from "../../src/db/migrator.js";
-import { connectSequelize } from "../../test-utils/migrations.js";
+import { connectSequelize, MIGRATIONS_AFTER_017 } from "../../test-utils/migrations.js";
 import { startPostgres, type TestPostgres } from "../../test-utils/postgres.js";
 
 const CATALOG_TABLES = [
@@ -527,8 +527,9 @@ describe("migracion 013 · catalogos globales (Postgres real)", () => {
     );
     const api = createMigrator(sequelize);
     // La 017 (TenantSite), la 016 y la 015 (inventario) van encima de la 014: se revierten primero.
-    const reverted = await api.down({ step: 4 });
+    const reverted = await api.down({ step: 4 + MIGRATIONS_AFTER_017.length });
     expect(reverted.map((m) => m.name)).toEqual([
+      ...[...MIGRATIONS_AFTER_017].reverse(),
       "017-tenant-site",
       "016-property-media-unique",
       "015-inventory",
@@ -555,6 +556,7 @@ describe("migracion 013 · catalogos globales (Postgres real)", () => {
       "015-inventory",
       "016-property-media-unique",
       "017-tenant-site",
+      ...MIGRATIONS_AFTER_017,
     ]);
     const restored = await indexes();
     expect(
@@ -564,8 +566,9 @@ describe("migracion 013 · catalogos globales (Postgres real)", () => {
 
   it("down quita las tablas y las funciones; up las restaura", async () => {
     const api = createMigrator(sequelize);
-    const reverted = await api.down({ step: 5 });
+    const reverted = await api.down({ step: 5 + MIGRATIONS_AFTER_017.length });
     expect(reverted.map((m) => m.name)).toEqual([
+      ...[...MIGRATIONS_AFTER_017].reverse(),
       "017-tenant-site",
       "016-property-media-unique",
       "015-inventory",
@@ -585,6 +588,7 @@ describe("migracion 013 · catalogos globales (Postgres real)", () => {
       "015-inventory",
       "016-property-media-unique",
       "017-tenant-site",
+      ...MIGRATIONS_AFTER_017,
     ]);
     expect(await tables()).toEqual(CATALOG_TABLES);
   });

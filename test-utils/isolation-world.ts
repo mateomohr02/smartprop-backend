@@ -6,6 +6,7 @@ import { pino } from "pino";
 import type { Sequelize } from "sequelize";
 import { createApp } from "../src/app.js";
 import { MODEL_REGISTRY, tenantColumnTables } from "../src/db/tenant-models.js";
+import { FakeTurnstileVerifier } from "../src/integrations/turnstile/index.js";
 import type { SiteFeatureSource } from "../src/modules/public-site/public-site.config.js";
 import type { FakeClock } from "../src/shared/clock/index.js";
 import type { Cipher } from "../src/shared/crypto/index.js";
@@ -48,6 +49,8 @@ export interface SignOptions {
   body?: string;
   /** Segundos desde epoch; por defecto, el del reloj de prueba. */
   timestamp?: number;
+  /** IP del visitante firmada (`x-sp-client-ip`); solo las rutas que la exigen (`POST /public/leads`). */
+  clientIp?: string;
 }
 
 /**
@@ -133,6 +136,8 @@ export async function startIsolationWorld(): Promise<IsolationWorld> {
         media: { storage: harness.mediaStorage },
         // Rutas publicas del sitio (M4-02) con el cableado de produccion; features habilitadas (como ALLOW_ALL_FEATURES).
         publicSite: { locationKey: randomBytes(32), features: ALLOW_ALL_SITE_FEATURES },
+        // CRM de leads (M5-02): formulario publico y rutas del panel, con Turnstile FALSO (nunca se llama a Cloudflare).
+        leads: { turnstile: new FakeTurnstileVerifier() },
       },
       ...(extraRoutes ? { extraRoutes } : {}),
     });
@@ -232,12 +237,14 @@ export async function startIsolationWorld(): Promise<IsolationWorld> {
         nonce,
         tenantId: options.declaredTenantId,
         body: options.body ?? "",
+        clientIp: options.clientIp,
       });
       return {
         [SITE_HEADERS.tenantId]: options.declaredTenantId,
         [SITE_HEADERS.timestamp]: String(timestamp),
         [SITE_HEADERS.nonce]: nonce,
         [SITE_HEADERS.signature]: signature,
+        ...(options.clientIp === undefined ? {} : { [SITE_HEADERS.clientIp]: options.clientIp }),
       };
     },
     async reset() {

@@ -11,6 +11,7 @@ import {
   warmUpPasswordHashing,
 } from "./shared/crypto/index.js";
 import { createMediaStorage } from "./integrations/cloudinary/index.js";
+import { createTurnstileVerifier } from "./integrations/turnstile/index.js";
 import { createErrorLogService } from "./shared/errorlog/index.js";
 import { createChallengeService, createJwtService } from "./shared/jwt/index.js";
 import { createRateLimiter } from "./shared/ratelimit/index.js";
@@ -34,6 +35,11 @@ function main(): void {
   if (!env.PUBLIC_LOCATION_SECRET) {
     logger.warn(
       "PUBLIC_LOCATION_SECRET sin configurar: se usa uno efimero de este proceso (solo desarrollo)",
+    );
+  }
+  if (!secrets.turnstileSecret) {
+    logger.warn(
+      "Turnstile sin configurar: se usa el verificador falso en memoria (solo desarrollo)",
     );
   }
   if (!secrets.cloudinary) {
@@ -138,6 +144,18 @@ function main(): void {
           heavyTenantPerMinute: env.PUBLIC_HEAVY_RATE_LIMIT_TENANT_PER_MINUTE,
         },
         // TODO(M8): sin `Subscription`/`TenantFeature` el sitio se sirve sin features (falla cerrado).
+      },
+      leads: {
+        // Sin clave solo con NODE_ENV=test o TURNSTILE_VERIFIER=fake y base local (`requireSecurityEnv`): verificador falso.
+        turnstile: createTurnstileVerifier(secrets.turnstileSecret),
+        config: {
+          publicIpPerMinute: env.LEADS_PUBLIC_IP_PER_MINUTE,
+          publicTenantPerMinute: env.LEADS_PUBLIC_TENANT_PER_MINUTE,
+          visitorIpPerHour: env.LEADS_VISITOR_IP_PER_HOUR,
+          contactPerHour: env.LEADS_CONTACT_PER_HOUR,
+          writePerTenantPerMinute: env.LEADS_WRITE_RATE_LIMIT_TENANT_PER_MINUTE,
+          writePerUserPerMinute: env.LEADS_WRITE_RATE_LIMIT_USER_PER_MINUTE,
+        },
       },
       invitationTtlDays: env.INVITATION_TTL_DAYS,
       siteSignatureToleranceSeconds: env.SITE_SIGNATURE_TOLERANCE_SECONDS,

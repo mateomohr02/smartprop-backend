@@ -33,10 +33,14 @@ import { startPostgres, type TestPostgres } from "../../test-utils/postgres.js";
 const EXPECTED_TABLES = [
   "Amenity",
   "AuditLog",
+  "Consent",
+  "Contact",
   "Country",
   "Department",
   "ErrorLog",
   "Invitation",
+  "Lead",
+  "LeadActivity",
   "Listing",
   "ListingStatusHistory",
   "ListingTranslation",
@@ -56,6 +60,7 @@ const EXPECTED_TABLES = [
   "Tenant",
   "TenantSite",
   "User",
+  "Visit",
 ];
 
 /**
@@ -64,8 +69,12 @@ const EXPECTED_TABLES = [
  */
 const EXPECTED_TENANT_ID_TABLES: Record<string, "NOT NULL" | "NULLABLE"> = {
   AuditLog: "NULLABLE",
+  Consent: "NOT NULL",
+  Contact: "NOT NULL",
   ErrorLog: "NULLABLE",
   Invitation: "NOT NULL",
+  Lead: "NOT NULL",
+  LeadActivity: "NOT NULL",
   Listing: "NOT NULL",
   ListingStatusHistory: "NOT NULL",
   ListingTranslation: "NOT NULL",
@@ -78,6 +87,7 @@ const EXPECTED_TENANT_ID_TABLES: Record<string, "NOT NULL" | "NULLABLE"> = {
   RefreshToken: "NULLABLE",
   TenantSite: "NOT NULL",
   User: "NULLABLE",
+  Visit: "NOT NULL",
 };
 
 describe("esquema base · migraciones, CHECKs y modelos (Postgres real)", () => {

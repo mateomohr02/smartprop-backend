@@ -3,7 +3,7 @@ import type { Sequelize } from "sequelize";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createMigrator } from "../../src/db/migrator.js";
 import { expectSqlState } from "../../test-utils/db-context.js";
-import { connectSequelize } from "../../test-utils/migrations.js";
+import { connectSequelize, MIGRATIONS_AFTER_017 } from "../../test-utils/migrations.js";
 import { startPostgres, type TestPostgres } from "../../test-utils/postgres.js";
 
 describe("migracion 011 · titular unico, paso TOTP y marca de 2FA de la sesion (Postgres real)", () => {
@@ -81,8 +81,9 @@ describe("migracion 011 · titular unico, paso TOTP y marca de 2FA de la sesion 
   it("`down` quita columnas e indice; `up` los restaura y marca las sesiones de superadmin existentes", async () => {
     const api = createMigrator(sequelize);
     // La 017 (TenantSite), la 016, la 015 (inventario), la 014 y la 013 (catalogos) van encima de la 011: se revierten primero.
-    const reverted = await api.down({ step: 6 });
+    const reverted = await api.down({ step: 6 + MIGRATIONS_AFTER_017.length });
     expect(reverted.map((m) => m.name)).toEqual([
+      ...[...MIGRATIONS_AFTER_017].reverse(),
       "017-tenant-site",
       "016-property-media-unique",
       "015-inventory",
@@ -130,6 +131,7 @@ describe("migracion 011 · titular unico, paso TOTP y marca de 2FA de la sesion 
       "015-inventory",
       "016-property-media-unique",
       "017-tenant-site",
+      ...MIGRATIONS_AFTER_017,
     ]);
     expect(await columns()).toEqual(["RefreshToken.mfaVerifiedAt", "User.totpLastStep"]);
     expect(await ownerIndex()).toHaveLength(1);

@@ -13,7 +13,7 @@ import {
 } from "../../src/shared/outbox/index.js";
 import { withSystemContext } from "../../src/shared/tenancy/index.js";
 import { inContext } from "../../test-utils/db-context.js";
-import { connectSequelize } from "../../test-utils/migrations.js";
+import { connectSequelize, MIGRATIONS_AFTER_017 } from "../../test-utils/migrations.js";
 import { clearOutbox, insertJob, outboxRows } from "../../test-utils/outbox.js";
 import { startPostgres, type TestPostgres } from "../../test-utils/postgres.js";
 import { seedTwoTenants, type SeedResult } from "../../test-utils/seed.js";
@@ -241,8 +241,9 @@ describe("outbox · alertas globales (tenantId nulo) bajo contexto system (Postg
         "Tenant.system_update",
       ]);
       // La 017 (TenantSite), la 016, la 015 (inventario), la 014 y la 013 (catalogos) y la 011 (endurecimiento de auth) van encima de la 010: se revierten primero.
-      const reverted = await api.down({ step: 7 });
+      const reverted = await api.down({ step: 7 + MIGRATIONS_AFTER_017.length });
       expect(reverted.map((m) => m.name)).toEqual([
+        ...[...MIGRATIONS_AFTER_017].reverse(),
         "017-tenant-site",
         "016-property-media-unique",
         "015-inventory",
