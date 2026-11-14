@@ -15,9 +15,9 @@ El resumen nocturno (L06), las búsquedas agregadas y la demanda insatisfecha, R
 
 La IP y el user-agent del visitante viajan en headers **dentro de la firma** (`validateSiteSignature.protocol.ts`):
 
-- `x-sp-client-ip`: IP del visitante (v4 o v6). **Obligatoria** en las dos rutas.
+- `x-sp-client-ip`: IP del visitante (v4 o v6). **Obligatoria** en las dos rutas. Es el mismo header y el mismo manejo que el formulario de leads (M5-02): la firma la valida (una IP inválida es 401) y deja el valor en `res.locals.site.clientIp`; ausente es 422.
 - `x-sp-user-agent`: user-agent del visitante. **Obligatorio solo en `/searches`** (el beacon lo lleva en `context.userAgent`, dentro del cuerpo firmado).
-- Si el request lleva alguno de los dos, la cadena firmada suma dos líneas al final: `…\n<SHA256(cuerpo)>\n<IP>\n<USER_AGENT>` (vacía la que falte). Sin ninguno, la cadena es la de siempre (el resto de las rutas no cambia). Agregar, quitar o cambiar uno de los dos invalida la firma (401).
+- Cada uno entra en la cadena firmada SOLO si el request lo lleva, como una línea final: `client-ip:<ip>` y, después, `user-agent:<ua>`. Sin ninguno, la cadena es la de siempre (el resto de las rutas no cambia). Agregar, quitar o cambiar uno de los dos invalida la firma (401).
 
 **No confundir con `client-ip.ts`.** `shared/http/client-ip.ts` resuelve la IP firmada `X-SP-Client-Ip/Ts/Sig` que manda el servidor de **SmartProp** (`apps/smartprop`: login y panel) para el rate limit; solo se usa en las superficies `auth`, `panel` y `admin`. `x-sp-client-ip` es **otro** mecanismo: lo manda el servidor del **sitio** de cada inmobiliaria, va dentro de la firma HMAC del sitio y solo lo lee la ingesta (la superficie `public` sigue limitando por `req.ip`). Los nombres se parecen a propósito del humano, no del código: no se comparten claves ni resolvers.
 

@@ -83,7 +83,7 @@ describe("validateSiteSignature · IP y user-agent del visitante dentro de la fi
       body: "",
     };
     expect(canonicalSiteString(base).split("\n")).toHaveLength(7);
-    expect(canonicalSiteString({ ...base, clientIp: "1.2.3.4" }).split("\n")).toHaveLength(9);
+    expect(canonicalSiteString({ ...base, clientIp: "1.2.3.4" }).split("\n")).toHaveLength(8);
     expect(canonicalSiteString({ ...base, clientIp: "1.2.3.4" })).not.toBe(
       canonicalSiteString({ ...base, userAgent: "1.2.3.4" }),
     );

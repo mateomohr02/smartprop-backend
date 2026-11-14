@@ -63,6 +63,12 @@ export const MODEL_REGISTRY = {
   ListingStatusHistory: { scope: "tenant-column", appPrivileges: ["SELECT", "INSERT"] },
   // Sitio publico (M4-02, migracion 017). Lectura del superadmin (D20); `app` solo SELECT hasta M9.
   TenantSite: { scope: "tenant-column", superadminRead: true, appPrivileges: ["SELECT"] },
+  // CRM (M5-02, migraciones 018 y 019). Datos personales: SIN acceso de superadmin ni de system, nunca (D20, SEC-11).
+  Contact: { scope: "tenant-column", appPrivileges: ["SELECT", "INSERT"] },
+  Consent: { scope: "tenant-column", appPrivileges: ["SELECT", "INSERT"] },
+  Lead: { scope: "tenant-column", appPrivileges: ["SELECT", "INSERT", "UPDATE"] },
+  LeadActivity: { scope: "tenant-column", appPrivileges: ["SELECT", "INSERT"] },
+  Visit: { scope: "tenant-column", appPrivileges: ["SELECT", "INSERT", "UPDATE"] },
   // Metricas (M6-02, migraciones 020 y 021). Sin acceso de superadmin ni de system (D20 no les da metricas
   // crudas). `MetricEvent` es append-only y particionada por dia UTC: sus particiones heredan los privilegios.
   MetricEvent: { scope: "tenant-column", appPrivileges: ["SELECT", "INSERT"] },

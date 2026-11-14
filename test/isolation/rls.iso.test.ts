@@ -199,8 +199,12 @@ describe("aislamiento · roles, RLS y privilegios (Postgres real, rol app)", () 
       expect(rlsTables.filter((table) => !isPartition(table))).toEqual(
         [
           "AuditLog",
+          "Consent",
+          "Contact",
           "ErrorLog",
           "Invitation",
+          "Lead",
+          "LeadActivity",
           "Listing",
           "ListingStatusHistory",
           "ListingTranslation",
@@ -217,6 +221,7 @@ describe("aislamiento · roles, RLS y privilegios (Postgres real, rol app)", () 
           "Tenant",
           "TenantSite",
           "User",
+          "Visit",
         ].sort(),
       );
     });

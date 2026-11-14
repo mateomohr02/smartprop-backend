@@ -19,13 +19,14 @@ export const METRICS_CASES: Record<string, RouteCase> = {
       events: [{ type: "page_view", pageType: "home", locale: "es" }],
       context: { userAgent: VISITOR.userAgent, country: "AR", region: "S" },
     },
-    visitor: { clientIp: VISITOR.clientIp },
+    clientIp: VISITOR.clientIp,
     ownStatus: [204],
   },
   "POST /api/v1/public/searches": {
     kind: "public",
     body: { locale: "es", operation: "sale", resultCount: 0 },
-    visitor: VISITOR,
+    clientIp: VISITOR.clientIp,
+    userAgent: VISITOR.userAgent,
     ownStatus: [204],
   },
 };

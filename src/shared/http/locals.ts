@@ -23,6 +23,11 @@ export interface SessionLocals {
 export interface SiteLocals {
   tenantId: string;
   tenantStatus: string;
+  /**
+   * IP del visitante que el sitio manda dentro de la firma (`x-sp-client-ip`). Solo en memoria: sirve de clave
+   * de rate limit; nunca se guarda ni se loguea. Ausente si el sitio no la manda.
+   */
+  clientIp?: string;
 }
 
 declare global {

@@ -1,4 +1,4 @@
-import type { Request } from "express";
+import type { Request, Response } from "express";
 import type { Sequelize } from "sequelize";
 import { createMetricIngestRepository } from "../../db/repositories/metric-ingest.repository.js";
 import type { Clock } from "../../shared/clock/index.js";
@@ -13,7 +13,7 @@ import {
   type MetricsConfig,
 } from "./metrics.config.js";
 import { createMetricsIngestService } from "./metrics.ingest.service.js";
-import { isValidClientIp, type DailySaltProvider } from "./metrics.visitor.js";
+import type { DailySaltProvider } from "./metrics.visitor.js";
 
 export interface MetricsModuleDeps {
   /** Conexion del rol `app` (las consultas corren en la transaccion de tenant que abre la cadena publica). */
@@ -31,19 +31,17 @@ const badSignedHeader = (header: string, message: string) =>
   validationError([{ field: header, message }]);
 
 /**
- * IP del visitante: header `x-sp-client-ip`, que va DENTRO de la firma HMAC del sitio (ya verificada por
- * `validateSiteSignature`). NO es el mecanismo de `shared/http/client-ip.ts` (`X-SP-Client-Ip/Ts/Sig`, la IP firmada
- * por el servidor de SmartProp para auth/panel/admin): son claves, firmas y superficies distintas. Aca la API solo
- * garantiza que el valor es el que el sitio firmo; que sea el del visitante real (y no uno que mande el navegador
- * en el body) es un criterio de aceptacion de `apps/site` (M6-04, ver README del modulo).
+ * IP del visitante: la que `validateSiteSignature` ya dejo en `res.locals.site.clientIp` (header `x-sp-client-ip`
+ * DENTRO de la firma HMAC; ya validada como IP, y una invalida es 401). Es el mismo manejo que usa el formulario de
+ * leads (M5-02). NO es el mecanismo de `shared/http/client-ip.ts` (`X-SP-Client-Ip/Ts/Sig`, la IP firmada por el
+ * servidor de SmartProp para auth/panel/admin): son claves, firmas y superficies distintas. Aca la API solo garantiza
+ * que el valor es el que el sitio firmo; que sea el del visitante real (y no uno que mande el navegador en el body) es
+ * un criterio de aceptacion de `apps/site` (M6-04, ver README del modulo). Falta -> 422, como en el formulario.
  */
-function clientIpOf(req: Request): string {
-  const value = req.headers[SITE_HEADERS.clientIp];
-  if (typeof value !== "string" || !isValidClientIp(value)) {
-    throw badSignedHeader(
-      SITE_HEADERS.clientIp,
-      "La IP del visitante es obligatoria y debe ser valida",
-    );
+function clientIpOf(res: Response): string {
+  const value = res.locals.site?.clientIp;
+  if (value === undefined) {
+    throw validationError([{ field: "clientIp", message: "Falta la IP del visitante firmada" }]);
   }
   return value;
 }
@@ -96,7 +94,7 @@ export function registerMetricsRoutes(registry: RouteRegistry, deps: MetricsModu
       handler: catchAsync(async (req, res) => {
         await service.ingestEvents({
           tenantId: requireTenantId(),
-          clientIp: clientIpOf(req),
+          clientIp: clientIpOf(res),
           body: req.body,
         });
         res.status(204).end();
@@ -108,7 +106,7 @@ export function registerMetricsRoutes(registry: RouteRegistry, deps: MetricsModu
       handler: catchAsync(async (req, res) => {
         await service.ingestSearch({
           tenantId: requireTenantId(),
-          clientIp: clientIpOf(req),
+          clientIp: clientIpOf(res),
           userAgent: userAgentOf(req),
           body: req.body,
         });

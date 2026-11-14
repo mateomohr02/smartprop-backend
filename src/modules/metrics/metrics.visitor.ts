@@ -1,5 +1,4 @@
 import { createHash, randomBytes } from "node:crypto";
-import { isIP } from "node:net";
 import { addDays, type DayKey } from "@smartprop/shared";
 import type { DailySaltRepository } from "../../db/repositories/daily-salt.repository.js";
 
@@ -62,9 +61,4 @@ export function visitorDayHash(input: VisitorHashInput): string {
   return createHash("sha256")
     .update([input.ip, input.userAgent, input.tenantId.toLowerCase(), input.salt].join("\u0000"))
     .digest("hex");
-}
-
-/** `true` si `value` es una IP (v4 o v6) bien formada. Se valida para no calcular el hash de basura. */
-export function isValidClientIp(value: string | undefined): value is string {
-  return typeof value === "string" && value.length <= 45 && isIP(value) !== 0;
 }

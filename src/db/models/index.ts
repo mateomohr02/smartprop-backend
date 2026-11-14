@@ -2,11 +2,15 @@ import type { Sequelize } from "sequelize";
 import { installTenantGuard } from "../tenant-guard.js";
 import { AmenityModel } from "./amenity.model.js";
 import { AuditLogModel } from "./audit-log.model.js";
+import { ConsentModel } from "./consent.model.js";
+import { ContactModel } from "./contact.model.js";
 import { CountryModel } from "./country.model.js";
 import { DailySaltModel } from "./daily-salt.model.js";
 import { DepartmentModel } from "./department.model.js";
 import { ErrorLogModel } from "./error-log.model.js";
 import { InvitationModel } from "./invitation.model.js";
+import { LeadActivityModel } from "./lead-activity.model.js";
+import { LeadModel } from "./lead.model.js";
 import { ListingModel } from "./listing.model.js";
 import { ListingStatusHistoryModel } from "./listing-status-history.model.js";
 import { ListingTranslationModel } from "./listing-translation.model.js";
@@ -29,15 +33,20 @@ import { SearchEventModel } from "./search-event.model.js";
 import { TenantModel } from "./tenant.model.js";
 import { TenantSiteModel } from "./tenant-site.model.js";
 import { UserModel } from "./user.model.js";
+import { VisitModel } from "./visit.model.js";
 
 export {
   AmenityModel,
   AuditLogModel,
+  ConsentModel,
+  ContactModel,
   CountryModel,
   DailySaltModel,
   DepartmentModel,
   ErrorLogModel,
   InvitationModel,
+  LeadActivityModel,
+  LeadModel,
   ListingModel,
   ListingStatusHistoryModel,
   ListingTranslationModel,
@@ -60,6 +69,7 @@ export {
   TenantModel,
   TenantSiteModel,
   UserModel,
+  VisitModel,
 };
 
 /** Registra todos los modelos en la instancia de Sequelize e instala el guard del ORM. */
@@ -84,6 +94,12 @@ export function initModels(sequelize: Sequelize) {
     ListingStatusHistoryModel,
     // Sitio publico (M4-02): configuracion publicada del sitio del tenant (solo lectura para `app`).
     TenantSiteModel,
+    // CRM (M5-02): datos personales de tenant, protegidos por el guard y por RLS.
+    ContactModel,
+    ConsentModel,
+    LeadModel,
+    LeadActivityModel,
+    VisitModel,
     // Metricas (M6-02): eventos crudos, rechazos y busquedas; modelos de tenant con guard y RLS.
     MetricEventModel,
     MetricRejectionModel,

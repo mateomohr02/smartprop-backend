@@ -1,7 +1,7 @@
 import type { DayKey } from "@smartprop/shared";
 import { describe, expect, it } from "vitest";
 import type { DailySaltRepository } from "../../db/repositories/daily-salt.repository.js";
-import { DbDailySaltProvider, isValidClientIp, visitorDayHash } from "./metrics.visitor.js";
+import { DbDailySaltProvider, visitorDayHash } from "./metrics.visitor.js";
 
 const TENANT = "11111111-1111-4111-8111-111111111111";
 
@@ -58,14 +58,6 @@ describe("hash diario del visitante", () => {
     expect(visitorDayHash({ ip: "1.1.1.1", userAgent: "ab", tenantId: TENANT, salt })).not.toBe(
       visitorDayHash({ ip: "1.1.1.1a", userAgent: "b", tenantId: TENANT, salt }),
     );
-  });
-
-  it("valida la IP del visitante (v4 y v6) y rechaza basura", () => {
-    expect(isValidClientIp("203.0.113.7")).toBe(true);
-    expect(isValidClientIp("2001:db8::1")).toBe(true);
-    for (const bad of ["", "no-es-ip", "999.1.1.1", "1.1.1.1, 2.2.2.2", "1.1.1.1\n", undefined]) {
-      expect(isValidClientIp(bad), String(bad)).toBe(false);
-    }
   });
 });
 

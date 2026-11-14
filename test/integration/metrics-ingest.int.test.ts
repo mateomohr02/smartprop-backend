@@ -374,11 +374,13 @@ describe("ingesta de metricas (M6-02)", () => {
       expect(await events("a")).toHaveLength(0);
     });
 
-    it("sin la IP del visitante o con una IP invalida -> 422 (el sitio armo mal el pedido) y nada se guarda", async () => {
-      for (const clientIp of [null, "no-es-ip", "1.1.1.1, 2.2.2.2"]) {
+    it("sin la IP del visitante -> 422 (el sitio armo mal el pedido); con una IP invalida la firma la rechaza (401); nada se guarda", async () => {
+      const missing = await w.postEvents([pageView()], { clientIp: null });
+      expect(missing.status).toBe(422);
+      expect(ApiErrorResponseSchema.safeParse(missing.body).success).toBe(true);
+      for (const clientIp of ["no-es-ip", "1.1.1.1, 2.2.2.2"]) {
         const res = await w.postEvents([pageView()], { clientIp });
-        expect(res.status, String(clientIp)).toBe(422);
-        expect(ApiErrorResponseSchema.safeParse(res.body).success).toBe(true);
+        expect(res.status, String(clientIp)).toBe(401);
       }
       expect(await events()).toHaveLength(0);
       expect(await rejections()).toEqual([]);
@@ -478,7 +480,7 @@ describe("ingesta de metricas (M6-02)", () => {
       await w.postEvents([pageView({ pageType: "contact" })], { userAgent: BOT_UA });
       await w.postEvents([pageView({ signals: { referrerHost: "semalt.com" } })]);
       await w.post(SEARCHES, { locale: "es", resultCount: 3 }, { userAgent: HUMAN_UA });
-      await w.postEvents([pageView()], { clientIp: "no-es-ip" }); // 422
+      await w.postEvents([pageView()], { clientIp: "no-es-ip" }); // 401
       expect(await events()).not.toHaveLength(0);
 
       const { rows: tables } = await w.h.migrator.query<{ table_name: string }>(
