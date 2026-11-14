@@ -2,7 +2,7 @@ import { TenantSiteSchema } from "@smartprop/shared";
 import type { Sequelize } from "sequelize";
 import { describe, expect, it } from "vitest";
 import { defaultSiteConfig } from "./data/default-site-config.js";
-import { SeedSiteError, seedTenantSite } from "./seed-site.js";
+import { SeedSiteError, assertSeedAllowed, seedTenantSite } from "./seed-site.js";
 
 /** Estas pruebas no tocan la base: la config y el dominio se validan ANTES de abrir la transaccion. */
 const NO_DB = {
@@ -22,6 +22,18 @@ describe("config de sitio de desarrollo y pruebas", () => {
 
   it("el idioma principal puede ser otro", () => {
     expect(defaultSiteConfig({ locales: ["pt", "es"] }).locales.default).toBe("pt");
+  });
+});
+
+describe("assertSeedAllowed: no corre en produccion sin un flag explicito", () => {
+  it("rechaza NODE_ENV=production salvo allowProduction", () => {
+    expect(() => assertSeedAllowed({ nodeEnv: "production", allowProduction: false })).toThrow(
+      /--allow-production/,
+    );
+    expect(() => assertSeedAllowed({ nodeEnv: "production", allowProduction: true })).not.toThrow();
+    for (const nodeEnv of ["development", "test", undefined]) {
+      expect(() => assertSeedAllowed({ nodeEnv, allowProduction: false })).not.toThrow();
+    }
   });
 });
 

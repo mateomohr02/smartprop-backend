@@ -9,6 +9,7 @@ import {
 } from "./env.js";
 
 const dbUrl = "postgresql://usuario:clave@localhost:5434/smartprop_test";
+const locationSecret = "loc".repeat(12);
 const valid = { NODE_ENV: "development", PORT: "3001", DATABASE_URL: dbUrl };
 /** Valores de prueba armados en runtime (no son secretos reales). */
 const serverSecret = "ss".repeat(20);
@@ -76,7 +77,9 @@ describe("loadEnv", () => {
       INVENTORY_WRITE_RATE_LIMIT_TENANT_PER_MINUTE: 600,
       INVENTORY_WRITE_RATE_LIMIT_USER_PER_MINUTE: 120,
       PUBLIC_RATE_LIMIT_IP_PER_MINUTE: 12_000,
-      PUBLIC_RATE_LIMIT_TENANT_PER_MINUTE: 6_000,
+      PUBLIC_RATE_LIMIT_TENANT_PER_MINUTE: 1_200,
+      PUBLIC_HEAVY_RATE_LIMIT_IP_PER_MINUTE: 3_000,
+      PUBLIC_HEAVY_RATE_LIMIT_TENANT_PER_MINUTE: 300,
       MEDIA_GLOBAL_RATE_LIMIT_PER_HOUR: 1500,
       MEDIA_VERIFY_CONCURRENCY: 4,
       MEDIA_VERIFY_BUDGET_MS: 3000,
@@ -90,6 +93,7 @@ describe("loadEnv", () => {
       NODE_ENV: "production",
       TRUST_PROXY_HOPS: "1",
       SMARTPROP_SERVER_SECRET: serverSecret,
+      PUBLIC_LOCATION_SECRET: locationSecret,
       RATE_LIMIT_HASH_SALT: "s".repeat(16),
       ...secretsOnly,
     };
@@ -292,6 +296,7 @@ describe("loadEnv", () => {
       JWT_ACCESS_SECRET: "j".repeat(32),
       DATA_ENCRYPTION_KEY: "clave",
       SMARTPROP_SERVER_SECRET: serverSecret,
+      PUBLIC_LOCATION_SECRET: locationSecret,
       ...cloudProd,
     };
     expect(() => loadEnv(prod)).toThrow(/TRUST_PROXY_HOPS.*obligatoria en produccion/);
@@ -311,6 +316,7 @@ describe("loadEnv", () => {
       NODE_ENV: "production",
       TRUST_PROXY_HOPS: "1",
       RATE_LIMIT_HASH_SALT: "x".repeat(16),
+      PUBLIC_LOCATION_SECRET: locationSecret,
       ...secretsOnly,
       ...cloudProd,
     };
@@ -332,6 +338,7 @@ describe("loadEnv", () => {
     const ok = loadEnv({
       ...prod,
       SMARTPROP_SERVER_SECRET: serverSecret,
+      PUBLIC_LOCATION_SECRET: locationSecret,
       SMARTPROP_SERVER_SECRET_PREVIOUS: "pp".repeat(20),
     });
     expect(requireSecurityEnv(ok).smartpropServerSecrets).toEqual([serverSecret, "pp".repeat(20)]);
@@ -347,6 +354,7 @@ describe("loadEnv", () => {
     const d = "d".repeat(32);
     const e = "e".repeat(32);
     const f = "f".repeat(32);
+    const g = "g".repeat(32);
     const salt = "s".repeat(16);
     const distinct = {
       ...valid,
@@ -357,6 +365,7 @@ describe("loadEnv", () => {
       RATE_LIMIT_HASH_SALT: salt,
       SMARTPROP_SERVER_SECRET: e,
       SMARTPROP_SERVER_SECRET_PREVIOUS: f,
+      PUBLIC_LOCATION_SECRET: g,
     };
     expect(() => loadEnv(distinct)).not.toThrow();
     // [valores que se pisan, variable que aparece primero en el error, variable repetida]
@@ -370,6 +379,7 @@ describe("loadEnv", () => {
         "SMARTPROP_SERVER_SECRET_PREVIOUS",
       ],
       [{ SMARTPROP_SERVER_SECRET: d }, "DATA_ENCRYPTION_KEY_PREVIOUS", "SMARTPROP_SERVER_SECRET"],
+      [{ PUBLIC_LOCATION_SECRET: c }, "DATA_ENCRYPTION_KEY", "PUBLIC_LOCATION_SECRET"],
     ];
     for (const [override, first, second] of clashes) {
       const pattern = new RegExp(`${first} = ${second}`);
@@ -382,12 +392,32 @@ describe("loadEnv", () => {
           attempt();
         } catch (error) {
           const message = (error as Error).message;
-          for (const secret of [a, b, c, d, e, f, salt]) {
+          for (const secret of [a, b, c, d, e, f, g, salt]) {
             expect(message).not.toContain(secret);
           }
         }
       }
     }
+  });
+
+  it("PUBLIC_LOCATION_SECRET: >= 32 bytes, obligatoria en produccion; fuera de produccion falta = efimera", () => {
+    const prod = {
+      ...valid,
+      NODE_ENV: "production",
+      TRUST_PROXY_HOPS: "1",
+      RATE_LIMIT_HASH_SALT: "x".repeat(16),
+      SMARTPROP_SERVER_SECRET: serverSecret,
+      ...secretsOnly,
+      ...cloudProd,
+    };
+    expect(() => loadEnv(prod)).toThrow(/PUBLIC_LOCATION_SECRET.*obligatoria en produccion/);
+    expect(() => loadEnv({ ...prod, PUBLIC_LOCATION_SECRET: "corta" })).toThrow(
+      /PUBLIC_LOCATION_SECRET.*32 bytes/,
+    );
+    const ok = loadEnv({ ...prod, PUBLIC_LOCATION_SECRET: locationSecret });
+    expect(requireSecurityEnv(ok).publicLocationSecret).toBe(locationSecret);
+    const dev = requireSecurityEnv(loadEnv({ ...valid, ...secretsOnly, MEDIA_STORAGE: "fake" }));
+    expect(Buffer.byteLength(dev.publicLocationSecret)).toBeGreaterThanOrEqual(32);
   });
 
   it("PASSWORD_HASH_MAX_QUEUE: por defecto 64, validado", () => {
@@ -446,6 +476,7 @@ describe("loadEnv", () => {
       RATE_LIMIT_HASH_SALT: "sal-de-prueba-0123456789",
       TRUST_PROXY_HOPS: "1",
       SMARTPROP_SERVER_SECRET: serverSecret,
+      PUBLIC_LOCATION_SECRET: locationSecret,
     };
     expect(() => loadEnv({ ...valid, JWT_ACCESS_SECRET: "corto" })).toThrow(/JWT_ACCESS_SECRET/);
     expect(() => loadEnv({ ...valid, JWT_ACCESS_TTL_SECONDS: "901" })).toThrow(
@@ -487,6 +518,7 @@ describe("loadEnv", () => {
           NODE_ENV: nodeEnv,
           TRUST_PROXY_HOPS: "1",
           SMARTPROP_SERVER_SECRET: serverSecret,
+          PUBLIC_LOCATION_SECRET: locationSecret,
           RATE_LIMIT_HASH_SALT: "x".repeat(16),
           JWT_ACCESS_SECRET: nodeEnv === "production" ? "j".repeat(32) : undefined,
           DATA_ENCRYPTION_KEY: nodeEnv === "production" ? "clave" : undefined,
@@ -562,7 +594,7 @@ describe("loadEnv", () => {
       DATA_ENCRYPTION_KEY: "clave-actual",
       MEDIA_STORAGE: "fake",
     });
-    expect(requireSecurityEnv(env)).toEqual({
+    expect(requireSecurityEnv(env)).toMatchObject({
       jwtAccessSecrets: ["a".repeat(32), "b".repeat(32)],
       encryptionKeys: ["clave-actual"],
       smartpropServerSecrets: [],
@@ -612,6 +644,7 @@ describe("loadEnv", () => {
         NODE_ENV: "production",
         TRUST_PROXY_HOPS: "1",
         SMARTPROP_SERVER_SECRET: serverSecret,
+        PUBLIC_LOCATION_SECRET: locationSecret,
       }),
     ).toThrow(/RATE_LIMIT_HASH_SALT/);
     const prod = loadEnv({
@@ -619,6 +652,7 @@ describe("loadEnv", () => {
       NODE_ENV: "production",
       TRUST_PROXY_HOPS: "2",
       SMARTPROP_SERVER_SECRET: serverSecret,
+      PUBLIC_LOCATION_SECRET: locationSecret,
       RATE_LIMIT_HASH_SALT: "x".repeat(16),
       JWT_ACCESS_SECRET: "j".repeat(32),
       DATA_ENCRYPTION_KEY: "clave",
@@ -709,14 +743,19 @@ describe("loadBootstrapEnv", () => {
       ...valid,
       PUBLIC_RATE_LIMIT_IP_PER_MINUTE: "500",
       PUBLIC_RATE_LIMIT_TENANT_PER_MINUTE: "100",
+      PUBLIC_HEAVY_RATE_LIMIT_IP_PER_MINUTE: "50",
+      PUBLIC_HEAVY_RATE_LIMIT_TENANT_PER_MINUTE: "10",
     });
     expect(env).toMatchObject({
       PUBLIC_RATE_LIMIT_IP_PER_MINUTE: 500,
       PUBLIC_RATE_LIMIT_TENANT_PER_MINUTE: 100,
+      PUBLIC_HEAVY_RATE_LIMIT_IP_PER_MINUTE: 50,
+      PUBLIC_HEAVY_RATE_LIMIT_TENANT_PER_MINUTE: 10,
     });
     for (const bad of [
       { PUBLIC_RATE_LIMIT_IP_PER_MINUTE: "0" },
       { PUBLIC_RATE_LIMIT_TENANT_PER_MINUTE: "1.5" },
+      { PUBLIC_HEAVY_RATE_LIMIT_TENANT_PER_MINUTE: "0" },
     ]) {
       expect(() => loadEnv({ ...valid, ...bad })).toThrow(Object.keys(bad)[0]!);
     }

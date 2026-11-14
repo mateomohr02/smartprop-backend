@@ -78,6 +78,15 @@ const EnvSchema = z.object({
    * JWT, de la clave de cifrado y de la sal del rate limit. Obligatoria en produccion.
    */
   SMARTPROP_SERVER_SECRET: z.string().min(32, "debe tener al menos 32 caracteres").optional(),
+  /**
+   * Secreto del centro aproximado de la ubicacion publica (M4-02): fija la fase de la grilla a la que se ajustan
+   * los inmuebles con `showExactLocation = false`. >= 32 bytes, distinto de los demas secretos, obligatorio
+   * en produccion. Rotarlo SOLO ante un compromiso: mueve el circulo de todos los inmuebles del sitio.
+   */
+  PUBLIC_LOCATION_SECRET: z
+    .string()
+    .refine((value) => Buffer.byteLength(value, "utf8") >= 32, "debe tener al menos 32 bytes")
+    .optional(),
   /** Clave anterior: solo verifica durante una rotacion. */
   SMARTPROP_SERVER_SECRET_PREVIOUS: z
     .string()
@@ -140,7 +149,10 @@ const EnvSchema = z.object({
    * generoso: los servidores de Vercel comparten IPs de salida entre sitios) y por tenant (despues de la firma).
    */
   PUBLIC_RATE_LIMIT_IP_PER_MINUTE: z.coerce.number().int().min(1).default(12_000),
-  PUBLIC_RATE_LIMIT_TENANT_PER_MINUTE: z.coerce.number().int().min(1).default(6_000),
+  PUBLIC_RATE_LIMIT_TENANT_PER_MINUTE: z.coerce.number().int().min(1).default(1_200),
+  /** Presupuesto APARTE y mas estricto de las rutas costosas: listado, mapa y sitemap. */
+  PUBLIC_HEAVY_RATE_LIMIT_IP_PER_MINUTE: z.coerce.number().int().min(1).default(3_000),
+  PUBLIC_HEAVY_RATE_LIMIT_TENANT_PER_MINUTE: z.coerce.number().int().min(1).default(300),
   /** Registros por hora de TODA la API contra la Admin API de Cloudinary (cuota de la cuenta). */
   MEDIA_GLOBAL_RATE_LIMIT_PER_HOUR: z.coerce.number().int().min(1).default(1500),
   /** Verificaciones simultaneas contra Cloudinary por proceso (retienen una conexion del pool; sin cola). */
@@ -194,6 +206,7 @@ function assertDistinctSecrets(env: Env): void {
     ["RATE_LIMIT_HASH_SALT", env.RATE_LIMIT_HASH_SALT],
     ["SMARTPROP_SERVER_SECRET", env.SMARTPROP_SERVER_SECRET],
     ["SMARTPROP_SERVER_SECRET_PREVIOUS", env.SMARTPROP_SERVER_SECRET_PREVIOUS],
+    ["PUBLIC_LOCATION_SECRET", env.PUBLIC_LOCATION_SECRET],
     ["CLOUDINARY_API_SECRET", env.CLOUDINARY_API_SECRET],
   ];
   const seen = new Map<string, string>();
@@ -234,6 +247,11 @@ export function loadEnv(source: Record<string, string | undefined> = process.env
   if (env.NODE_ENV === "production" && !env.SMARTPROP_SERVER_SECRET) {
     throw new EnvError(
       "Configuracion de entorno invalida: SMARTPROP_SERVER_SECRET: es obligatoria en produccion",
+    );
+  }
+  if (env.NODE_ENV === "production" && !env.PUBLIC_LOCATION_SECRET) {
+    throw new EnvError(
+      "Configuracion de entorno invalida: PUBLIC_LOCATION_SECRET: es obligatoria en produccion",
     );
   }
   assertDistinctSecrets(env);
@@ -303,6 +321,11 @@ export interface SecurityEnv {
   encryptionKeys: string[];
   /** Claves que verifican la IP firmada del servidor de SmartProp (vigente primero). Vacio = no se acepta. */
   smartpropServerSecrets: string[];
+  /**
+   * Secreto de la ubicacion aproximada. Fuera de produccion, si falta, es uno aleatorio de este proceso (los
+   * circulos cambian al reiniciar); en produccion `loadEnv` lo exige.
+   */
+  publicLocationSecret: string;
   /**
    * Cuenta de Cloudinary. `undefined` solo fuera de produccion (`loadEnv` la exige alli): la API usa
    * entonces el almacen de medios falso en memoria.
@@ -401,6 +424,7 @@ export function requireSecurityEnv(env: Env): SecurityEnv {
       env.SMARTPROP_SERVER_SECRET,
       env.SMARTPROP_SERVER_SECRET_PREVIOUS,
     ),
+    publicLocationSecret: env.PUBLIC_LOCATION_SECRET ?? randomBytes(32).toString("base64"),
     cloudinary,
   };
 }

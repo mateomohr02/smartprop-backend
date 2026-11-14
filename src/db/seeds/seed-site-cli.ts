@@ -2,11 +2,12 @@ import { readFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { EnvError, loadMigratorEnv } from "../../config/env.js";
 import { createSequelize } from "../sequelize.js";
-import { SeedSiteError, seedTenantSite } from "./seed-site.js";
+import { SeedSiteError, assertSeedAllowed, seedTenantSite } from "./seed-site.js";
 
 /**
  * CLI de la config del sitio de un tenant (M4-02, desarrollo). Uso:
  *   pnpm --filter @smartprop/api run db:seed:site -- --tenant <slug> [--domain <host>] [--config <archivo.json>]
+ * Con NODE_ENV=production se niega salvo `--allow-production` (es para desarrollo y pruebas).
  * Usa MIGRATOR_DATABASE_URL (rol `migrator`), nunca la URL de la aplicacion. Idempotente.
  */
 async function main(): Promise<void> {
@@ -15,7 +16,12 @@ async function main(): Promise<void> {
       tenant: { type: "string" },
       domain: { type: "string" },
       config: { type: "string" },
+      "allow-production": { type: "boolean", default: false },
     },
+  });
+  assertSeedAllowed({
+    nodeEnv: process.env.NODE_ENV,
+    allowProduction: values["allow-production"] === true,
   });
   if (!values.tenant) throw new SeedSiteError("Falta --tenant <slug>");
   const config: unknown = values.config

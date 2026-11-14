@@ -3,7 +3,10 @@ import { FEATURE_KEYS, type FeatureKey } from "@smartprop/shared";
 import type { Client } from "pg";
 import request from "supertest";
 import type { Express } from "express";
-import type { SiteFeatureSource } from "../src/modules/public-site/public-site.config.js";
+import type {
+  PublicSiteConfig,
+  SiteFeatureSource,
+} from "../src/modules/public-site/public-site.config.js";
 import { SITE_HEADERS, signSiteRequest } from "../src/shared/middlewares/index.js";
 import { startAuthHarness, type AuthHarness } from "./auth-harness.js";
 
@@ -111,7 +114,7 @@ export interface PublicSiteWorld {
 }
 
 export async function startPublicSiteWorld(
-  options: { rateLimit?: { ipPerMinute?: number; tenantPerMinute?: number } } = {},
+  options: { rateLimit?: Partial<PublicSiteConfig> } = {},
 ): Promise<PublicSiteWorld> {
   const h = await startAuthHarness();
   const { migrator, cipher, clock } = h;

@@ -12,11 +12,19 @@ export interface PublicSiteConfig {
   ipPerMinute: number;
   /** Capa por tenant, DESPUES de la firma: un sitio desbocado no agota la capacidad de los demas. */
   tenantPerMinute: number;
+  /**
+   * Presupuesto APARTE y mas estricto de las rutas costosas (listado con filtros y conteo, mapa y sitemap:
+   * recorren muchas filas). Mismo esquema: por IP antes de la firma y por tenant despues.
+   */
+  heavyIpPerMinute: number;
+  heavyTenantPerMinute: number;
 }
 
 export const DEFAULT_PUBLIC_SITE_CONFIG: PublicSiteConfig = {
   ipPerMinute: 12_000,
-  tenantPerMinute: 6_000,
+  tenantPerMinute: 1_200,
+  heavyIpPerMinute: 3_000,
+  heavyTenantPerMinute: 300,
 };
 
 export function resolvePublicSiteConfig(
@@ -25,8 +33,10 @@ export function resolvePublicSiteConfig(
   return { ...DEFAULT_PUBLIC_SITE_CONFIG, ...overrides };
 }
 
-/** Scope del contador por IP (compartido por todas las rutas publicas de lectura: un solo presupuesto). */
+/** Scope del contador por IP de las rutas livianas (sitio, detalle y ubicaciones: un solo presupuesto). */
 export const PUBLIC_SITE_IP_SCOPE = "public-site:ip";
+/** Scope del presupuesto aparte de las rutas costosas (listado, mapa y sitemap). */
+export const PUBLIC_SITE_HEAVY_IP_SCOPE = "public-site:heavy:ip";
 
 /**
  * Header de respuesta con los tags de cache de lo que se devolvio (separados por coma; `PUBLIC_RESOURCE_TAGS`

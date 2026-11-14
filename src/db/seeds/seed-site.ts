@@ -38,6 +38,21 @@ export class SeedSiteError extends Error {
   }
 }
 
+/**
+ * El script es para desarrollo y pruebas: pisa la config publicada de un tenant sin pasar por el editor (ni su
+ * auditoria ni sus versiones). Con `NODE_ENV=production` se niega, salvo un flag explicito de quien lo corre.
+ */
+export function assertSeedAllowed(options: {
+  nodeEnv: string | undefined;
+  allowProduction: boolean;
+}): void {
+  if (options.nodeEnv === "production" && !options.allowProduction) {
+    throw new SeedSiteError(
+      "db:seed:site no corre con NODE_ENV=production (pisa la config publicada sin pasar por el editor); si de verdad hace falta, agregue --allow-production",
+    );
+  }
+}
+
 export async function seedTenantSite(
   sequelize: Sequelize,
   options: SeedSiteOptions,

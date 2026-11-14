@@ -20,6 +20,7 @@ import { catchAsync } from "../../shared/utils/catchAsync.js";
 import { validateQuery } from "../catalog/catalog.http.js";
 import {
   CACHE_TAGS_HEADER,
+  PUBLIC_SITE_HEAVY_IP_SCOPE,
   PUBLIC_SITE_IP_SCOPE,
   denyAllSiteFeatures,
   resolvePublicSiteConfig,
@@ -31,7 +32,7 @@ import { createPublicSiteService } from "./public-site.service.js";
 export interface PublicSiteModuleDeps {
   /** Conexion del rol `app` (las consultas corren en la transaccion de tenant que abre la cadena publica). */
   sequelize: Sequelize;
-  /** Secreto de desplazamiento de la ubicacion aproximada (ver `deriveLocationKey`). */
+  /** Secreto de la grilla de la ubicacion aproximada (`PUBLIC_LOCATION_SECRET`). */
   locationKey: Buffer | string;
   /** Features del tenant (plan + add-ons). Por defecto falla cerrado hasta M8. */
   features?: SiteFeatureSource | undefined;
@@ -81,6 +82,18 @@ export function registerPublicSiteRoutes(
   };
   const tenantRateLimit = { limit: config.tenantPerMinute, windowMs: MINUTE_MS };
   const common = { surface: "public", method: "get", rateLimit, tenantRateLimit } as const;
+  // Listado, mapa y sitemap: presupuesto propio y mas estricto (el registro arma el contador por tenant
+  // con el scope de la capa por IP, asi que no comparten contador con las rutas livianas).
+  const heavy = {
+    surface: "public",
+    method: "get",
+    rateLimit: {
+      scope: PUBLIC_SITE_HEAVY_IP_SCOPE,
+      limit: config.heavyIpPerMinute,
+      windowMs: MINUTE_MS,
+    } satisfies RouteRateLimit,
+    tenantRateLimit: { limit: config.heavyTenantPerMinute, windowMs: MINUTE_MS },
+  } as const;
   const query = <T>(res: Response): T => res.locals.query as T;
 
   registry
@@ -94,7 +107,7 @@ export function registerPublicSiteRoutes(
       }),
     })
     .defineRoute({
-      ...common,
+      ...heavy,
       path: "/api/v1/public/listings",
       middlewares: [validateQuery(PublicListingsQuerySchema)],
       handler: catchAsync(async (_req, res) => {
@@ -104,7 +117,7 @@ export function registerPublicSiteRoutes(
       }),
     })
     .defineRoute({
-      ...common,
+      ...heavy,
       path: "/api/v1/public/listings/map",
       middlewares: [validateQuery(PublicMapQuerySchema)],
       handler: catchAsync(async (_req, res) => {
@@ -148,7 +161,7 @@ export function registerPublicSiteRoutes(
       }),
     })
     .defineRoute({
-      ...common,
+      ...heavy,
       path: "/api/v1/public/sitemap",
       handler: catchAsync(async (_req, res) => {
         const sitemap = await service.getSitemap();

@@ -100,7 +100,10 @@ function build(overrides: Partial<Fakes> = {}) {
       ),
   };
   const listings = {
-    activeLocalities: () => Promise.resolve([]),
+    activeLocalities: () => {
+      fake.calls.push("localities");
+      return Promise.resolve([]);
+    },
     findByUrl: (_locale: string, slug: string) => {
       fake.calls.push("findByUrl");
       return Promise.resolve(slug === "inexistente" ? null : { id: LISTING, status: fake.status });
@@ -266,16 +269,29 @@ describe("servicio publico: mapa, listado y ubicaciones", () => {
     expect((await inContext(() => few.service.listMap(query))).truncated).toBe(false);
   });
 
+  it("las localidades activas se consultan una sola vez por request (cache por transaccion)", async () => {
+    const { service, fake } = build();
+    await inContext(async () => {
+      await service.listListings({ page: 1, pageSize: 12, sort: "recent" });
+      await service.listMap(PublicMapQuerySchema.parse({}));
+      await service.listLocations({});
+    });
+    expect(fake.calls.filter((call) => call === "localities")).toHaveLength(1);
+    // Otro request (otra transaccion) vuelve a consultar: nada se comparte entre requests.
+    await inContext(() => service.listMap(PublicMapQuerySchema.parse({})));
+    expect(fake.calls.filter((call) => call === "localities")).toHaveLength(2);
+  });
+
   it("un idioma no habilitado no consulta la base: respuesta vacia", async () => {
     const { service, fake } = build();
     const map = await inContext(() =>
       service.listMap(PublicMapQuerySchema.parse({ locale: "en" })),
     );
     expect(map).toEqual({ points: [], truncated: false });
-    expect(fake.calls).toEqual([]);
+    expect(fake.calls.filter((call) => call !== "localities")).toEqual([]);
     const locations = await inContext(() => service.listLocations({ locale: "en" }));
     expect(locations).toEqual({ localities: [] });
-    expect(fake.calls).toEqual([]);
+    expect(fake.calls.filter((call) => call !== "localities")).toEqual([]);
   });
 
   it("sin config publicada o sin dominio, el sitio no existe (404); una config invalida es un error generico", async () => {

@@ -386,7 +386,7 @@ describe("modulo public-site: rutas publicas del sitio (M4-02)", () => {
   });
 
   describe("GET /public/listings/map", () => {
-    it("ubicacion aproximada: centro desplazado (no el punto real), radio 300, determinista y sin direccion", async () => {
+    it("ubicacion aproximada: centro de la celda (no el punto real), radio 300, determinista y sin direccion", async () => {
       await w.addListing("a", {
         translations: [es(slug("aprox"))],
         property: {
@@ -404,7 +404,7 @@ describe("modulo public-site: rutas publicas del sitio (M4-02)", () => {
       expect(point.geo.radiusMeters).toBe(300);
       const distance = distanceMeters(REAL, point.geo);
       expect(distance).toBeGreaterThan(0);
-      expect(distance).toBeLessThan(210);
+      expect(distance).toBeLessThanOrEqual(200);
       // Mismo centro en cada pedido: promediar pedidos no converge al punto real.
       expect(
         MapOf.parse(second.body).data.points.find((p) => p.slug === slug("aprox"))?.geo,
@@ -456,6 +456,25 @@ describe("modulo public-site: rutas publicas del sitio (M4-02)", () => {
       const sale = points.find((p) => p.slug === slug("venta"))!;
       const rent = points.find((p) => p.slug === slug("alquiler"))!;
       expect(sale.geo).toEqual(rent.geo);
+    });
+
+    it("co-ubicacion: inmuebles con las mismas coordenadas (unidades de un edificio) comparten el centro", async () => {
+      const units: string[] = [];
+      for (const n of ["u1", "u2", "u3"]) {
+        const { listingId } = await w.addListing("a", {
+          translations: [es(slug(n))],
+          property: { lat: REAL.lat, lng: REAL.lng, address: `Edificio Secreto, piso ${n}` },
+        });
+        units.push(listingId);
+      }
+      const res = await w.get(url("/listings/map")).expect(200);
+      const points = MapOf.parse(res.body).data.points.filter((p) => units.includes(p.id));
+      expect(points).toHaveLength(3);
+      expect(new Set(points.map((p) => JSON.stringify(p.geo))).size).toBe(1);
+      const geo = points[0]!.geo;
+      if (geo.precision !== "approximate") throw new Error("unreachable");
+      expect(distanceMeters(REAL, geo)).toBeLessThanOrEqual(200);
+      expect(JSON.stringify(res.body)).not.toContain("Edificio Secreto");
     });
 
     it("respeta los filtros y el precio oculto (sin monto, fuera de los filtros por precio)", async () => {
@@ -936,28 +955,56 @@ describe("modulo public-site: rutas publicas del sitio (M4-02)", () => {
     });
   });
 
-  describe("rate limit", () => {
-    it("por tenant (despues de la firma): el pedido que pasa el tope recibe 429 y no afecta a otro tenant", async () => {
+  describe("rate limit: presupuesto liviano y presupuesto aparte, mas estricto, de las rutas costosas", () => {
+    it("por tenant (liviano): sitio, detalle y ubicaciones; no consume el presupuesto de listado, mapa ni sitemap", async () => {
       const limited = await startPublicSiteWorld({ rateLimit: { tenantPerMinute: 2 } });
       try {
-        await limited.get(url("/sitemap")).expect(200);
-        await limited.get(url("/sitemap")).expect(200);
-        const res = await limited.get(url("/sitemap")).expect(429);
+        await limited.get(url("/site")).expect(200);
+        await limited.get(url("/locations")).expect(200);
+        const res = await limited.get(url("/site")).expect(429);
         expect(res.headers["retry-after"]).toBeDefined();
-        await limited.get(url("/sitemap"), { tenant: "b" }).expect(200);
+        // Las rutas costosas tienen su propio contador.
+        await limited.get(url("/listings")).expect(200);
+        await limited.get(url("/sitemap")).expect(200);
+        // Otro tenant no se ve afectado.
+        await limited.get(url("/site"), { tenant: "b" }).expect(200);
       } finally {
         await limited.close();
       }
     }, 240_000);
 
-    it("por IP (antes de la firma): frena incluso pedidos sin firma", async () => {
-      const limited = await startPublicSiteWorld({ rateLimit: { ipPerMinute: 2 } });
+    it("por tenant (costoso): listado, mapa y sitemap comparten un tope propio y no tocan el liviano", async () => {
+      const limited = await startPublicSiteWorld({ rateLimit: { heavyTenantPerMinute: 2 } });
       try {
-        const results: number[] = [];
-        for (let i = 0; i < 4; i += 1) {
-          results.push((await request(limited.app).get(url("/site"))).status);
-        }
-        expect(results).toEqual([401, 401, 429, 429]);
+        await limited.get(url("/listings")).expect(200);
+        await limited.get(url("/listings/map")).expect(200);
+        await limited.get(url("/sitemap")).expect(429);
+        await limited.get(url("/listings")).expect(429);
+        await limited.get(url("/site")).expect(200);
+        await limited.get(url("/listings/es/casa-con-pileta")).expect(200);
+        await limited.get(url("/listings"), { tenant: "b" }).expect(200);
+      } finally {
+        await limited.close();
+      }
+    }, 240_000);
+
+    it("por IP (antes de la firma): frena incluso pedidos sin firma, con presupuesto propio para las rutas costosas", async () => {
+      const limited = await startPublicSiteWorld({
+        rateLimit: { ipPerMinute: 2, heavyIpPerMinute: 3 },
+      });
+      try {
+        const status = async (path: string): Promise<number> =>
+          (await request(limited.app).get(url(path))).status;
+        expect([await status("/site"), await status("/site"), await status("/site")]).toEqual([
+          401, 401, 429,
+        ]);
+        // El presupuesto costoso es otro: sigue disponible aunque el liviano ya se agoto.
+        expect([
+          await status("/listings"),
+          await status("/listings/map"),
+          await status("/sitemap"),
+          await status("/listings"),
+        ]).toEqual([401, 401, 401, 429]);
       } finally {
         await limited.close();
       }

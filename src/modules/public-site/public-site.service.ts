@@ -33,7 +33,7 @@ import type {
 } from "../../db/repositories/public-listing.repository.js";
 import type { TenantSiteRepository } from "../../db/repositories/tenant-site.repository.js";
 import { notFound } from "../../shared/http/errors.js";
-import { requireTenantId } from "../../shared/tenancy/index.js";
+import { requireContext, requireTenantId } from "../../shared/tenancy/index.js";
 import { assignPublicLocalitySlugs } from "./locality-slugs.js";
 import { toCardDto, toDetailDto, toMapPointDto, type MapperContext } from "./public-site.mapper.js";
 import type { SiteFeatureSource } from "./public-site.config.js";
@@ -42,7 +42,7 @@ export interface PublicSiteServiceDeps {
   sites: TenantSiteRepository;
   listings: PublicListingRepository;
   features: SiteFeatureSource;
-  /** Secreto con que se desplazan las coordenadas de la ubicacion aproximada. */
+  /** Secreto de la grilla de la ubicacion aproximada (`PUBLIC_LOCATION_SECRET`). */
   locationKey: Buffer | string;
 }
 
@@ -116,12 +116,26 @@ export function createPublicSiteService(deps: PublicSiteServiceDeps) {
     };
   }
 
-  /** Nombre y slug PUBLICO (unico por tenant) de cada localidad con publicaciones activas. */
-  async function localityRefs(): Promise<{
+  interface LocalityRefs {
     refs: Map<string, PublicRef>;
     idBySlug: Map<string, string>;
     provinceNames: Map<string, string>;
-  }> {
+  }
+  /** Una consulta por request: se recuerda por la transaccion del contexto (cada request abre la suya). */
+  const localityCache = new WeakMap<object, Promise<LocalityRefs>>();
+
+  /** Nombre y slug PUBLICO (unico por tenant) de cada localidad con publicaciones activas. */
+  function localityRefs(): Promise<LocalityRefs> {
+    const key = requireContext().transaction;
+    let pending = localityCache.get(key);
+    if (!pending) {
+      pending = loadLocalityRefs();
+      localityCache.set(key, pending);
+    }
+    return pending;
+  }
+
+  async function loadLocalityRefs(): Promise<LocalityRefs> {
     const active = await listings.activeLocalities();
     const slugs = assignPublicLocalitySlugs(active);
     const refs = new Map<string, PublicRef>();
@@ -145,6 +159,7 @@ export function createPublicSiteService(deps: PublicSiteServiceDeps) {
     defaultLocale: site.locales.default,
     localities: refs,
     locationKey: deps.locationKey,
+    tenantId: requireTenantId(),
   });
 
   /** Filtro de la base a partir de la query validada; `null` si ya se sabe que no hay resultados. */

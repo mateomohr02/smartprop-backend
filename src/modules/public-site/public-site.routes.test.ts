@@ -32,10 +32,11 @@ describe("rutas publicas del sitio: registro (L01)", () => {
     }
   });
 
-  it("los limites por defecto dejan holgura a un sitio con trafico real", () => {
-    expect(DEFAULT_PUBLIC_SITE_CONFIG.ipPerMinute).toBeGreaterThanOrEqual(
-      DEFAULT_PUBLIC_SITE_CONFIG.tenantPerMinute,
-    );
-    expect(DEFAULT_PUBLIC_SITE_CONFIG.tenantPerMinute).toBeGreaterThanOrEqual(1_200);
+  it("limites por defecto: tenant 600-1200/min y un presupuesto aparte, mas estricto, para las rutas costosas", () => {
+    const c = DEFAULT_PUBLIC_SITE_CONFIG;
+    expect(c.tenantPerMinute).toBeGreaterThanOrEqual(600);
+    expect(c.tenantPerMinute).toBeLessThanOrEqual(1_200);
+    expect(c.heavyTenantPerMinute).toBeLessThan(c.tenantPerMinute);
+    expect(c.heavyIpPerMinute).toBeLessThan(c.ipPerMinute);
   });
 });

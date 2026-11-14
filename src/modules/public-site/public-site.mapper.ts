@@ -21,7 +21,7 @@ import type {
   PublicMapRow,
   PublicMediaRow,
 } from "../../db/repositories/public-listing.repository.js";
-import { displaceLocation } from "./location-privacy.js";
+import { approximateCenter } from "./location-privacy.js";
 
 /**
  * Filas de la base -> DTOs publicos de `@smartprop/shared`. Todo DTO se valida con su schema al salir: las
@@ -35,8 +35,10 @@ export interface MapperContext {
   defaultLocale: Locale;
   /** `localityId` -> `{ name, slug publico }` (ver `assignPublicLocalitySlugs`). */
   localities: ReadonlyMap<string, PublicRef>;
-  /** Secreto con que se desplazan las coordenadas de las publicaciones de ubicacion aproximada. */
+  /** Secreto de la grilla con la que se ajusta la ubicacion aproximada. */
   locationKey: Buffer | string;
+  /** Tenant del contexto: la grilla de la ubicacion aproximada es propia de cada tenant. */
+  tenantId: string;
 }
 
 export function toPublicPrice(amount: number | null, currency: PriceCurrency | null): PublicPrice {
@@ -86,13 +88,13 @@ export function toCardDto(row: PublicCardRow, ctx: MapperContext): PublicListing
   });
 }
 
-/** Geo del mapa: exacto, o el centro desplazado con su radio (nunca el punto real). */
+/** Geo del mapa: exacto, o el centro de la celda con su radio (nunca el punto real). */
 function toPublicGeo(
-  point: { propertyId: string; lat: number; lng: number; showExactLocation: boolean },
+  point: { lat: number; lng: number; showExactLocation: boolean },
   ctx: MapperContext,
 ): PublicGeo {
   if (point.showExactLocation) return { precision: "exact", lat: point.lat, lng: point.lng };
-  const center = displaceLocation(ctx.locationKey, point.propertyId, {
+  const center = approximateCenter(ctx.locationKey, ctx.tenantId, {
     lat: point.lat,
     lng: point.lng,
   });
@@ -131,7 +133,7 @@ function toPublicLocation(row: PublicDetailRow, ctx: MapperContext): PublicLocat
     precision: "approximate",
     ...refs,
     geo: hasPoint
-      ? displaceLocation(ctx.locationKey, row.propertyId, { lat: row.lat!, lng: row.lng! })
+      ? approximateCenter(ctx.locationKey, ctx.tenantId, { lat: row.lat!, lng: row.lng! })
       : null,
     radiusMeters: APPROXIMATE_RADIUS_METERS,
   };
