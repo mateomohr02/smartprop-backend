@@ -36,6 +36,11 @@ function main(): void {
       "PUBLIC_LOCATION_SECRET sin configurar: se usa uno efimero de este proceso (solo desarrollo)",
     );
   }
+  if (!env.METRICS_VISITOR_SALT_SECRET) {
+    logger.warn(
+      "METRICS_VISITOR_SALT_SECRET sin configurar: se usa uno efimero de este proceso (solo desarrollo)",
+    );
+  }
   if (!secrets.cloudinary) {
     logger.warn(
       "Cloudinary sin configurar: se usa el almacen de medios falso en memoria (solo desarrollo)",
@@ -138,6 +143,15 @@ function main(): void {
           heavyTenantPerMinute: env.PUBLIC_HEAVY_RATE_LIMIT_TENANT_PER_MINUTE,
         },
         // TODO(M8): sin `Subscription`/`TenantFeature` el sitio se sirve sin features (falla cerrado).
+      },
+      metrics: {
+        visitorSaltSecret: secrets.metricsVisitorSaltSecret,
+        config: {
+          ipPerMinute: env.METRICS_RATE_LIMIT_IP_PER_MINUTE,
+          tenantPerMinute: env.METRICS_RATE_LIMIT_TENANT_PER_MINUTE,
+          visitorMaxEventsPerMinute: env.METRICS_VISITOR_MAX_EVENTS_PER_MINUTE,
+          duplicateWindowMs: env.METRICS_DUPLICATE_WINDOW_MS,
+        },
       },
       invitationTtlDays: env.INVITATION_TTL_DAYS,
       siteSignatureToleranceSeconds: env.SITE_SIGNATURE_TOLERANCE_SECONDS,

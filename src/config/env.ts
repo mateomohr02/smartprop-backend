@@ -87,6 +87,16 @@ const EnvSchema = z.object({
     .string()
     .refine((value) => Buffer.byteLength(value, "utf8") >= 32, "debe tener al menos 32 bytes")
     .optional(),
+  /**
+   * Secreto de la sal diaria del hash del visitante (M6-02, D3): `sal(dia) = HMAC(secreto, dia)`. >= 32 bytes,
+   * distinto de los demas secretos, obligatorio en produccion (todas las replicas deben compartirlo para
+   * calcular el mismo hash). Fuera de produccion, si falta, es efimero por proceso. Rotarlo corta la
+   * continuidad de los visitantes unicos de ESE dia (no afecta a los resumenes ya calculados).
+   */
+  METRICS_VISITOR_SALT_SECRET: z
+    .string()
+    .refine((value) => Buffer.byteLength(value, "utf8") >= 32, "debe tener al menos 32 bytes")
+    .optional(),
   /** Clave anterior: solo verifica durante una rotacion. */
   SMARTPROP_SERVER_SECRET_PREVIOUS: z
     .string()
@@ -153,6 +163,13 @@ const EnvSchema = z.object({
   /** Presupuesto APARTE y mas estricto de las rutas costosas: listado, mapa y sitemap. */
   PUBLIC_HEAVY_RATE_LIMIT_IP_PER_MINUTE: z.coerce.number().int().min(1).default(3_000),
   PUBLIC_HEAVY_RATE_LIMIT_TENANT_PER_MINUTE: z.coerce.number().int().min(1).default(300),
+  /** Ingesta de metricas (M6-02): pedidos por minuto por IP (antes de la firma) y por tenant (despues). */
+  METRICS_RATE_LIMIT_IP_PER_MINUTE: z.coerce.number().int().min(1).default(30_000),
+  METRICS_RATE_LIMIT_TENANT_PER_MINUTE: z.coerce.number().int().min(1).default(3_000),
+  /** Capa 4 de D3: eventos por minuto de un mismo visitante a partir de los cuales se descartan (a calibrar). */
+  METRICS_VISITOR_MAX_EVENTS_PER_MINUTE: z.coerce.number().int().min(1).default(60),
+  /** Ventana (ms) de deduplicacion: mismo visitante + tipo + entidad = un evento. */
+  METRICS_DUPLICATE_WINDOW_MS: z.coerce.number().int().min(1000).max(60_000).default(10_000),
   /** Registros por hora de TODA la API contra la Admin API de Cloudinary (cuota de la cuenta). */
   MEDIA_GLOBAL_RATE_LIMIT_PER_HOUR: z.coerce.number().int().min(1).default(1500),
   /** Verificaciones simultaneas contra Cloudinary por proceso (retienen una conexion del pool; sin cola). */
@@ -207,6 +224,7 @@ function assertDistinctSecrets(env: Env): void {
     ["SMARTPROP_SERVER_SECRET", env.SMARTPROP_SERVER_SECRET],
     ["SMARTPROP_SERVER_SECRET_PREVIOUS", env.SMARTPROP_SERVER_SECRET_PREVIOUS],
     ["PUBLIC_LOCATION_SECRET", env.PUBLIC_LOCATION_SECRET],
+    ["METRICS_VISITOR_SALT_SECRET", env.METRICS_VISITOR_SALT_SECRET],
     ["CLOUDINARY_API_SECRET", env.CLOUDINARY_API_SECRET],
   ];
   const seen = new Map<string, string>();
@@ -326,6 +344,8 @@ export interface SecurityEnv {
    * circulos cambian al reiniciar); en produccion `loadEnv` lo exige.
    */
   publicLocationSecret: string;
+  /** Secreto de la sal diaria del visitante (M6-02). Fuera de produccion, si falta, es efimero por proceso. */
+  metricsVisitorSaltSecret: string;
   /**
    * Cuenta de Cloudinary. `undefined` solo fuera de produccion (`loadEnv` la exige alli): la API usa
    * entonces el almacen de medios falso en memoria.
@@ -415,6 +435,13 @@ export function requireSecurityEnv(env: Env): SecurityEnv {
       );
     }
   }
+  // Sal diaria del visitante (M6-02): en produccion todas las replicas deben compartir el mismo secreto; uno
+  // efimero por proceso rompe la deduplicacion y los visitantes unicos. Se exige al arrancar la API.
+  if (env.NODE_ENV === "production" && !env.METRICS_VISITOR_SALT_SECRET) {
+    throw new EnvError(
+      "Configuracion de entorno invalida: METRICS_VISITOR_SALT_SECRET: es obligatoria en produccion",
+    );
+  }
   const secrets = (current: string | undefined, previous: string | undefined): string[] =>
     [current, previous].filter((value): value is string => !!value);
   return {
@@ -425,6 +452,7 @@ export function requireSecurityEnv(env: Env): SecurityEnv {
       env.SMARTPROP_SERVER_SECRET_PREVIOUS,
     ),
     publicLocationSecret: env.PUBLIC_LOCATION_SECRET ?? randomBytes(32).toString("base64"),
+    metricsVisitorSaltSecret: env.METRICS_VISITOR_SALT_SECRET ?? randomBytes(32).toString("base64"),
     cloudinary,
   };
 }
@@ -459,6 +487,13 @@ const WorkerEnvSchema = z
     /** Barrido de huerfanos de Cloudinary: cada cuanto corre (ms) y antiguedad minima de un archivo para borrarlo (horas). */
     WORKER_MEDIA_SWEEP_INTERVAL_MS: PositiveInt(86_400_000),
     MEDIA_ORPHAN_GRACE_HOURS: PositiveInt(24),
+    /**
+     * Particiones diarias de `MetricEvent` (M6-02): cada cuanto el worker asegura las particiones de los proximos
+     * dias (ms) y conexion con permiso de DDL que usa SOLO ese job (el rol `app` no puede crear tablas). Hasta que
+     * una decision defina un rol propio para esto, es la URL del rol dueño. Sin ella el cron no se programa.
+     */
+    WORKER_METRICS_PARTITIONS_INTERVAL_MS: PositiveInt(21_600_000),
+    PARTITION_ADMIN_DATABASE_URL: PostgresUrl.optional(),
     /** Cuenta de Cloudinary (las mismas variables de la API). Sin ellas el barrido de huerfanos no se programa. */
     CLOUDINARY_CLOUD_NAME: z.string().min(1).optional(),
     CLOUDINARY_API_KEY: z.string().min(1).optional(),

@@ -71,6 +71,12 @@ function single(value: string | string[] | undefined): string | undefined {
   return typeof value === "string" && !value.includes(",") ? value : undefined;
 }
 
+/** Header opcional que va dentro de la firma: ausente = `undefined`; repetido = `null` (invalido). */
+function optionalSigned(value: string | string[] | undefined): string | null | undefined {
+  if (value === undefined) return undefined;
+  return typeof value === "string" ? value : null;
+}
+
 /**
  * `validateSiteSignature` (L01, ruta publica). HMAC por tenant + timestamp + nonce sobre
  * metodo+ruta+timestamp+nonce+tenantId+hash del cuerpo. Orden:
@@ -106,6 +112,13 @@ export function validateSiteSignature(options: ValidateSiteSignatureOptions): Re
       return;
     }
 
+    const clientIp = optionalSigned(req.headers[SITE_HEADERS.clientIp]);
+    const userAgent = optionalSigned(req.headers[SITE_HEADERS.userAgent]);
+    if (clientIp === null || userAgent === null) {
+      next(unauthorized());
+      return;
+    }
+
     const timestamp = Number(timestampText);
     const nowSeconds = clock.now().getTime() / 1000;
     if (Math.abs(nowSeconds - timestamp) > toleranceSeconds) {
@@ -134,6 +147,8 @@ export function validateSiteSignature(options: ValidateSiteSignatureOptions): Re
       nonce,
       tenantId: declaredTenant,
       body: getRawBody(req),
+      clientIp,
+      userAgent,
     };
     const expected = Buffer.from(signSiteRequest(key, input), "hex");
     const given = Buffer.from(signature, "hex");

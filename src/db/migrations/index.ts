@@ -15,6 +15,8 @@ import { migration as m014 } from "./014-catalog-alias-names.js";
 import { migration as m015 } from "./015-inventory.js";
 import { migration as m016 } from "./016-property-media-unique.js";
 import { migration as m017 } from "./017-tenant-site.js";
+import { migration as m020 } from "./020-metric-event.js";
+import { migration as m021 } from "./021-metric-rejection-and-search-event.js";
 
 /** Registro explicito y ordenado: funciona igual con `tsx` y con `dist/` (sin globs de archivos). */
 export const MIGRATIONS: readonly Migration[] = [
@@ -34,4 +36,6 @@ export const MIGRATIONS: readonly Migration[] = [
   m015,
   m016,
   m017,
+  m020,
+  m021,
 ];

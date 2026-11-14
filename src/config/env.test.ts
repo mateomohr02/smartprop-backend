@@ -80,6 +80,10 @@ describe("loadEnv", () => {
       PUBLIC_RATE_LIMIT_TENANT_PER_MINUTE: 1_200,
       PUBLIC_HEAVY_RATE_LIMIT_IP_PER_MINUTE: 3_000,
       PUBLIC_HEAVY_RATE_LIMIT_TENANT_PER_MINUTE: 300,
+      METRICS_RATE_LIMIT_IP_PER_MINUTE: 30_000,
+      METRICS_RATE_LIMIT_TENANT_PER_MINUTE: 3_000,
+      METRICS_VISITOR_MAX_EVENTS_PER_MINUTE: 60,
+      METRICS_DUPLICATE_WINDOW_MS: 10_000,
       MEDIA_GLOBAL_RATE_LIMIT_PER_HOUR: 1500,
       MEDIA_VERIFY_CONCURRENCY: 4,
       MEDIA_VERIFY_BUDGET_MS: 3000,
@@ -339,6 +343,7 @@ describe("loadEnv", () => {
       ...prod,
       SMARTPROP_SERVER_SECRET: serverSecret,
       PUBLIC_LOCATION_SECRET: locationSecret,
+      METRICS_VISITOR_SALT_SECRET: "m".repeat(40),
       SMARTPROP_SERVER_SECRET_PREVIOUS: "pp".repeat(20),
     });
     expect(requireSecurityEnv(ok).smartpropServerSecrets).toEqual([serverSecret, "pp".repeat(20)]);
@@ -414,10 +419,55 @@ describe("loadEnv", () => {
     expect(() => loadEnv({ ...prod, PUBLIC_LOCATION_SECRET: "corta" })).toThrow(
       /PUBLIC_LOCATION_SECRET.*32 bytes/,
     );
-    const ok = loadEnv({ ...prod, PUBLIC_LOCATION_SECRET: locationSecret });
+    const ok = loadEnv({
+      ...prod,
+      PUBLIC_LOCATION_SECRET: locationSecret,
+      METRICS_VISITOR_SALT_SECRET: "m".repeat(40),
+    });
     expect(requireSecurityEnv(ok).publicLocationSecret).toBe(locationSecret);
     const dev = requireSecurityEnv(loadEnv({ ...valid, ...secretsOnly, MEDIA_STORAGE: "fake" }));
     expect(Buffer.byteLength(dev.publicLocationSecret)).toBeGreaterThanOrEqual(32);
+  });
+
+  it("METRICS_VISITOR_SALT_SECRET: >= 32 bytes, distinta de los demas secretos, obligatoria al arrancar la API en produccion; fuera de produccion falta = efimera", () => {
+    const prod = {
+      ...valid,
+      NODE_ENV: "production",
+      TRUST_PROXY_HOPS: "1",
+      RATE_LIMIT_HASH_SALT: "x".repeat(16),
+      SMARTPROP_SERVER_SECRET: serverSecret,
+      PUBLIC_LOCATION_SECRET: locationSecret,
+      ...secretsOnly,
+      ...cloudProd,
+    };
+    const loaded = loadEnv(prod);
+    expect(() => requireSecurityEnv(loaded)).toThrow(/METRICS_VISITOR_SALT_SECRET.*obligatoria/);
+    expect(() => loadEnv({ ...prod, METRICS_VISITOR_SALT_SECRET: "corta" })).toThrow(
+      /METRICS_VISITOR_SALT_SECRET.*32 bytes/,
+    );
+    expect(() => loadEnv({ ...prod, METRICS_VISITOR_SALT_SECRET: locationSecret })).toThrow(
+      /distintos entre si/,
+    );
+    const salt = "metrics-salt-secret-".repeat(2);
+    const ok = loadEnv({ ...prod, METRICS_VISITOR_SALT_SECRET: salt });
+    expect(requireSecurityEnv(ok).metricsVisitorSaltSecret).toBe(salt);
+    const dev = requireSecurityEnv(loadEnv({ ...valid, ...secretsOnly, MEDIA_STORAGE: "fake" }));
+    expect(Buffer.byteLength(dev.metricsVisitorSaltSecret)).toBeGreaterThanOrEqual(32);
+  });
+
+  it("limites de la ingesta de metricas: sobreescribibles y validados", () => {
+    expect(
+      loadEnv({
+        ...valid,
+        METRICS_VISITOR_MAX_EVENTS_PER_MINUTE: "30",
+        METRICS_DUPLICATE_WINDOW_MS: "5000",
+      }),
+    ).toMatchObject({
+      METRICS_VISITOR_MAX_EVENTS_PER_MINUTE: 30,
+      METRICS_DUPLICATE_WINDOW_MS: 5000,
+    });
+    expect(() => loadEnv({ ...valid, METRICS_VISITOR_MAX_EVENTS_PER_MINUTE: "0" })).toThrow();
+    expect(() => loadEnv({ ...valid, METRICS_DUPLICATE_WINDOW_MS: "100" })).toThrow();
   });
 
   it("PASSWORD_HASH_MAX_QUEUE: por defecto 64, validado", () => {
@@ -519,6 +569,7 @@ describe("loadEnv", () => {
           TRUST_PROXY_HOPS: "1",
           SMARTPROP_SERVER_SECRET: serverSecret,
           PUBLIC_LOCATION_SECRET: locationSecret,
+          METRICS_VISITOR_SALT_SECRET: "m".repeat(40),
           RATE_LIMIT_HASH_SALT: "x".repeat(16),
           JWT_ACCESS_SECRET: nodeEnv === "production" ? "j".repeat(32) : undefined,
           DATA_ENCRYPTION_KEY: nodeEnv === "production" ? "clave" : undefined,

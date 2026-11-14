@@ -1,0 +1,37 @@
+/**
+ * Ajustes del modulo `metrics` (ingesta, M6-02). Variables `METRICS_*` de `config/env.ts`.
+ */
+export interface MetricsConfig {
+  /**
+   * Capa por IP, ANTES de la firma. El servidor del sitio es quien llama (no el visitante) y los servidores de
+   * Vercel comparten IPs de salida entre muchos sitios: el tope es alto a proposito (frena solo el barrido).
+   */
+  ipPerMinute: number;
+  /** Capa por tenant, DESPUES de la firma: un sitio desbocado no agota la capacidad de los demas. */
+  tenantPerMinute: number;
+  /**
+   * Capa 4 de D3 (frecuencia): un visitante (hash diario) con mas de N eventos ACEPTADOS en el ultimo minuto
+   * se descarta. D3 deja el umbral "a calibrar" con los conteos de `MetricRejection`; 60 es un punto de partida
+   * holgado (una persona real navegando no pasa de unas decenas por minuto).
+   */
+  visitorMaxEventsPerMinute: number;
+  /** Ventana de deduplicacion (D3: "ventana corta, ~10 s"): mismo visitante + tipo + entidad = un evento. */
+  duplicateWindowMs: number;
+}
+
+export const DEFAULT_METRICS_CONFIG: MetricsConfig = {
+  ipPerMinute: 30_000,
+  tenantPerMinute: 3_000,
+  visitorMaxEventsPerMinute: 60,
+  duplicateWindowMs: 10_000,
+};
+
+export function resolveMetricsConfig(overrides: Partial<MetricsConfig> | undefined): MetricsConfig {
+  return { ...DEFAULT_METRICS_CONFIG, ...overrides };
+}
+
+/** Scope del contador por IP de las rutas de ingesta (un solo presupuesto para eventos y busquedas). */
+export const METRICS_INGEST_IP_SCOPE = "metrics-ingest:ip";
+
+/** Ventana (ms) del conteo de frecuencia de un visitante. */
+export const VISITOR_RATE_WINDOW_MS = 60_000;

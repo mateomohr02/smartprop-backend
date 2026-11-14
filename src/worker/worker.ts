@@ -11,6 +11,7 @@ import { createOutboxRunner, HandlerRegistry } from "../shared/outbox/index.js";
 import { PgAdvisoryLocker } from "./advisory-lock.js";
 import { registerProvisionalHandlers } from "./provisional-handlers.js";
 import { createRevalidateHandler } from "./handlers/revalidate.handler.js";
+import { createPgPartitionAdmin, ensureMetricPartitions } from "./jobs/ensure-metric-partitions.js";
 import { reassignMergedNeighborhoods } from "./jobs/reassign-neighborhoods.js";
 import { sweepMediaOrphans } from "./jobs/sweep-media-orphans.js";
 import { cronTask, createScheduler, type ScheduledTask } from "./scheduler.js";
@@ -110,6 +111,28 @@ async function main(): Promise<void> {
     ),
     // Crons del cron nocturno (resumenes, retencion, conciliacion...): `cronTask(name, everyMs, clock, fn, { locker, logger })`.
   ];
+  // M6-02: particiones diarias de `MetricEvent`. Necesita una conexion con DDL (el rol `app` no puede).
+  if (env.PARTITION_ADMIN_DATABASE_URL) {
+    const admin = createPgPartitionAdmin(env.PARTITION_ADMIN_DATABASE_URL);
+    tasks.push(
+      cronTask(
+        "metrics-partitions",
+        env.WORKER_METRICS_PARTITIONS_INTERVAL_MS,
+        clock,
+        async (now) => {
+          const summary = await ensureMetricPartitions({ admin, logger }, now);
+          if (summary.created.length > 0)
+            logger.info({ created: summary.created.length }, "metrics partitions pass");
+        },
+        { locker, logger },
+      ),
+    );
+  } else {
+    logger.warn(
+      {},
+      "PARTITION_ADMIN_DATABASE_URL no configurada: las particiones de metricas no se crean solas",
+    );
+  }
   if (storage) {
     const mediaStorage = storage;
     tasks.push(

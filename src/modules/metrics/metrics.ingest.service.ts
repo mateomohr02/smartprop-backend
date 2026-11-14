@@ -1,0 +1,322 @@
+import { createHash } from "node:crypto";
+import {
+  BeaconEventSchema,
+  IngestContextSchema,
+  MAX_EVENTS_PER_BATCH,
+  PublicSearchEventSchema,
+  classifyTraffic,
+  utcDayKey,
+  type BeaconEvent,
+  type DayKey,
+  type IngestContext,
+  type MetricRejectionReason,
+  type PublicSearchEvent,
+} from "@smartprop/shared";
+import { isbot } from "isbot";
+import { z } from "zod";
+import type {
+  MetricEventInsert,
+  MetricIngestRepository,
+  RecentVisitorEvent,
+  RejectionCounts,
+} from "../../db/repositories/metric-ingest.repository.js";
+import type { Clock } from "../../shared/clock/index.js";
+import { deviceFromUserAgent } from "./metrics.device.js";
+import { VISITOR_RATE_WINDOW_MS, type MetricsConfig } from "./metrics.config.js";
+import { isSpamReferrerHost } from "./metrics.spam-referrers.js";
+import { visitorDayHash, type DailySaltProvider } from "./metrics.visitor.js";
+
+/**
+ * Ingesta de metricas (L05, D3). Recibe lo que el servidor del sitio ya firmo; el `tenantId` lo fija el
+ * CONTEXTO del request (la firma), nunca el cuerpo: el servicio ni siquiera lo recibe del cuerpo.
+ *
+ * Capas anti-bots que corren en la API, en el orden de L05 (las capas 1, 2 y 5 son del navegador y del
+ * servidor del sitio y no llegan hasta aca):
+ *   Zod  -> `invalid_payload`
+ *   3    -> `bot_user_agent`        (`isbot`)
+ *   6    -> `spam_referrer`         (lista de dominios)
+ *   hash diario del visitante (IP + UA + tenant + sal; la IP se descarta)
+ *   4    -> `visitor_rate_exceeded` (mas de N eventos/minuto del visitante)
+ *   canal / plataforma / campania   (solo en el evento de ENTRADA, el que trae `signals`)
+ *   dedup -> `duplicate`            (mismo visitante + tipo + entidad en ~10 s)
+ * Cada evento descartado suma 1 a `MetricRejection` (tenant, dia UTC, motivo). El resultado visible para el
+ * sitio es siempre el mismo (204): un bot no aprende que filtro lo paro. Mejor esfuerzo, sin reintentos.
+ *
+ * Privacidad: la IP y el user-agent viven solo en variables locales de la llamada; no se guardan, no se
+ * loguean y no se pasan al repositorio (que ni los conoce).
+ */
+
+export interface IngestOutcome {
+  accepted: number;
+  rejected: RejectionCounts;
+}
+
+export interface MetricsIngestDeps {
+  repository: MetricIngestRepository;
+  clock: Clock;
+  salts: DailySaltProvider;
+  config: MetricsConfig;
+}
+
+/** Sobre del lote: se valida aparte de cada evento para descartar solo los eventos malos (no todo el lote). */
+const BatchEnvelopeSchema = z.strictObject({
+  events: z.array(z.unknown()).min(1).max(MAX_EVENTS_PER_BATCH),
+  context: IngestContextSchema,
+});
+
+function addRejection(counts: RejectionCounts, reason: MetricRejectionReason, n = 1): void {
+  if (n > 0) counts[reason] = (counts[reason] ?? 0) + n;
+}
+
+/** Clave de deduplicacion: tipo + la entidad a la que se refiere (pagina, bloque, publicacion o nota). */
+function dedupKey(e: {
+  eventType: string;
+  pageType: string | null;
+  section: string | null;
+  listingId: string | null;
+  postId: string | null;
+}): string {
+  return [e.eventType, e.pageType ?? "", e.section ?? "", e.listingId ?? "", e.postId ?? ""].join(
+    "|",
+  );
+}
+
+/** Hash de los filtros de una busqueda (sin la cantidad de resultados): solo para deduplicar. */
+export function searchFiltersKey(search: PublicSearchEvent): string {
+  const { resultCount: _resultCount, ...filters } = search;
+  const ordered = Object.keys(filters)
+    .sort()
+    .map((key) => [key, (filters as Record<string, unknown>)[key]]);
+  return createHash("sha256").update(JSON.stringify(ordered)).digest("hex");
+}
+
+export function createMetricsIngestService(deps: MetricsIngestDeps) {
+  const { repository, clock, salts, config } = deps;
+
+  const identify = (tenantId: string, clientIp: string, userAgent: string, day: DayKey): string =>
+    visitorDayHash({ ip: clientIp, userAgent, tenantId, salt: salts.saltFor(day) });
+
+  /** Frecuencia del visitante: eventos aceptados en el ultimo minuto (los rechazados no se guardan). */
+  const recentFor = (
+    tenantId: string,
+    day: DayKey,
+    hash: string,
+    now: Date,
+  ): Promise<RecentVisitorEvent[]> =>
+    repository.recentVisitorEvents(
+      tenantId,
+      day,
+      hash,
+      new Date(now.getTime() - VISITOR_RATE_WINDOW_MS),
+    );
+
+  return {
+    /** Lote del beacon (`POST /public/events`). */
+    async ingestEvents(input: {
+      tenantId: string;
+      clientIp: string;
+      body: unknown;
+    }): Promise<IngestOutcome> {
+      const { tenantId, clientIp } = input;
+      const now = clock.now();
+      const day = utcDayKey(now);
+      const rejected: RejectionCounts = {};
+
+      // Zod: el sobre y, uno por uno, los eventos.
+      const envelope = BatchEnvelopeSchema.safeParse(input.body);
+      if (!envelope.success) {
+        addRejection(rejected, "invalid_payload");
+        await repository.recordRejections(tenantId, day, rejected);
+        return { accepted: 0, rejected };
+      }
+      const { context } = envelope.data;
+      const events: BeaconEvent[] = [];
+      for (const raw of envelope.data.events) {
+        const parsed = BeaconEventSchema.safeParse(raw);
+        if (parsed.success) events.push(parsed.data);
+        else addRejection(rejected, "invalid_payload");
+      }
+
+      const accepted = await processEvents({
+        tenantId,
+        clientIp,
+        context,
+        events,
+        now,
+        day,
+        rejected,
+      });
+      await repository.recordRejections(tenantId, day, rejected);
+      return { accepted, rejected };
+    },
+
+    /** Busqueda del sitio (`POST /public/searches`). El user-agent llega firmado en un header (ver el protocolo). */
+    async ingestSearch(input: {
+      tenantId: string;
+      clientIp: string;
+      userAgent: string;
+      body: unknown;
+    }): Promise<IngestOutcome> {
+      const { tenantId, clientIp, userAgent } = input;
+      const now = clock.now();
+      const day = utcDayKey(now);
+      const rejected: RejectionCounts = {};
+
+      const parsed = PublicSearchEventSchema.safeParse(input.body);
+      if (!parsed.success) {
+        addRejection(rejected, "invalid_payload");
+        await repository.recordRejections(tenantId, day, rejected);
+        return { accepted: 0, rejected };
+      }
+      const search = parsed.data;
+      if (isbot(userAgent)) {
+        addRejection(rejected, "bot_user_agent");
+        await repository.recordRejections(tenantId, day, rejected);
+        return { accepted: 0, rejected };
+      }
+
+      const hash = identify(tenantId, clientIp, userAgent, day);
+      const recent = await recentFor(tenantId, day, hash, now);
+      if (recent.length >= config.visitorMaxEventsPerMinute) {
+        addRejection(rejected, "visitor_rate_exceeded");
+        await repository.recordRejections(tenantId, day, rejected);
+        return { accepted: 0, rejected };
+      }
+      const filtersKey = searchFiltersKey(search);
+      const since = new Date(now.getTime() - config.duplicateWindowMs);
+      const keys = await repository.recentSearchKeys(tenantId, day, hash, since);
+      if (keys.includes(filtersKey)) {
+        addRejection(rejected, "duplicate");
+        await repository.recordRejections(tenantId, day, rejected);
+        return { accepted: 0, rejected };
+      }
+
+      // La busqueda cuenta como evento `search` (frecuencia y resumen) y deja su detalle en `SearchEvent`.
+      await repository.insertEvents([
+        {
+          tenantId,
+          day,
+          eventType: "search",
+          pageType: "listing",
+          section: null,
+          listingId: null,
+          postId: null,
+          channel: null,
+          platform: null,
+          campaign: null,
+          device: deviceFromUserAgent(userAgent),
+          locale: search.locale,
+          country: null,
+          region: null,
+          visitorDayHash: hash,
+          occurredAt: now,
+        },
+      ]);
+      await repository.insertSearch({
+        tenantId,
+        day,
+        occurredAt: now,
+        visitorDayHash: hash,
+        filtersKey,
+        locale: search.locale,
+        operation: search.operation ?? null,
+        propertyType: search.propertyType ?? null,
+        locality: search.locality ?? null,
+        neighborhood: search.neighborhood ?? null,
+        currency: search.currency ?? null,
+        priceMin: search.priceMin ?? null,
+        priceMax: search.priceMax ?? null,
+        rooms: search.rooms ?? null,
+        bedrooms: search.bedrooms ?? null,
+        resultCount: search.resultCount,
+      });
+      await repository.recordRejections(tenantId, day, rejected);
+      return { accepted: 1, rejected };
+    },
+  };
+
+  /** Capas 3, 6, frecuencia, clasificacion y deduplicacion sobre los eventos que pasaron Zod. */
+  async function processEvents(args: {
+    tenantId: string;
+    clientIp: string;
+    context: IngestContext;
+    events: BeaconEvent[];
+    now: Date;
+    day: DayKey;
+    rejected: RejectionCounts;
+  }): Promise<number> {
+    const { tenantId, clientIp, context, events, now, day, rejected } = args;
+    if (events.length === 0) return 0;
+
+    // Capa 3: user-agent de bot conocido. El lote entero comparte user-agent.
+    if (isbot(context.userAgent)) {
+      addRejection(rejected, "bot_user_agent", events.length);
+      return 0;
+    }
+
+    // Capa 6: dominio de referrer bloqueado.
+    const candidates = events.filter((event) => {
+      const host = event.signals?.referrerHost;
+      if (host !== undefined && isSpamReferrerHost(host)) {
+        addRejection(rejected, "spam_referrer");
+        return false;
+      }
+      return true;
+    });
+    if (candidates.length === 0) return 0;
+
+    const hash = identify(tenantId, clientIp, context.userAgent, day);
+    const device = deviceFromUserAgent(context.userAgent);
+    const recent = await recentFor(tenantId, day, hash, now);
+    const duplicateSince = now.getTime() - config.duplicateWindowMs;
+    const seen = new Set(
+      recent
+        .filter((row) => row.occurredAt.getTime() >= duplicateSince)
+        .map((row) => dedupKey(row)),
+    );
+    const needsOwnHosts = candidates.some((event) => event.signals?.referrerHost !== undefined);
+    const ownHosts = needsOwnHosts ? await repository.ownHosts(tenantId) : [];
+
+    const rows: MetricEventInsert[] = [];
+    for (const event of candidates) {
+      // Capa 4: frecuencia (eventos ya guardados en el ultimo minuto + los aceptados de este lote).
+      if (recent.length + rows.length >= config.visitorMaxEventsPerMinute) {
+        addRejection(rejected, "visitor_rate_exceeded");
+        continue;
+      }
+      // Canal, plataforma y campania: solo el evento de entrada (el que trae `signals`).
+      const traffic =
+        event.signals === undefined ? undefined : classifyTraffic(event.signals, { ownHosts });
+      const row: MetricEventInsert = {
+        tenantId,
+        day,
+        eventType: event.type,
+        pageType: event.pageType,
+        section: event.section ?? null,
+        listingId: event.listingId ?? null,
+        postId: event.postId ?? null,
+        channel: traffic?.channel ?? null,
+        platform: traffic?.platform ?? null,
+        campaign: traffic?.campaign ?? null,
+        device,
+        locale: event.locale,
+        country: context.country ?? null,
+        region: context.region ?? null,
+        visitorDayHash: hash,
+        occurredAt: now,
+      };
+      // Deduplicacion: mismo visitante + tipo + entidad dentro de la ventana corta.
+      const key = dedupKey(row);
+      if (seen.has(key)) {
+        addRejection(rejected, "duplicate");
+        continue;
+      }
+      seen.add(key);
+      rows.push(row);
+    }
+    await repository.insertEvents(rows);
+    return rows.length;
+  }
+}
+
+export type MetricsIngestService = ReturnType<typeof createMetricsIngestService>;
