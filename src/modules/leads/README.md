@@ -16,6 +16,13 @@ Decisiones de contrato de M5 en `docs/desarrollo/estado.md`; diagramas L03 y L04
 Orden: IP del servidor del sitio → firma → tenant → `validateTenant` (503) → transacción → **honeypot** → **rate limit por IP del
 visitante** (`x-sp-client-ip` firmado) → **Turnstile** → Zod → **rate limit por contacto** → servicio.
 
+- **IP del visitante obligatoria**: `x-sp-client-ip` va dentro de la firma HMAC; si falta, 422 en `clientIp` (después de verificar la
+  firma), y nunca se saltea el límite por visitante. El servidor del sitio la toma del `cf-connecting-ip` que agrega Cloudflare y que
+  él mismo verifica; **nunca** de un `X-Forwarded-For`, que el visitante puede falsificar.
+- El límite por contacto usa claves **canónicas**: email en minúsculas, sin `+etiqueta` (y sin puntos en gmail/googlemail) y teléfono en
+  E.164. Las variantes de formato de la misma persona comparten contador.
+- `consentTextVersion` debe ser la `TenantSite.legal.privacy.version` publicada: otra versión es 422 en `consentTextVersion` (no se
+  registra un consentimiento a un texto que el visitante no vio). Sin sitio publicado no hay contra qué comparar y se acepta.
 - Honeypot lleno, token de Turnstile ausente o inválido → **200 simulado** (mismo cuerpo que el 201), no se guarda nada.
 - Cloudflare caído → **503** `SERVICE_UNAVAILABLE` con `Retry-After`: el sitio muestra el fallback de WhatsApp.
 - Rate limit → **429** `RATE_LIMITED` con `Retry-After` (estado visible "limitado" en el sitio).
@@ -43,3 +50,9 @@ reasignación, una fila de `AuditLog` (solo ids).
   primer `page_view` del día. La atribución guardada es la clasificación de las señales que manda el formulario (`attribution`).
 - El honeypot y los rechazos de bot no se cuentan en `MetricRejection` (M6).
 - Anonimización a pedido y a los 24 meses (D6, RN-08): fuera de M5; necesitará `UPDATE` sobre `Contact`/`LeadActivity` (otra migración).
+
+## Criterios de aceptación para M5-03 (handler de email)
+
+- Escapar `name` y `message` del visitante: plantilla de texto o lista blanca, **sin enlaces** del visitante. Prueba SEC de XSS/inyección
+  en el email (un nombre o mensaje con HTML, `<script>` o URLs no llega al cuerpo como marcado ni como enlace).
+- Tope de confirmaciones al visitante por tenant y por hora dentro del handler (el límite del formulario no alcanza si hay muchos leads).

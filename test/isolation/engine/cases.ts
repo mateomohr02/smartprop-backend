@@ -59,6 +59,8 @@ export interface PublicCase {
   query?: Record<string, string>;
   /** Estados aceptables de la llamada de control firmada por A. Por defecto: cualquiera salvo 401. */
   ownStatus?: readonly number[];
+  /** IP del visitante firmada, si la ruta la exige (`POST /public/leads`). */
+  clientIp?: string;
   /** Siembra (idempotente, como `migrator`) lo que la ruta devuelve, ANTES de tomar la foto de B. */
   prepare?: (world: IsolationWorld) => Promise<void>;
   /** Textos de A que la respuesta de control DEBE contener (prueba que el control no es vacuo). */

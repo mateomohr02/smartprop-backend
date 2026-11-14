@@ -638,6 +638,28 @@ describe("POST /public/leads (L03)", () => {
     });
   });
 
+  describe("version del texto de privacidad (consentimiento, D6)", () => {
+    it("debe ser la vigente del sitio publicado (la sembrada es 1): otra version es 422 y no se guarda nada", async () => {
+      for (const consentTextVersion of [2, 9999]) {
+        const res = await world.submit("a", { consentTextVersion });
+        expect(res.status, String(consentTextVersion)).toBe(422);
+        expect(fieldsOf(res)).toEqual(["consentTextVersion"]);
+      }
+      expect(await counts("a")).toEqual(NOTHING);
+    });
+
+    it("al publicar una version nueva del texto, la anterior se rechaza y la nueva se acepta", async () => {
+      await q(
+        `UPDATE "TenantSite" SET "publishedConfig" = jsonb_set("publishedConfig", '{legal,privacy,version}', '4') WHERE "tenantId" = $1`,
+        [world.tenantId.a],
+      );
+      expect((await world.submit("a", { consentTextVersion: 1 })).status).toBe(422);
+      expect((await world.submit("a", { consentTextVersion: 4 })).status).toBe(201);
+      const [consent] = await q<{ textVersion: number }>(`SELECT "textVersion" FROM "Consent"`);
+      expect(consent!.textVersion).toBe(4);
+    });
+  });
+
   describe("firma, tenant y estado del sitio (SEC-02, L01)", () => {
     it("sin firma, con clave inventada o firmada por el tenant B declarando A: 401 y nada se guarda", async () => {
       const variants = [

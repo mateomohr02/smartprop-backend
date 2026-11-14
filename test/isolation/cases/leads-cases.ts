@@ -156,6 +156,8 @@ const PUBLIC_LEAD_BODY = {
 const publicLeadCase: PublicCase = {
   kind: "public",
   body: PUBLIC_LEAD_BODY,
+  // El formulario exige la IP del visitante firmada.
+  clientIp: "203.0.113.9",
   ownStatus: [201],
   // Lo que A manda no debe devolver nada de B (la respuesta del formulario ni siquiera trae datos propios).
   forbidMarkers: (world) => [

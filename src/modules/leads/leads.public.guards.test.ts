@@ -11,6 +11,7 @@ import { DEFAULT_LEADS_CONFIG } from "./leads.config.js";
 import {
   contactRateLimits,
   honeypotGuard,
+  requireSignedClientIp,
   turnstileGuard,
   visitorRateLimit,
 } from "./leads.public.guards.js";
@@ -212,5 +213,16 @@ describe("contactRateLimits: por email y telefono, cada uno por separado", () =>
     const app = appWith(contactRateLimits(limiter, DEFAULT_LEADS_CONFIG), { tenantId: TENANT });
     await request(app).post("/x").send({ email: "a@example.com" });
     expect(seen.map((s) => s.value)).toEqual([`${TENANT}|a@example.com`]);
+  });
+});
+
+describe("requireSignedClientIp", () => {
+  it("con IP firmada sigue; sin ella, 422 en `clientIp`", async () => {
+    const ok = appWith([requireSignedClientIp()], { tenantId: TENANT, clientIp: "203.0.113.7" });
+    expect((await request(ok).post("/x").send({})).status).toBe(201);
+    const missing = appWith([requireSignedClientIp()], { tenantId: TENANT });
+    const res = await request(missing).post("/x").send({});
+    expect(res.status).toBe(422);
+    expect(res.body.errors).toEqual([{ field: "clientIp", message: expect.any(String) }]);
   });
 });

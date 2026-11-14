@@ -6,9 +6,11 @@ import {
 } from "@smartprop/shared";
 import type { RequestHandler, Response } from "express";
 import type { TurnstileVerifier } from "../../integrations/turnstile/index.js";
+import { validationError } from "../../shared/http/errors.js";
 import { sendResponse } from "../../shared/http/sendResponse.js";
 import { rateLimit, rateLimitIp, type RateLimiter } from "../../shared/ratelimit/index.js";
 import { catchAsync } from "../../shared/utils/catchAsync.js";
+import { canonicalEmailKey, canonicalPhoneKey } from "./leads.canonical.js";
 import {
   LEADS_SCOPES,
   TURNSTILE_UNAVAILABLE_RETRY_AFTER_SECONDS,
@@ -28,6 +30,22 @@ export const RECEIVED_MESSAGE = "Consulta recibida.";
 
 export function sendReceived(res: Response, status: 200 | 201): void {
   sendResponse(res, status, { received: true as const }, RECEIVED_MESSAGE);
+}
+
+/**
+ * Exige la IP del visitante firmada (`x-sp-client-ip`, ya verificada con la firma HMAC): sin ella el limite por visitante
+ * no se podria aplicar y NUNCA se saltea. Falta -> 422, como en la ingesta de metricas (una IP invalida la rechaza la
+ * firma con 401). El sitio la toma del `cf-connecting-ip` que Cloudflare agrega y que su servidor verifica; NUNCA de un
+ * `X-Forwarded-For`, que el visitante puede falsificar.
+ */
+export function requireSignedClientIp(): RequestHandler {
+  return (req, _res, next) => {
+    if (req.res?.locals.site?.clientIp === undefined) {
+      next(validationError([{ field: "clientIp", message: "Falta la IP del visitante firmada" }]));
+      return;
+    }
+    next();
+  };
 }
 
 /**
@@ -51,7 +69,7 @@ export function honeypotGuard(): RequestHandler {
 /**
  * Rate limit por IP del VISITANTE y tenant. La IP la manda el sitio dentro de la firma HMAC (`x-sp-client-ip`) y
  * ya la verifico `validateSiteSignature`: solo se usa en memoria para derivar el hash del contador (IPv6 por /64).
- * Sin IP firmada esta capa no limita (siguen las de tenant y de contacto). 429 con `Retry-After`.
+ * La IP es obligatoria (`requireSignedClientIp`). 429 con `Retry-After`.
  */
 export function visitorRateLimit(limiter: RateLimiter, config: LeadsConfig): RequestHandler {
   return rateLimit({
@@ -110,7 +128,13 @@ export function contactRateLimits(limiter: RateLimiter, config: LeadsConfig): Re
   const key = (field: "email" | "phone", scope: string) => (req: Parameters<RequestHandler>[0]) => {
     const tenantId = req.res?.locals.site?.tenantId;
     const body = req.body as Partial<PublicLeadRequest>;
-    const value = body[field];
+    const raw = body[field];
+    // Clave CANONICA: las variantes de formato de la misma persona comparten contador.
+    const value = raw
+      ? field === "email"
+        ? canonicalEmailKey(raw)
+        : canonicalPhoneKey(raw)
+      : undefined;
     return [{ scope, value: tenantId && value ? `${tenantId}|${value}` : undefined }];
   };
   return (

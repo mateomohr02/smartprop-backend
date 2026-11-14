@@ -29,7 +29,10 @@ export interface SubmitOptions {
   signWith?: TenantKey | "none";
   /** Tenant que el request DECLARA en el header (por defecto, el propio). */
   declare?: string;
-  /** IP del visitante que el sitio manda dentro de la firma. Sin ella no hay limite por IP de visitante. */
+  /**
+   * IP del visitante que el sitio manda dentro de la firma (obligatoria en el formulario). Por defecto, una IP distinta en
+   * cada llamada (no comparten contador); `null` = no mandarla (para probar el 422).
+   */
   clientIp?: string | null;
   /** Cuerpo crudo (anula `fields`): para probar JSON invalido o formas raras. */
   raw?: string;
@@ -80,6 +83,7 @@ export async function startLeadsWorld(
   const tenantId: Record<TenantKey, string> = { a: "", b: "" };
   const listingId: Record<TenantKey, string> = { a: "", b: "" };
   let w!: InventoryWorld;
+  let ipCounter = 0;
 
   const prepare = async (): Promise<void> => {
     w = await prepareInventoryWorld(h);
@@ -142,7 +146,12 @@ export async function startLeadsWorld(
       const key = signWith === "none" ? randomBytes(24).toString("hex") : siteKeys[signWith];
       const timestamp = opts.timestamp ?? Math.floor(h.clock.now().getTime() / 1000);
       const nonce = randomBytes(16).toString("hex");
-      const clientIp = opts.clientIp ?? undefined;
+      ipCounter += 1;
+      const clientIp =
+        opts.clientIp === null
+          ? undefined
+          : (opts.clientIp ??
+            `198.51.${String(Math.floor(ipCounter / 250))}.${String((ipCounter % 250) + 1)}`);
       const signature = signSiteRequest(key, {
         method: "POST",
         url: PUBLIC_LEADS_PATH,

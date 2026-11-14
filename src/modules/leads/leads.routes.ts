@@ -36,6 +36,7 @@ import { createIntakeService } from "./leads.intake.js";
 import {
   contactRateLimits,
   honeypotGuard,
+  requireSignedClientIp,
   sendReceived,
   turnstileGuard,
   visitorRateLimit,
@@ -109,6 +110,7 @@ export function registerLeadRoutes(registry: RouteRegistry, deps: LeadsModuleDep
       rateLimit: publicIpLimit,
       tenantRateLimit: { limit: config.publicTenantPerMinute, windowMs: MINUTE_MS },
       middlewares: [
+        requireSignedClientIp(),
         honeypotGuard(),
         visitorRateLimit(deps.limiter, config),
         turnstileGuard(deps.turnstile),

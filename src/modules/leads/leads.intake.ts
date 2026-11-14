@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import {
   LEAD_OPEN_STATUSES,
   LeadEmailPayloadSchema,
+  TenantSiteSchema,
   classifyTraffic,
   leadEmailIdempotencyKey,
   type LeadEmailTemplate,
@@ -18,6 +19,8 @@ import { ListingModel } from "../../db/models/listing.model.js";
 import { TenantModel } from "../../db/models/tenant.model.js";
 import { UserModel } from "../../db/models/user.model.js";
 import type { Clock } from "../../shared/clock/index.js";
+import { createTenantSiteRepository } from "../../db/repositories/tenant-site.repository.js";
+import { validationError } from "../../shared/http/errors.js";
 import { enqueue } from "../../shared/outbox/index.js";
 import { requireContext, requireTenantId } from "../../shared/tenancy/index.js";
 import { agentInvalid, listingInvalid, phoneInvalid } from "./leads.errors.js";
@@ -81,6 +84,7 @@ export interface IntakeResult {
 const AGENT_ROLES: ReadonlySet<string> = new Set(["agent", "admin", "owner"]);
 
 export function createIntakeService({ clock }: { clock: Clock }) {
+  const sites = createTenantSiteRepository();
   /** Usuario ACTIVO del tenant con rol de agente, admin o owner; si no, `null` (misma respuesta en todos los casos). */
   async function activeAgentId(userId: string | null | undefined): Promise<string | null> {
     if (!userId) return null;
@@ -146,6 +150,21 @@ export function createIntakeService({ clock }: { clock: Clock }) {
     async record(input: IntakeInput): Promise<IntakeResult> {
       const tenantId = requireTenantId();
       const now = clock.now();
+
+      // La version del texto de privacidad que vio el visitante debe ser la vigente del sitio publicado (si no, 422: no
+      // se registra un consentimiento a un texto distinto). Sin sitio publicado no hay version contra la que comparar.
+      if (input.consentTextVersion !== undefined) {
+        const published = await sites.findPublished();
+        const site = published ? TenantSiteSchema.safeParse(published.config) : null;
+        if (site?.success && site.data.legal.privacy.version !== input.consentTextVersion) {
+          throw validationError([
+            {
+              field: "consentTextVersion",
+              message: "El texto de privacidad cambió. Recargá la página y volvé a enviar.",
+            },
+          ]);
+        }
+      }
 
       let phoneE164: string | null = null;
       if (input.phone !== undefined) {

@@ -49,6 +49,8 @@ export interface SignOptions {
   body?: string;
   /** Segundos desde epoch; por defecto, el del reloj de prueba. */
   timestamp?: number;
+  /** IP del visitante firmada (`x-sp-client-ip`); solo las rutas que la exigen (`POST /public/leads`). */
+  clientIp?: string;
 }
 
 /**
@@ -235,12 +237,14 @@ export async function startIsolationWorld(): Promise<IsolationWorld> {
         nonce,
         tenantId: options.declaredTenantId,
         body: options.body ?? "",
+        clientIp: options.clientIp,
       });
       return {
         [SITE_HEADERS.tenantId]: options.declaredTenantId,
         [SITE_HEADERS.timestamp]: String(timestamp),
         [SITE_HEADERS.nonce]: nonce,
         [SITE_HEADERS.signature]: signature,
+        ...(options.clientIp === undefined ? {} : { [SITE_HEADERS.clientIp]: options.clientIp }),
       };
     },
     async reset() {

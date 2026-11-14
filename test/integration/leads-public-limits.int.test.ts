@@ -128,10 +128,17 @@ describe("POST /public/leads · rate limit (429 con Retry-After)", () => {
       expect((await world.submit("a", { email: email(1) }, { clientIp: ip })).status).toBe(201);
     });
 
-    it("sin IP firmada esta capa no limita (siguen el limite por tenant y el de contacto)", async () => {
-      for (const n of [1, 2, 3, 4, 5]) {
-        expect((await world.submit("a", { email: email(n) })).status).toBe(201);
-      }
+    it("la IP firmada es OBLIGATORIA: sin ella 422 en `clientIp` (despues de la firma), nunca se saltea el limite, y no se guarda nada", async () => {
+      const res = await world.submit("a", {}, { clientIp: null });
+      expect(res.status).toBe(422);
+      expect(ApiErrorResponseSchema.parse(res.body)).toMatchObject({ code: "VALIDATION_ERROR" });
+      expect(
+        ((res.body as { errors: { field: string }[] }).errors ?? []).map((e) => e.field),
+      ).toEqual(["clientIp"]);
+      expect(await total("Contact")).toBe(0);
+      expect(await total("OutboxJob")).toBe(0);
+      // Una firma invalida sigue siendo 401 (la IP se pide despues de verificarla).
+      expect((await world.submit("a", {}, { clientIp: null, signWith: "none" })).status).toBe(401);
     });
   });
 
@@ -180,6 +187,29 @@ describe("POST /public/leads · rate limit (429 con Retry-After)", () => {
       expect((await world.submit("a", { email: email(3), phone })).status).toBe(429);
       // Sin telefono el visitante nuevo no se ve afectado.
       expect((await world.submit("a", { email: email(3) })).status).toBe(201);
+    });
+
+    it("las variantes de formato del MISMO email comparten contador (+etiqueta, mayusculas, puntos de gmail, googlemail)", async () => {
+      expect((await world.submit("a", { email: "Victima+uno@Example.com" })).status).toBe(201);
+      expect((await world.submit("a", { email: "victima+dos@example.com" })).status).toBe(201);
+      expect((await world.submit("a", { email: "victima+tres@example.com" })).status).toBe(429);
+      expect((await world.submit("a", { email: "pe.pe@gmail.com" })).status).toBe(201);
+      expect((await world.submit("a", { email: "pepe+x@googlemail.com" })).status).toBe(201);
+      expect((await world.submit("a", { email: "p.e.p.e+y@gmail.com" })).status).toBe(429);
+      // En otro dominio los puntos SI distinguen (solo gmail los ignora).
+      expect((await world.submit("a", { email: "pe.pe@example.org" })).status).toBe(201);
+      expect((await world.submit("a", { email: "pepe@example.org" })).status).toBe(201);
+    });
+
+    it("las variantes de formato del MISMO telefono comparten contador (E.164)", async () => {
+      for (const [n, phone] of [
+        [1, "0343 15 412 3456"],
+        [2, "+54 9 343 412-3456"],
+        [3, "(0343) 154123456"],
+      ] as const) {
+        const res = await world.submit("a", { email: email(n), phone });
+        expect(res.status, phone).toBe(n < 3 ? 201 : 429);
+      }
     });
 
     it("vuelve a funcionar al pasar la ventana", async () => {
