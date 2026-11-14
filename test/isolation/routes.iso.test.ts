@@ -75,9 +75,11 @@ describe("aislamiento · SEC-02 · rutas publicas reales", () => {
     "GET /api/v1/public/listings/:locale/:slug",
     "GET /api/v1/public/locations",
     "GET /api/v1/public/sitemap",
+    // Formulario de contacto (M5-02): firma HMAC, honeypot, Turnstile y rate limit; crea leads.
+    "POST /api/v1/public/leads",
   ].sort();
 
-  it("el registro tiene EXACTAMENTE las seis rutas publicas del sitio (M4-02) y ninguna ruta de /public/ con otra superficie", () => {
+  it("el registro tiene EXACTAMENTE las rutas publicas del sitio (las seis de lectura de M4-02 y el formulario de M5-02) y ninguna ruta de /public/ con otra superficie", () => {
     expect(publicRoutes.map(routeKey).sort()).toEqual(EXPECTED);
     const disguised = routes.filter(
       (route) => route.path.startsWith("/api/v1/public/") && route.surface !== "public",
