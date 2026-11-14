@@ -7,12 +7,20 @@ import { createHash, createHmac } from "node:crypto";
  *
  * Cadena firmada (HMAC-SHA256, hex), una linea por campo:
  *   SP-HMAC-V1 \n METODO \n URL (ruta y query tal cual) \n TIMESTAMP \n NONCE \n TENANT_ID \n SHA256(cuerpo)
+ *
+ * IP del visitante (M5-02, decision del 2026-11-14): el sitio puede mandar un quinto header opcional,
+ * `x-sp-client-ip`, que entra en la firma SOLO si esta presente (linea final `client-ip:<ip>`). Sin el, la
+ * cadena es la de siempre (los sitios que no lo mandan siguen firmando igual). Con el, quitarlo, agregarlo o
+ * cambiarlo invalida la firma: nadie sin la clave del tenant puede falsearla. La API la usa solo en memoria
+ * (rate limit del formulario); nunca la guarda ni la loguea.
  */
 export const SITE_HEADERS = {
   tenantId: "x-sp-tenant-id",
   timestamp: "x-sp-timestamp",
   nonce: "x-sp-nonce",
   signature: "x-sp-signature",
+  /** Opcional: IP del visitante (v4 o v6) tal como la vio el servidor del sitio. */
+  clientIp: "x-sp-client-ip",
 } as const;
 
 export interface SiteSignatureInput {
@@ -25,6 +33,8 @@ export interface SiteSignatureInput {
   nonce: string;
   tenantId: string;
   body: Buffer | string;
+  /** IP del visitante, si el sitio la manda (header `x-sp-client-ip`); entra en la firma solo si esta. */
+  clientIp?: string | undefined;
 }
 
 export function canonicalSiteString(input: SiteSignatureInput): string {
@@ -37,6 +47,7 @@ export function canonicalSiteString(input: SiteSignatureInput): string {
     input.nonce,
     input.tenantId.toLowerCase(),
     bodyHash,
+    ...(input.clientIp === undefined ? [] : [`client-ip:${input.clientIp.toLowerCase()}`]),
   ].join("\n");
 }
 
