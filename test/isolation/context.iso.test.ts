@@ -62,7 +62,7 @@ describe("aislamiento · contexto de transaccion, guard del ORM y SEC-12 (Postgr
     it("coincide con el catalogo: toda tabla con tenantId esta registrada como tenant-column", async () => {
       const { rows } = await migrator.query<{ relname: string }>(
         `SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-         WHERE n.nspname = 'public' AND c.relkind = 'r'
+         WHERE n.nspname = 'public' AND c.relkind IN ('r','p') AND NOT c.relispartition
            AND EXISTS (SELECT 1 FROM pg_attribute a
                        WHERE a.attrelid = c.oid AND a.attname = 'tenantId' AND NOT a.attisdropped)
          ORDER BY c.relname`,

@@ -7,10 +7,12 @@ import { createAesGcmCipher } from "../shared/crypto/index.js";
 import { initModels } from "../db/models/index.js";
 import { createSequelize } from "../db/sequelize.js";
 import { SystemClock, type Clock } from "../shared/clock/index.js";
+import { createErrorLogService } from "../shared/errorlog/index.js";
 import { createOutboxRunner, HandlerRegistry } from "../shared/outbox/index.js";
 import { PgAdvisoryLocker } from "./advisory-lock.js";
 import { registerProvisionalHandlers } from "./provisional-handlers.js";
 import { createRevalidateHandler } from "./handlers/revalidate.handler.js";
+import { checkMetricPartitionHorizon } from "./jobs/check-metric-partition-horizon.js";
 import { reassignMergedNeighborhoods } from "./jobs/reassign-neighborhoods.js";
 import { sweepMediaOrphans } from "./jobs/sweep-media-orphans.js";
 import { cronTask, createScheduler, type ScheduledTask } from "./scheduler.js";
@@ -37,6 +39,16 @@ async function main(): Promise<void> {
   const sequelize = createSequelize(env.DATABASE_URL, { poolMax: 5 });
   initModels(sequelize);
   const locker = new PgAdvisoryLocker(env.DATABASE_URL, logger);
+  const errorLog = createErrorLogService({ sequelize, logger, clock });
+
+  // M6-02: en produccion el worker NO arranca si quedan < 3 dias de particiones de metricas (la ingesta de la API
+  // fallaria con 5xx apenas se acaben): el despliegue debio correr `db:ensure-partitions`.
+  const horizon = await checkMetricPartitionHorizon({ sequelize, errorLog, logger }, clock);
+  if (env.NODE_ENV === "production" && horizon.level === "critical") {
+    throw new Error(
+      `Quedan ${horizon.days} dias de particiones de MetricEvent (minimo 3): correr db:ensure-partitions antes de arrancar`,
+    );
+  }
 
   // Los handlers reales (email, admin_alert) se registran en los hitos que los implementan.
   const registry = new HandlerRegistry();
@@ -110,6 +122,19 @@ async function main(): Promise<void> {
     ),
     // Crons del cron nocturno (resumenes, retencion, conciliacion...): `cronTask(name, everyMs, clock, fn, { locker, logger })`.
   ];
+  // M6-02: horizonte de las particiones diarias de `MetricEvent`. SOLO LECTURA: las crea `db:ensure-partitions`
+  // en cada despliegue (rol de migraciones); el worker no tiene credencial de DDL. Alerta si quedan < 60 dias.
+  tasks.push(
+    cronTask(
+      "metrics-horizon",
+      env.WORKER_METRICS_HORIZON_CHECK_INTERVAL_MS,
+      clock,
+      async (now) => {
+        await checkMetricPartitionHorizon({ sequelize, errorLog, logger }, now);
+      },
+      { locker, logger },
+    ),
+  );
   if (storage) {
     const mediaStorage = storage;
     tasks.push(

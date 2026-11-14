@@ -12,7 +12,10 @@ import { createHash, createHmac } from "node:crypto";
  * `x-sp-client-ip`, que entra en la firma SOLO si esta presente (linea final `client-ip:<ip>`). Sin el, la
  * cadena es la de siempre (los sitios que no lo mandan siguen firmando igual). Con el, quitarlo, agregarlo o
  * cambiarlo invalida la firma: nadie sin la clave del tenant puede falsearla. La API la usa solo en memoria
- * (rate limit del formulario); nunca la guarda ni la loguea.
+ * (rate limit del formulario y hash diario de la ingesta de metricas); nunca la guarda ni la loguea.
+ *
+ * User-agent del visitante (M6-02): `x-sp-user-agent`, igual: entra en la firma SOLO si esta presente (linea
+ * `user-agent:<ua>`, despues de la IP). Lo usa solo `POST /public/searches`; el beacon lleva el suyo en el cuerpo.
  */
 export const SITE_HEADERS = {
   tenantId: "x-sp-tenant-id",
@@ -21,6 +24,8 @@ export const SITE_HEADERS = {
   signature: "x-sp-signature",
   /** Opcional: IP del visitante (v4 o v6) tal como la vio el servidor del sitio. */
   clientIp: "x-sp-client-ip",
+  /** Opcional (solo `/public/searches`): user-agent del visitante. Va dentro de la firma si esta. */
+  userAgent: "x-sp-user-agent",
 } as const;
 
 export interface SiteSignatureInput {
@@ -35,6 +40,8 @@ export interface SiteSignatureInput {
   body: Buffer | string;
   /** IP del visitante, si el sitio la manda (header `x-sp-client-ip`); entra en la firma solo si esta. */
   clientIp?: string | undefined;
+  /** User-agent del visitante (header `x-sp-user-agent`); entra en la firma solo si esta. */
+  userAgent?: string | undefined;
 }
 
 export function canonicalSiteString(input: SiteSignatureInput): string {
@@ -48,6 +55,7 @@ export function canonicalSiteString(input: SiteSignatureInput): string {
     input.tenantId.toLowerCase(),
     bodyHash,
     ...(input.clientIp === undefined ? [] : [`client-ip:${input.clientIp.toLowerCase()}`]),
+    ...(input.userAgent === undefined ? [] : [`user-agent:${input.userAgent}`]),
   ].join("\n");
 }
 

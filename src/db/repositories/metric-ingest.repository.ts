@@ -1,0 +1,165 @@
+import {
+  METRIC_REJECTION_LAYER,
+  type DayKey,
+  type MetricEventType,
+  type MetricPageType,
+  type MetricRejectionReason,
+  type SectionType,
+} from "@smartprop/shared";
+import { Op, QueryTypes, type Sequelize } from "sequelize";
+import { requireContext } from "../../shared/tenancy/index.js";
+import { MetricEventModel } from "../models/metric-event.model.js";
+import { SearchEventModel } from "../models/search-event.model.js";
+import { TenantModel } from "../models/tenant.model.js";
+
+/**
+ * Acceso a datos de la ingesta de metricas (M6-02). Todo corre en la transaccion del contexto del tenant
+ * (`app.tenant_id` fijado: RLS filtra) y cada consulta del ORM lleva `tenantId` (guard). Nunca se lee ni se
+ * guarda la IP ni el user-agent: este repositorio solo ve el hash diario del visitante.
+ */
+
+/** Lo que la deduplicacion y la frecuencia necesitan de un evento reciente del mismo visitante. */
+export interface RecentVisitorEvent {
+  eventType: MetricEventType;
+  pageType: MetricPageType | null;
+  section: SectionType | null;
+  listingId: string | null;
+  postId: string | null;
+  occurredAt: Date;
+}
+
+export type MetricEventInsert = Pick<
+  MetricEventModel,
+  | "tenantId"
+  | "day"
+  | "eventType"
+  | "pageType"
+  | "section"
+  | "listingId"
+  | "postId"
+  | "channel"
+  | "platform"
+  | "campaign"
+  | "device"
+  | "locale"
+  | "country"
+  | "region"
+  | "visitorDayHash"
+  | "occurredAt"
+>;
+
+export type SearchEventInsert = Pick<
+  SearchEventModel,
+  | "tenantId"
+  | "day"
+  | "occurredAt"
+  | "visitorDayHash"
+  | "filtersKey"
+  | "locale"
+  | "operation"
+  | "propertyType"
+  | "locality"
+  | "neighborhood"
+  | "currency"
+  | "priceMin"
+  | "priceMax"
+  | "rooms"
+  | "bedrooms"
+  | "resultCount"
+>;
+
+export type RejectionCounts = Partial<Record<MetricRejectionReason, number>>;
+
+export interface MetricIngestRepository {
+  /** Eventos del visitante (hash) del dia UTC `day` desde `since`: para la frecuencia y la deduplicacion. */
+  recentVisitorEvents(
+    tenantId: string,
+    day: DayKey,
+    visitorDayHash: string,
+    since: Date,
+  ): Promise<RecentVisitorEvent[]>;
+  /** `filtersKey` de las busquedas del visitante desde `since`: deduplicacion de busquedas. */
+  recentSearchKeys(
+    tenantId: string,
+    day: DayKey,
+    visitorDayHash: string,
+    since: Date,
+  ): Promise<string[]>;
+  insertEvents(rows: readonly MetricEventInsert[]): Promise<void>;
+  insertSearch(row: SearchEventInsert): Promise<void>;
+  /** Suma los rechazos al contador del dia UTC (`UPSERT`: una fila por tenant, dia y motivo). */
+  recordRejections(tenantId: string, day: DayKey, counts: RejectionCounts): Promise<void>;
+  /** Dominio del tenant (sin esquema) para no tomar un referrer interno como origen. */
+  ownHosts(tenantId: string): Promise<string[]>;
+}
+
+export function createMetricIngestRepository(sequelize: Sequelize): MetricIngestRepository {
+  return {
+    async recentVisitorEvents(tenantId, day, visitorDayHash, since) {
+      const rows = await MetricEventModel.findAll({
+        where: { tenantId, day, visitorDayHash, occurredAt: { [Op.gte]: since } },
+        attributes: ["eventType", "pageType", "section", "listingId", "postId", "occurredAt"],
+        raw: true,
+      });
+      return rows as unknown as RecentVisitorEvent[];
+    },
+
+    async recentSearchKeys(tenantId, day, visitorDayHash, since) {
+      const rows = await SearchEventModel.findAll({
+        where: { tenantId, day, visitorDayHash, occurredAt: { [Op.gte]: since } },
+        attributes: ["filtersKey"],
+        raw: true,
+      });
+      return (rows as unknown as Array<{ filtersKey: string }>).map((row) => row.filtersKey);
+    },
+
+    async insertEvents(rows) {
+      if (rows.length === 0) return;
+      await MetricEventModel.bulkCreate(
+        rows.map((row) => ({ ...row })),
+        { returning: false },
+      );
+    },
+
+    async insertSearch(row) {
+      await SearchEventModel.create({ ...row });
+    },
+
+    async recordRejections(tenantId, day, counts) {
+      const { transaction } = requireContext();
+      for (const [reason, count] of Object.entries(counts) as Array<
+        [MetricRejectionReason, number]
+      >) {
+        if (!count || count < 1) continue;
+        await sequelize.query(
+          `INSERT INTO "MetricRejection" ("tenantId", "day", "reason", "layer", "count")
+           VALUES ($1::uuid, $2::date, $3, $4::smallint, $5::integer)
+           ON CONFLICT ("tenantId", "day", "reason")
+           DO UPDATE SET "count" = "MetricRejection"."count" + EXCLUDED."count", "updatedAt" = now()`,
+          {
+            bind: [tenantId, day, reason, METRIC_REJECTION_LAYER[reason], count],
+            type: QueryTypes.INSERT,
+            transaction,
+          },
+        );
+      }
+    },
+
+    async ownHosts(tenantId) {
+      const tenant = await TenantModel.findOne({
+        where: { id: tenantId },
+        attributes: ["domain", "siteUrl"],
+      });
+      const hosts: string[] = [];
+      if (tenant?.domain) hosts.push(tenant.domain.toLowerCase());
+      if (tenant?.siteUrl) {
+        try {
+          hosts.push(new URL(tenant.siteUrl).hostname.toLowerCase());
+        } catch {
+          // URL mal formada: se ignora (solo sirve para no contar el referrer propio).
+        }
+      }
+      return hosts;
+    },
+  };
+}

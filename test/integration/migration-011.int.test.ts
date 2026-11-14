@@ -3,7 +3,7 @@ import type { Sequelize } from "sequelize";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createMigrator } from "../../src/db/migrator.js";
 import { expectSqlState } from "../../test-utils/db-context.js";
-import { connectSequelize, MIGRATIONS_AFTER_017 } from "../../test-utils/migrations.js";
+import { connectSequelize, migrationsFrom, revertedDownTo } from "../../test-utils/migrations.js";
 import { startPostgres, type TestPostgres } from "../../test-utils/postgres.js";
 
 describe("migracion 011 · titular unico, paso TOTP y marca de 2FA de la sesion (Postgres real)", () => {
@@ -80,17 +80,10 @@ describe("migracion 011 · titular unico, paso TOTP y marca de 2FA de la sesion 
 
   it("`down` quita columnas e indice; `up` los restaura y marca las sesiones de superadmin existentes", async () => {
     const api = createMigrator(sequelize);
-    // La 017 (TenantSite), la 016, la 015 (inventario), la 014 y la 013 (catalogos) van encima de la 011: se revierten primero.
-    const reverted = await api.down({ step: 6 + MIGRATIONS_AFTER_017.length });
-    expect(reverted.map((m) => m.name)).toEqual([
-      ...[...MIGRATIONS_AFTER_017].reverse(),
-      "017-tenant-site",
-      "016-property-media-unique",
-      "015-inventory",
-      "014-catalog-alias-names",
-      "013-catalog",
-      "011-auth-hardening",
-    ]);
+    // Todo lo posterior a la 011 va encima: se revierte primero.
+    const toRevert = revertedDownTo("011-auth-hardening");
+    const reverted = await api.down({ step: toRevert.length });
+    expect(reverted.map((m) => m.name)).toEqual(toRevert);
     expect(await columns()).toEqual([]);
     expect(await ownerIndex()).toEqual([]);
     // Sin el indice, la base admite dos titulares (lo que la 011 corrige).
@@ -124,15 +117,7 @@ describe("migracion 011 · titular unico, paso TOTP y marca de 2FA de la sesion 
     // ...se corrige el dato y vuelve a subir.
     await migrator.query(`DELETE FROM "User" WHERE "emailNorm" = 'b-owner-dup@example.com'`);
     const applied = await api.up();
-    expect(applied.map((m) => m.name)).toEqual([
-      "011-auth-hardening",
-      "013-catalog",
-      "014-catalog-alias-names",
-      "015-inventory",
-      "016-property-media-unique",
-      "017-tenant-site",
-      ...MIGRATIONS_AFTER_017,
-    ]);
+    expect(applied.map((m) => m.name)).toEqual(migrationsFrom("011-auth-hardening"));
     expect(await columns()).toEqual(["RefreshToken.mfaVerifiedAt", "User.totpLastStep"]);
     expect(await ownerIndex()).toHaveLength(1);
 

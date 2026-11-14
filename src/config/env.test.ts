@@ -87,6 +87,10 @@ describe("loadEnv", () => {
       PUBLIC_RATE_LIMIT_TENANT_PER_MINUTE: 1_200,
       PUBLIC_HEAVY_RATE_LIMIT_IP_PER_MINUTE: 3_000,
       PUBLIC_HEAVY_RATE_LIMIT_TENANT_PER_MINUTE: 300,
+      METRICS_RATE_LIMIT_IP_PER_MINUTE: 30_000,
+      METRICS_RATE_LIMIT_TENANT_PER_MINUTE: 3_000,
+      METRICS_VISITOR_MAX_EVENTS_PER_MINUTE: 60,
+      METRICS_DUPLICATE_WINDOW_MS: 10_000,
       MEDIA_GLOBAL_RATE_LIMIT_PER_HOUR: 1500,
       MEDIA_VERIFY_CONCURRENCY: 4,
       MEDIA_VERIFY_BUDGET_MS: 3000,
@@ -493,12 +497,30 @@ describe("loadEnv", () => {
     expect(() => loadEnv({ ...prod, PUBLIC_LOCATION_SECRET: "corta" })).toThrow(
       /PUBLIC_LOCATION_SECRET.*32 bytes/,
     );
-    const ok = loadEnv({ ...prod, PUBLIC_LOCATION_SECRET: locationSecret });
+    const ok = loadEnv({
+      ...prod,
+      PUBLIC_LOCATION_SECRET: locationSecret,
+    });
     expect(requireSecurityEnv(ok).publicLocationSecret).toBe(locationSecret);
     const dev = requireSecurityEnv(
       loadEnv({ ...valid, ...secretsOnly, MEDIA_STORAGE: "fake", TURNSTILE_VERIFIER: "fake" }),
     );
     expect(Buffer.byteLength(dev.publicLocationSecret)).toBeGreaterThanOrEqual(32);
+  });
+
+  it("limites de la ingesta de metricas: sobreescribibles y validados", () => {
+    expect(
+      loadEnv({
+        ...valid,
+        METRICS_VISITOR_MAX_EVENTS_PER_MINUTE: "30",
+        METRICS_DUPLICATE_WINDOW_MS: "5000",
+      }),
+    ).toMatchObject({
+      METRICS_VISITOR_MAX_EVENTS_PER_MINUTE: 30,
+      METRICS_DUPLICATE_WINDOW_MS: 5000,
+    });
+    expect(() => loadEnv({ ...valid, METRICS_VISITOR_MAX_EVENTS_PER_MINUTE: "0" })).toThrow();
+    expect(() => loadEnv({ ...valid, METRICS_DUPLICATE_WINDOW_MS: "100" })).toThrow();
   });
 
   it("PASSWORD_HASH_MAX_QUEUE: por defecto 64, validado", () => {

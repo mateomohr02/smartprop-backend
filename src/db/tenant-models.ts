@@ -69,6 +69,14 @@ export const MODEL_REGISTRY = {
   Lead: { scope: "tenant-column", appPrivileges: ["SELECT", "INSERT", "UPDATE"] },
   LeadActivity: { scope: "tenant-column", appPrivileges: ["SELECT", "INSERT"] },
   Visit: { scope: "tenant-column", appPrivileges: ["SELECT", "INSERT", "UPDATE"] },
+  // Metricas (M6-02, migraciones 020 y 021). Sin acceso de superadmin ni de system (D20 no les da metricas
+  // crudas). `MetricEvent` es append-only y particionada por dia UTC: sus particiones heredan los privilegios.
+  MetricEvent: { scope: "tenant-column", appPrivileges: ["SELECT", "INSERT"] },
+  MetricRejection: { scope: "tenant-column" },
+  SearchEvent: { scope: "tenant-column" },
+  // Sal diaria del hash del visitante (M6-02, migracion 021): global SIN RLS ni tenantId, solo la sal aleatoria
+  // de cada dia (sin datos personales). Excepcion justificada del catalogo de aislamiento (ver catalog.iso.test).
+  DailySalt: { scope: "global", appPrivileges: ["SELECT", "INSERT", "DELETE"] },
   LoginRateLimit: { scope: "global" },
   Country: { scope: "global", globalRls: "read-all" },
   Province: { scope: "global", globalRls: "read-all" },

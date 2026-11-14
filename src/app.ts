@@ -25,6 +25,10 @@ import type {
   SiteFeatureSource,
 } from "./modules/public-site/public-site.config.js";
 import { registerPublicSiteRoutes } from "./modules/public-site/public-site.routes.js";
+import type { MetricsConfig } from "./modules/metrics/metrics.config.js";
+import { registerMetricsRoutes } from "./modules/metrics/metrics.routes.js";
+import { DbDailySaltProvider } from "./modules/metrics/metrics.visitor.js";
+import { createDailySaltRepository } from "./db/repositories/daily-salt.repository.js";
 import { registerUserRoutes } from "./modules/user/user.routes.js";
 import { createHealthService, type HealthCheck } from "./modules/health/health.service.js";
 import { registerHealthRoutes } from "./modules/health/health.routes.js";
@@ -79,6 +83,13 @@ export interface SecurityDeps {
     features?: SiteFeatureSource;
     config?: Partial<PublicSiteConfig>;
   };
+  /**
+   * Ingesta de metricas (M6-02): `POST /public/events` y `/public/searches`. La sal diaria del hash del visitante
+   * vive en `DailySalt`; `saltSequelize` es la conexion con la que se lee y escribe (por defecto la de la API;
+   * `server.ts` pasa la del rate limit para no competir con el pool de las transacciones de tenant). Sin esto las
+   * rutas no se registran (arneses que no las prueban); `server.ts` siempre lo pasa.
+   */
+  metrics?: { saltSequelize?: Sequelize; config?: Partial<MetricsConfig> };
   /**
    * CRM de leads (M5-02): formulario publico `POST /public/leads` y rutas del panel. `turnstile` es el verificador
    * de Cloudflare (real o falso). Sin esto las rutas de leads no se registran (arneses que no las prueban);
@@ -200,6 +211,16 @@ export function registerModuleRoutes(
       locationKey: security.publicSite.locationKey,
       features: security.publicSite.features,
       config: security.publicSite.config,
+    });
+  }
+  if (security.metrics) {
+    registerMetricsRoutes(registry, {
+      sequelize: security.sequelize,
+      clock: deps.clock,
+      salts: new DbDailySaltProvider(
+        createDailySaltRepository(security.metrics.saltSequelize ?? security.sequelize),
+      ),
+      config: security.metrics.config,
     });
   }
   if (security.leads) {

@@ -1,5 +1,6 @@
 import type { Client } from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { METRIC_PARTITION_NAME_REGEX } from "../../src/db/metric-partitions.js";
 import { tenantIsolationPolicy } from "../../src/db/rls.js";
 import { MODEL_REGISTRY, type ModelRegistration } from "../../src/db/tenant-models.js";
 import { countRows, expectSqlState, inContext } from "../../test-utils/db-context.js";
@@ -21,6 +22,9 @@ const CATALOG_ADMIN_TABLES = [
   "Province",
   "RoomType",
 ];
+
+/** Particiones diarias de `MetricEvent` (M6-02): heredan privilegios del padre y llevan su propio RLS. */
+const isPartition = (table: string): boolean => METRIC_PARTITION_NAME_REGEX.test(table);
 
 describe("aislamiento · roles, RLS y privilegios (Postgres real, rol app)", () => {
   let pg: TestPostgres;
@@ -108,7 +112,9 @@ describe("aislamiento · roles, RLS y privilegios (Postgres real, rol app)", () 
             [tablename, privilege],
           );
           // Los privilegios reducidos se declaran en MODEL_REGISTRY (appPrivileges) y se comparan con la base.
-          const registration = (MODEL_REGISTRY as Record<string, ModelRegistration>)[tablename];
+          const registration = (MODEL_REGISTRY as Record<string, ModelRegistration>)[
+            isPartition(tablename) ? "MetricEvent" : tablename
+          ];
           const expected: readonly string[] =
             tablename === "Tenant"
               ? ["SELECT", "INSERT", "UPDATE"]
@@ -190,7 +196,7 @@ describe("aislamiento · roles, RLS y privilegios (Postgres real, rol app)", () 
 
   describe("catalogo: RLS habilitado y forzado (toda tabla con tenantId)", () => {
     it("la lista generada desde pg_class incluye las tablas de tenant conocidas", () => {
-      expect(rlsTables).toEqual(
+      expect(rlsTables.filter((table) => !isPartition(table))).toEqual(
         [
           "AuditLog",
           "Consent",
@@ -202,6 +208,8 @@ describe("aislamiento · roles, RLS y privilegios (Postgres real, rol app)", () 
           "Listing",
           "ListingStatusHistory",
           "ListingTranslation",
+          "MetricEvent",
+          "MetricRejection",
           "OutboxJob",
           "PasswordResetToken",
           "Property",
@@ -209,12 +217,18 @@ describe("aislamiento · roles, RLS y privilegios (Postgres real, rol app)", () 
           "PropertyMedia",
           "PropertyRoom",
           "RefreshToken",
+          "SearchEvent",
           "Tenant",
           "TenantSite",
           "User",
           "Visit",
         ].sort(),
       );
+    });
+
+    it("las particiones diarias de MetricEvent existen y estan incluidas en el catalogo de RLS", () => {
+      const partitions = rlsTables.filter(isPartition);
+      expect(partitions.length).toBeGreaterThanOrEqual(9);
     });
 
     it("toda tabla con columna tenantId (y Tenant) tiene RLS habilitado, forzado y una politica de aislamiento", async () => {
@@ -276,7 +290,7 @@ describe("aislamiento · roles, RLS y privilegios (Postgres real, rol app)", () 
 
   describe("SEC-10 · sin app.tenant_id el rol app no ve filas", () => {
     it("cada tabla de tenant devuelve 0 filas aunque tenga datos (generado desde pg_class)", async () => {
-      for (const table of rlsTables) {
+      for (const table of rlsTables.filter((name) => !isPartition(name))) {
         expect(
           await countRows(migrator, table),
           `${table}: la siembra debe tener filas`,
@@ -307,13 +321,36 @@ describe("aislamiento · roles, RLS y privilegios (Postgres real, rol app)", () 
       }
     });
 
+    it("las particiones de MetricEvent (consulta directa) aplican su propio RLS: sin tenant 0 filas; con tenant, solo las propias", async () => {
+      const partitions = rlsTables.filter(isPartition);
+      let withData = 0;
+      for (const table of partitions) {
+        const total = await countRows(migrator, table);
+        withData += total > 0 ? 1 : 0;
+        expect(await countRows(app, table), `${table} filtra filas sin tenant`).toBe(0);
+        for (const [mine, other] of [
+          [seed.a.id, seed.b.id],
+          [seed.b.id, seed.a.id],
+        ] as const) {
+          await inContext(app, { tenantId: mine }, async (c) => {
+            expect(await countRows(c, table, `"tenantId" = '${other}'`), table).toBe(0);
+            expect(await countRows(c, table), table).toBe(
+              await countRows(c, table, `"tenantId" = '${mine}'`),
+            );
+          });
+        }
+      }
+      // La siembra (hoy, UTC) cae en una particion: la prueba no es vacua.
+      expect(withData).toBeGreaterThan(0);
+    });
+
     it("con el tenant A solo se ven filas de A; con B, solo las de B", async () => {
       for (const [mine, other] of [
         [seed.a.id, seed.b.id],
         [seed.b.id, seed.a.id],
       ] as const) {
         await inContext(app, { tenantId: mine }, async (c) => {
-          for (const table of rlsTables) {
+          for (const table of rlsTables.filter((name) => !isPartition(name))) {
             const column = table === "Tenant" ? "id" : "tenantId";
             expect(await countRows(c, table, `"${column}" = '${mine}'`), table).toBeGreaterThan(0);
             expect(await countRows(c, table, `"${column}" = '${other}'`), table).toBe(0);

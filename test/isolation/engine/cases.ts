@@ -67,6 +67,8 @@ export interface PublicCase {
   expectOwnMarkers?: (world: IsolationWorld) => string[];
   /** Textos de B (ademas de los ids del mundo) que ninguna respuesta de A puede contener. */
   forbidMarkers?: (world: IsolationWorld) => string[];
+  /** User-agent del visitante firmado, si la ruta lo exige (`POST /public/searches`). */
+  userAgent?: string;
 }
 
 /** Webhook: la verificacion del origen es propia; el caso exige que un request sin credenciales se rechace. */

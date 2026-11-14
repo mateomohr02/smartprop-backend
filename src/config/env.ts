@@ -173,6 +173,13 @@ const EnvSchema = z.object({
   /** Presupuesto APARTE y mas estricto de las rutas costosas: listado, mapa y sitemap. */
   PUBLIC_HEAVY_RATE_LIMIT_IP_PER_MINUTE: z.coerce.number().int().min(1).default(3_000),
   PUBLIC_HEAVY_RATE_LIMIT_TENANT_PER_MINUTE: z.coerce.number().int().min(1).default(300),
+  /** Ingesta de metricas (M6-02): pedidos por minuto por IP (antes de la firma) y por tenant (despues). */
+  METRICS_RATE_LIMIT_IP_PER_MINUTE: z.coerce.number().int().min(1).default(30_000),
+  METRICS_RATE_LIMIT_TENANT_PER_MINUTE: z.coerce.number().int().min(1).default(3_000),
+  /** Capa 4 de D3: eventos por minuto de un mismo visitante a partir de los cuales se descartan (a calibrar). */
+  METRICS_VISITOR_MAX_EVENTS_PER_MINUTE: z.coerce.number().int().min(1).default(60),
+  /** Ventana (ms) de deduplicacion: mismo visitante + tipo + entidad = un evento. */
+  METRICS_DUPLICATE_WINDOW_MS: z.coerce.number().int().min(1000).max(60_000).default(10_000),
   /** Registros por hora de TODA la API contra la Admin API de Cloudinary (cuota de la cuenta). */
   MEDIA_GLOBAL_RATE_LIMIT_PER_HOUR: z.coerce.number().int().min(1).default(1500),
   /** Verificaciones simultaneas contra Cloudinary por proceso (retienen una conexion del pool; sin cola). */
@@ -499,6 +506,12 @@ const WorkerEnvSchema = z
     /** Barrido de huerfanos de Cloudinary: cada cuanto corre (ms) y antiguedad minima de un archivo para borrarlo (horas). */
     WORKER_MEDIA_SWEEP_INTERVAL_MS: PositiveInt(86_400_000),
     MEDIA_ORPHAN_GRACE_HOURS: PositiveInt(24),
+    /**
+     * Horizonte de las particiones diarias de `MetricEvent` (M6-02): cada cuanto el worker, SOLO LEYENDO, mide los dias
+     * que quedan con particion (ms). Alerta si quedan < 60 y, al arrancar en produccion, falla si quedan < 3. Las particiones
+     * las crea `db:ensure-partitions` con el rol de migraciones en cada despliegue; el worker no tiene credencial de DDL.
+     */
+    WORKER_METRICS_HORIZON_CHECK_INTERVAL_MS: PositiveInt(86_400_000),
     /** Cuenta de Cloudinary (las mismas variables de la API). Sin ellas el barrido de huerfanos no se programa. */
     CLOUDINARY_CLOUD_NAME: z.string().min(1).optional(),
     CLOUDINARY_API_KEY: z.string().min(1).optional(),

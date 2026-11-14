@@ -5,6 +5,7 @@ import { AuditLogModel } from "./audit-log.model.js";
 import { ConsentModel } from "./consent.model.js";
 import { ContactModel } from "./contact.model.js";
 import { CountryModel } from "./country.model.js";
+import { DailySaltModel } from "./daily-salt.model.js";
 import { DepartmentModel } from "./department.model.js";
 import { ErrorLogModel } from "./error-log.model.js";
 import { InvitationModel } from "./invitation.model.js";
@@ -15,6 +16,8 @@ import { ListingStatusHistoryModel } from "./listing-status-history.model.js";
 import { ListingTranslationModel } from "./listing-translation.model.js";
 import { LocalityModel } from "./locality.model.js";
 import { LoginRateLimitModel } from "./login-rate-limit.model.js";
+import { MetricEventModel } from "./metric-event.model.js";
+import { MetricRejectionModel } from "./metric-rejection.model.js";
 import { NeighborhoodModel } from "./neighborhood.model.js";
 import { OutboxJobModel } from "./outbox-job.model.js";
 import { PasswordResetTokenModel } from "./password-reset-token.model.js";
@@ -26,6 +29,7 @@ import { PropertyTypeModel } from "./property-type.model.js";
 import { ProvinceModel } from "./province.model.js";
 import { RefreshTokenModel } from "./refresh-token.model.js";
 import { RoomTypeModel } from "./room-type.model.js";
+import { SearchEventModel } from "./search-event.model.js";
 import { TenantModel } from "./tenant.model.js";
 import { TenantSiteModel } from "./tenant-site.model.js";
 import { UserModel } from "./user.model.js";
@@ -37,6 +41,7 @@ export {
   ConsentModel,
   ContactModel,
   CountryModel,
+  DailySaltModel,
   DepartmentModel,
   ErrorLogModel,
   InvitationModel,
@@ -47,6 +52,8 @@ export {
   ListingTranslationModel,
   LocalityModel,
   LoginRateLimitModel,
+  MetricEventModel,
+  MetricRejectionModel,
   NeighborhoodModel,
   OutboxJobModel,
   PasswordResetTokenModel,
@@ -58,6 +65,7 @@ export {
   ProvinceModel,
   RefreshTokenModel,
   RoomTypeModel,
+  SearchEventModel,
   TenantModel,
   TenantSiteModel,
   UserModel,
@@ -92,6 +100,12 @@ export function initModels(sequelize: Sequelize) {
     LeadModel,
     LeadActivityModel,
     VisitModel,
+    // Metricas (M6-02): eventos crudos, rechazos y busquedas; modelos de tenant con guard y RLS.
+    MetricEventModel,
+    MetricRejectionModel,
+    SearchEventModel,
+    // Sal diaria del visitante (global, sin RLS): ver tenant-models.ts.
+    DailySaltModel,
     // Catalogos globales (D9): sin tenantId, con RLS propia (ver tenant-models.ts y la migracion 013).
     CountryModel,
     ProvinceModel,

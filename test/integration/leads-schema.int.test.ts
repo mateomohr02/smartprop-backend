@@ -22,7 +22,7 @@ import { createMigrator } from "../../src/db/migrator.js";
 import { TenantGuardError } from "../../src/db/tenant-guard.js";
 import { withTenantContext } from "../../src/shared/tenancy/index.js";
 import { expectSqlState, inContext } from "../../test-utils/db-context.js";
-import { connectSequelize } from "../../test-utils/migrations.js";
+import { connectSequelize, migrationsFrom, revertedDownTo } from "../../test-utils/migrations.js";
 import { startPostgres, type TestPostgres } from "../../test-utils/postgres.js";
 
 /**
@@ -205,11 +205,10 @@ describe("migraciones 018 y 019 · CRM (Postgres real)", () => {
 
     it("down quita las 5 tablas (en orden inverso) y up las restaura", async () => {
       const api = createMigrator(sequelize);
-      const reverted = await api.down({ step: 2 });
-      expect(reverted.map((m) => m.name)).toEqual([
-        "019-crm-activities-visits",
-        "018-crm-contacts-leads",
-      ]);
+      // Lo posterior a la 019 (metricas...) va encima: se revierte primero.
+      const toRevert = revertedDownTo("018-crm-contacts-leads");
+      const reverted = await api.down({ step: toRevert.length });
+      expect(reverted.map((m) => m.name)).toEqual(toRevert);
       expect(
         await scalar<number>(
           `SELECT count(*)::int AS v FROM pg_tables WHERE schemaname = 'public' AND tablename = ANY($1)`,
@@ -217,10 +216,7 @@ describe("migraciones 018 y 019 · CRM (Postgres real)", () => {
         ),
       ).toBe(0);
       const applied = await api.up();
-      expect(applied.map((m) => m.name)).toEqual([
-        "018-crm-contacts-leads",
-        "019-crm-activities-visits",
-      ]);
+      expect(applied.map((m) => m.name)).toEqual(migrationsFrom("018-crm-contacts-leads"));
       expect(
         await scalar<number>(
           `SELECT count(*)::int AS v FROM pg_tables WHERE schemaname = 'public' AND tablename = ANY($1)`,

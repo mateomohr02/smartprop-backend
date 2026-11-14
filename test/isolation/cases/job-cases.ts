@@ -7,6 +7,8 @@ import { createDefaultCatalogReferenceRegistry } from "../../../src/modules/cata
 import { createAesGcmCipher } from "../../../src/shared/crypto/index.js";
 import { createRevalidateHandler } from "../../../src/worker/handlers/revalidate.handler.js";
 import { reassignMergedNeighborhoods } from "../../../src/worker/jobs/reassign-neighborhoods.js";
+import { checkMetricPartitionHorizon } from "../../../src/worker/jobs/check-metric-partition-horizon.js";
+import { createErrorLogService } from "../../../src/shared/errorlog/index.js";
 import { sweepMediaOrphans } from "../../../src/worker/jobs/sweep-media-orphans.js";
 import { tenantColumnTables } from "../../../src/db/tenant-models.js";
 import type { JobContext, JobHandler } from "../../../src/shared/outbox/index.js";
@@ -172,6 +174,18 @@ export const OUTBOX_JOB_CASES: Record<OutboxJobType, JobCase> = {
   admin_alert: reference("Alerta al superadmin; puede ser global (TODO: handler real, M9).", true),
 };
 
+async function expectHorizonAlert(world: IsolationWorld): Promise<void> {
+  const { rows } = await world.migrator.query<{ tenantId: string | null; message: string }>(
+    `SELECT "tenantId", "message" FROM "ErrorLog" WHERE "errorType" LIKE 'MetricPartitionHorizon%'`,
+  );
+  expect(rows.length, "la verificacion no dejo su alerta").toBeGreaterThan(0);
+  for (const row of rows) {
+    // Alerta global (sin tenant) y sin ningun dato personal.
+    expect(row.tenantId).toBeNull();
+    expect(row.message).not.toMatch(/@|\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}/);
+  }
+}
+
 /** Tipos de job que la suite exige cubrir. */
 export const REQUIRED_JOB_TYPES: readonly string[] = OUTBOX_JOB_TYPES;
 
@@ -195,6 +209,39 @@ export interface CronCase {
  * agregar aca su caso (la suite lo exige).
  */
 export const CRON_CASES: Record<string, CronCase> = {
+  "metrics-horizon": {
+    description:
+      "Horizonte de particiones de MetricEvent (SOLO LECTURA del catalogo, sin recorrer tenants): alerta en ErrorLog global y no toca ninguna fila de metricas de A ni de B.",
+    async prepare(world) {
+      // Un alerta previa no cuenta: se mide que la corrida deja el registro.
+      await world.migrator.query(
+        `DELETE FROM "ErrorLog" WHERE "errorType" = 'MetricPartitionHorizonLow'`,
+      );
+    },
+    async run(world, clock) {
+      const errorLog = createErrorLogService({ sequelize: world.sequelize, clock });
+      const result = await checkMetricPartitionHorizon(
+        { sequelize: world.sequelize, errorLog },
+        clock,
+      );
+      // El mundo de pruebas solo tiene particiones de la semana: el horizonte es bajo y debe alertar.
+      expect(result.level).not.toBe("ok");
+    },
+    async verify(world) {
+      await expectHorizonAlert(world);
+    },
+    async verifyAll(world) {
+      await expectHorizonAlert(world);
+      // Las filas de metricas de ambos tenants siguen intactas.
+      for (const tenant of [world.seed.a, world.seed.b]) {
+        const { rows } = await world.migrator.query<{ n: string }>(
+          `SELECT count(*) AS n FROM "MetricEvent" WHERE "tenantId" = $1`,
+          [tenant.id],
+        );
+        expect(Number(rows[0]!.n), "las filas de metricas no cambian").toBeGreaterThan(0);
+      }
+    },
+  },
   "catalog-reassign": {
     description:
       "Reasigna Property.neighborhoodId tras una fusion: una transaccion por tenant; solo A se mueve, el inmueble de B sigue en el alias.",

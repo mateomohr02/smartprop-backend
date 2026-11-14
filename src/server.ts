@@ -145,6 +145,16 @@ function main(): void {
         },
         // TODO(M8): sin `Subscription`/`TenantFeature` el sitio se sirve sin features (falla cerrado).
       },
+      metrics: {
+        // Conexion aparte (la del rate limit): la sal se escribe fuera de la transaccion del request.
+        saltSequelize: rateLimitSequelize,
+        config: {
+          ipPerMinute: env.METRICS_RATE_LIMIT_IP_PER_MINUTE,
+          tenantPerMinute: env.METRICS_RATE_LIMIT_TENANT_PER_MINUTE,
+          visitorMaxEventsPerMinute: env.METRICS_VISITOR_MAX_EVENTS_PER_MINUTE,
+          duplicateWindowMs: env.METRICS_DUPLICATE_WINDOW_MS,
+        },
+      },
       leads: {
         // Sin clave solo con NODE_ENV=test o TURNSTILE_VERIFIER=fake y base local (`requireSecurityEnv`): verificador falso.
         turnstile: createTurnstileVerifier(secrets.turnstileSecret),

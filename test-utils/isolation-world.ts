@@ -49,8 +49,9 @@ export interface SignOptions {
   body?: string;
   /** Segundos desde epoch; por defecto, el del reloj de prueba. */
   timestamp?: number;
-  /** IP del visitante firmada (`x-sp-client-ip`); solo las rutas que la exigen (`POST /public/leads`). */
+  /** IP y user-agent del visitante (ingesta de metricas, M6-02): viajan en headers y van DENTRO de la firma. */
   clientIp?: string;
+  userAgent?: string;
 }
 
 /**
@@ -100,7 +101,10 @@ export interface IsolationWorld {
 
 export async function startIsolationWorld(): Promise<IsolationWorld> {
   const rateLimitSalt = randomBytes(24).toString("hex");
-  const harness = await startAuthHarness({ rateLimitSalt });
+  const harness = await startAuthHarness({
+    rateLimitSalt,
+    metricPartitions: { from: "2026-11-10", to: "2026-11-13" },
+  });
   const { pg, migrator, sequelize, clock, cipher, jwt } = harness;
   const appClient = await pg.connect("app");
   const siteKeys: Record<TenantKey, string> = { a: "", b: "" };
@@ -138,6 +142,8 @@ export async function startIsolationWorld(): Promise<IsolationWorld> {
         publicSite: { locationKey: randomBytes(32), features: ALLOW_ALL_SITE_FEATURES },
         // CRM de leads (M5-02): formulario publico y rutas del panel, con Turnstile FALSO (nunca se llama a Cloudflare).
         leads: { turnstile: new FakeTurnstileVerifier() },
+        // Ingesta de metricas (M6-02) con el cableado de produccion.
+        metrics: {},
       },
       ...(extraRoutes ? { extraRoutes } : {}),
     });
@@ -238,6 +244,7 @@ export async function startIsolationWorld(): Promise<IsolationWorld> {
         tenantId: options.declaredTenantId,
         body: options.body ?? "",
         clientIp: options.clientIp,
+        userAgent: options.userAgent,
       });
       return {
         [SITE_HEADERS.tenantId]: options.declaredTenantId,
@@ -245,6 +252,7 @@ export async function startIsolationWorld(): Promise<IsolationWorld> {
         [SITE_HEADERS.nonce]: nonce,
         [SITE_HEADERS.signature]: signature,
         ...(options.clientIp === undefined ? {} : { [SITE_HEADERS.clientIp]: options.clientIp }),
+        ...(options.userAgent === undefined ? {} : { [SITE_HEADERS.userAgent]: options.userAgent }),
       };
     },
     async reset() {
