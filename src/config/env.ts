@@ -394,6 +394,23 @@ function cloudinarySettings(env: Env): CloudinarySettings | undefined {
   };
 }
 
+/** `https:` y host `api.resend.com`, sin credenciales, puerto ni ruta. */
+function isResendHttpsUrl(value: string): boolean {
+  try {
+    const url = new URL(value);
+    return (
+      url.protocol === "https:" &&
+      url.username === "" &&
+      url.password === "" &&
+      url.port === "" &&
+      url.hostname === "api.resend.com" &&
+      (url.pathname === "/" || url.pathname === "")
+    );
+  } catch {
+    return false;
+  }
+}
+
 /** `true` si la URL de Postgres apunta a esta misma maquina (localhost, 127.0.0.0/8 o ::1). */
 export function isLoopbackDatabaseUrl(url: string): boolean {
   try {
@@ -517,14 +534,61 @@ const WorkerEnvSchema = z
     CLOUDINARY_API_KEY: z.string().min(1).optional(),
     CLOUDINARY_API_SECRET: z.string().min(1).optional(),
     CLOUDINARY_API_BASE_URL: z.url().optional(),
+    /**
+     * Emails (M5-03). `RESEND_API_KEY` y `RESEND_API_BASE_URL` (el servidor de fakes en E2E) eligen el proveedor real;
+     * sin clave, fuera de produccion, el worker usa el envio FALSO en memoria (o con `EMAIL_SENDER=fake`). En
+     * produccion la clave, el remitente de respaldo y el destinatario de las alertas son obligatorios.
+     */
+    RESEND_API_KEY: z.string().min(1).optional(),
+    RESEND_API_BASE_URL: z.url().optional(),
+    EMAIL_SENDER: z.enum(["fake"]).optional(),
+    /** Remitente de SmartProp (dominio verificado) para los emails de leads de un tenant sin dominio verificado y para las alertas. */
+    EMAIL_FALLBACK_FROM_ADDRESS: z.email().optional(),
+    /** Destinatarios de `admin_alert` (separados por coma): una o mas direcciones de SmartProp. Nunca se lee un `User`. */
+    ADMIN_ALERT_EMAIL: z
+      .string()
+      .optional()
+      .transform((value) =>
+        (value ?? "")
+          .split(",")
+          .map((address) => address.trim())
+          .filter((address) => address.length > 0),
+      )
+      .pipe(z.array(z.email()).max(10)),
+    /** Tope de cada llamada al proveedor de email (ms); debe ser menor que `WORKER_LEASE_MS`. */
+    EMAIL_TIMEOUT_MS: PositiveInt(10_000),
+    /** Tope de confirmaciones al visitante por inmobiliaria y por hora (L03); las que exceden no se envian. */
+    LEAD_CONFIRMATION_PER_TENANT_PER_HOUR: PositiveInt(60),
   })
   .refine((env) => env.WORKER_BACKOFF_MAX_MS >= env.WORKER_BACKOFF_BASE_MS, {
     message: "WORKER_BACKOFF_MAX_MS debe ser >= WORKER_BACKOFF_BASE_MS",
     path: ["WORKER_BACKOFF_MAX_MS"],
   })
+  .refine((env) => env.EMAIL_TIMEOUT_MS < env.WORKER_LEASE_MS, {
+    message: "EMAIL_TIMEOUT_MS debe ser menor que WORKER_LEASE_MS",
+    path: ["EMAIL_TIMEOUT_MS"],
+  })
   .refine((env) => env.REVALIDATE_TIMEOUT_MS < env.WORKER_LEASE_MS, {
     message: "REVALIDATE_TIMEOUT_MS debe ser menor que WORKER_LEASE_MS",
     path: ["REVALIDATE_TIMEOUT_MS"],
+  })
+  .superRefine((env, ctx) => {
+    if (env.NODE_ENV !== "production") return;
+    const missing = (path: string, message: string): void => {
+      ctx.addIssue({ code: "custom", path: [path], message });
+    };
+    if (!env.RESEND_API_KEY) missing("RESEND_API_KEY", "es obligatoria en produccion");
+    if (!env.EMAIL_FALLBACK_FROM_ADDRESS) {
+      missing("EMAIL_FALLBACK_FROM_ADDRESS", "es obligatoria en produccion");
+    }
+    if (env.ADMIN_ALERT_EMAIL.length === 0) {
+      missing("ADMIN_ALERT_EMAIL", "es obligatoria en produccion");
+    }
+    if (env.EMAIL_SENDER) missing("EMAIL_SENDER", "no se admite en produccion (usa Resend real)");
+    // La clave firma pedidos HTTP: en produccion solo puede apuntar a Resend, por https.
+    if (env.RESEND_API_BASE_URL && !isResendHttpsUrl(env.RESEND_API_BASE_URL)) {
+      missing("RESEND_API_BASE_URL", "en produccion debe ser https://api.resend.com");
+    }
   })
   .refine(
     (env) =>

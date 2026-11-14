@@ -6,7 +6,8 @@ import { createOutboxRunner, HandlerRegistry } from "../../src/shared/outbox/ind
 import { createRevalidateHandler } from "../../src/worker/handlers/revalidate.handler.js";
 import { reassignMergedNeighborhoods } from "../../src/worker/jobs/reassign-neighborhoods.js";
 import { sweepMediaOrphans } from "../../src/worker/jobs/sweep-media-orphans.js";
-import { registerProvisionalHandlers } from "../../src/worker/provisional-handlers.js";
+import { FakeEmailSender } from "../../src/integrations/email/index.js";
+import { registerEmailHandlers } from "../../src/worker/handlers/index.js";
 import {
   cookieHeader,
   loginBody,
@@ -96,7 +97,15 @@ describe("worker · revalidacion L08, reasignacion de barrios y barrido de huerf
         maxAttempts,
       }),
     );
-    registerProvisionalHandlers(registry, logger);
+    registerEmailHandlers(registry, {
+      sequelize: h.sequelize,
+      sender: new FakeEmailSender(),
+      logger,
+      maxAttempts,
+      fallbackFromAddress: "avisos@smartprop.example.com",
+      confirmationPerTenantPerHour: 60,
+      adminAlertRecipients: ["alertas@smartprop.example.com"],
+    });
     return createOutboxRunner({
       sequelize: h.sequelize,
       registry,

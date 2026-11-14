@@ -25,6 +25,9 @@ describe("loadWorkerEnv", () => {
       WORKER_MEDIA_SWEEP_INTERVAL_MS: 86_400_000,
       MEDIA_ORPHAN_GRACE_HOURS: 24,
       WORKER_METRICS_HORIZON_CHECK_INTERVAL_MS: 86_400_000,
+      EMAIL_TIMEOUT_MS: 10_000,
+      ADMIN_ALERT_EMAIL: [],
+      LEAD_CONFIRMATION_PER_TENANT_PER_HOUR: 60,
     });
   });
 
@@ -48,5 +51,75 @@ describe("loadWorkerEnv", () => {
     expect(() =>
       loadWorkerEnv({ ...base, WORKER_BACKOFF_BASE_MS: "100", WORKER_BACKOFF_MAX_MS: "10" }),
     ).toThrow(/WORKER_BACKOFF_MAX_MS/);
+  });
+});
+
+describe("loadWorkerEnv · emails (M5-03)", () => {
+  const prod = {
+    ...base,
+    NODE_ENV: "production",
+    RESEND_API_KEY: "re_test",
+    EMAIL_FALLBACK_FROM_ADDRESS: "avisos@smartprop.example.com",
+    ADMIN_ALERT_EMAIL: "alertas@smartprop.example.com, otro@smartprop.example.com",
+  };
+
+  it("separa ADMIN_ALERT_EMAIL en direcciones y valida cada una", () => {
+    expect(loadWorkerEnv(prod).ADMIN_ALERT_EMAIL).toEqual([
+      "alertas@smartprop.example.com",
+      "otro@smartprop.example.com",
+    ]);
+    expect(() => loadWorkerEnv({ ...base, ADMIN_ALERT_EMAIL: "no-es-un-email" })).toThrow(
+      /ADMIN_ALERT_EMAIL/,
+    );
+  });
+
+  it("fuera de produccion no exige nada de email (usa el envio falso)", () => {
+    const env = loadWorkerEnv(base);
+    expect(env.RESEND_API_KEY).toBeUndefined();
+    expect(env.ADMIN_ALERT_EMAIL).toEqual([]);
+  });
+
+  it("en produccion exige la clave de Resend, el remitente de respaldo y ADMIN_ALERT_EMAIL", () => {
+    expect(() => loadWorkerEnv(prod)).not.toThrow();
+    for (const name of ["RESEND_API_KEY", "EMAIL_FALLBACK_FROM_ADDRESS", "ADMIN_ALERT_EMAIL"]) {
+      const { [name]: _removed, ...rest } = prod as Record<string, string>;
+      expect(() => loadWorkerEnv(rest)).toThrow(new RegExp(name));
+    }
+  });
+
+  it("en produccion no admite el envio falso ni una URL que no sea https://api.resend.com", () => {
+    expect(() => loadWorkerEnv({ ...prod, EMAIL_SENDER: "fake" })).toThrow(/EMAIL_SENDER/);
+    for (const url of [
+      "http://api.resend.com",
+      "https://evil.example.com",
+      "https://api.resend.com:8443",
+      "https://api.resend.com.evil.example.com",
+    ]) {
+      expect(() => loadWorkerEnv({ ...prod, RESEND_API_BASE_URL: url })).toThrow(
+        /RESEND_API_BASE_URL/,
+      );
+    }
+    expect(() =>
+      loadWorkerEnv({ ...prod, RESEND_API_BASE_URL: "https://api.resend.com" }),
+    ).not.toThrow();
+    // Fuera de produccion si puede apuntar al servidor de fakes.
+    expect(() =>
+      loadWorkerEnv({
+        ...base,
+        RESEND_API_KEY: "k",
+        RESEND_API_BASE_URL: "http://localhost:4010/resend",
+      }),
+    ).not.toThrow();
+  });
+
+  it("el tope de confirmaciones y el timeout se configuran y deben ser validos", () => {
+    expect(
+      loadWorkerEnv({ ...base, LEAD_CONFIRMATION_PER_TENANT_PER_HOUR: "5" })
+        .LEAD_CONFIRMATION_PER_TENANT_PER_HOUR,
+    ).toBe(5);
+    expect(() => loadWorkerEnv({ ...base, LEAD_CONFIRMATION_PER_TENANT_PER_HOUR: "0" })).toThrow(
+      EnvError,
+    );
+    expect(() => loadWorkerEnv({ ...base, EMAIL_TIMEOUT_MS: "60000" })).toThrow(/EMAIL_TIMEOUT_MS/);
   });
 });

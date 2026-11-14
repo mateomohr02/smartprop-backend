@@ -36,7 +36,7 @@ visitante** (`x-sp-client-ip` firmado) → **Turnstile** → Zod → **rate limi
   Un índice único parcial lo garantiza aun con consultas simultáneas.
 - Cada consulta suma una actividad `inquiry` (un reenvío idéntico también).
 - Emails por outbox (solo IDs, `OutboxJob` tipo `email`): `lead_new` en cada consulta; `lead_visitor_confirmation` solo si el lead
-  es nuevo **y** el contacto tiene email. El handler lo escribe M5-03.
+  es nuevo **y** el contacto tiene email. El handler es de M5-03 (ver abajo).
 
 ## Pipeline (L04)
 
@@ -51,8 +51,31 @@ reasignación, una fila de `AuditLog` (solo ids).
 - El honeypot y los rechazos de bot no se cuentan en `MetricRejection` (M6).
 - Anonimización a pedido y a los 24 meses (D6, RN-08): fuera de M5; necesitará `UPDATE` sobre `Contact`/`LeadActivity` (otra migración).
 
-## Criterios de aceptación para M5-03 (handler de email)
+## Emails (M5-03, `worker/handlers/email.handler.ts`)
 
 - Escapar `name` y `message` del visitante: plantilla de texto o lista blanca, **sin enlaces** del visitante. Prueba SEC de XSS/inyección
   en el email (un nombre o mensaje con HTML, `<script>` o URLs no llega al cuerpo como marcado ni como enlace).
 - Tope de confirmaciones al visitante por tenant y por hora dentro del handler (el límite del formulario no alcanza si hay muchos leads).
+
+Implementado en M5-03 (los criterios de arriba son los que cumple):
+
+- El handler recibe solo `leadId` y `activityId`; abre una transaccion corta con el `app.tenant_id` del job y lee ahi
+  nombre, mensaje, contacto, remitente y destinatarios (`db/repositories/lead-email.repository.ts`). La llamada al
+  proveedor corre fuera de la transaccion. El mensaje y el nombre nunca se guardan ni se loguean fuera de esa lectura.
+- Contenido de **solo texto plano** (`email-content.ts`): nombre y mensaje pasan por `neutralizeVisitorText` (sin
+  control ni bidi, `<`/`>` neutralizados, **todo enlace reemplazado por `[enlace omitido]`**); el asunto y el
+  remitente nunca llevan texto del visitante; la confirmacion no repite el mensaje. Prueba SEC-06 de XSS en
+  `email.test`/`email-content.test`/`email-leads.int.test`.
+- Destinatarios del aviso: el agente asignado si esta activo; si no, el dueno y los administradores activos (un
+  mensaje por destinatario; cada uno ve solo su direccion).
+- Remitente (L03): el dominio del tenant solo si `Tenant.emailDomainStatus = 'verified'`, hay `emailFromAddress` y
+  pertenece al dominio propio del tenant; si no, el dominio de respaldo de SmartProp (`EMAIL_FALLBACK_FROM_ADDRESS`) con
+  el nombre de la inmobiliaria. `Reply-To` (`Tenant.emailReplyTo`) solo en lo que recibe el visitante.
+- **Tope de confirmaciones** por tenant y por hora (`LEAD_CONFIRMATION_PER_TENANT_PER_HOUR`, 60 por defecto): la
+  confirmacion se omite (el job termina `done`) si el lead es el n-esimo del formulario con email de ese tenant en la
+  hora que termina en su `createdAt` y n supera el tope. Se calcula desde columnas con el reloj inyectado: la decision
+  es la misma en cada reintento y no hay tabla nueva. Aproximacion: los leads omitidos tambien cuentan en la ventana, y
+  el aviso a la inmobiliaria nunca se topa.
+- Reintentos con backoff (del runner) y, en el ultimo intento fallido, un `admin_alert` del tenant
+  (`email.delivery_failed`, solo ids) igual que la revalidacion.
+- Un contacto anonimizado (sin email) antes del envio: la confirmacion se omite y el job termina `done`.

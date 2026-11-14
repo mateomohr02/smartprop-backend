@@ -117,10 +117,13 @@ mantenerse por encima de dos ventanas.
      **sin tenant** (`type: "admin_alert"`, solo INSERT bajo el contexto `superadmin`, D20) con
      `idempotencyKey = superadmin-2fa-locked:<userId>:<inicio del bloqueo en ms>` y payload
      `{ template: "superadmin_2fa_locked", userId, kind: "lock_first" | "lock_repeat" }`. Sin email, IP ni codigo.
-     **El handler real del email no existe todavia** (hito posterior): el job queda `pending` y el runner lo
-     reintenta con backoff (`NoHandler`) hasta que se registre. Plantilla para quien lo implemente:
-     `superadmin_2fa_locked` → email a la cuenta del superadmin (`userId`) diciendo que su 2FA se bloqueo y por
-     cuanto tiempo (1 h si `kind = lock_first`, 24 h si `lock_repeat`), con el consejo de revisar la cuenta.
+     **El handler real existe desde M5-03** (`worker/handlers/admin-alert.handler.ts`, cierra D21.1): envia un email de
+     texto plano desde el dominio de SmartProp a `ADMIN_ALERT_EMAIL` (variable del entorno del worker; nunca se lee
+     un `User`) con el asunto "Bloqueo del 2FA del superadmin", el `userId` y el `kind` (`lock_first` = 1 h,
+     `lock_repeat` = 24 h): solo ids y etiquetas, sin email, IP ni codigo. Si el envio falla, el runner reintenta con
+     backoff y, agotados los intentos, el job queda `failed` (visible en `GET /admin/outbox?status=failed`). Sin
+     handler registrado, el runner marcaria el job `failed` tras `WORKER_MAX_ATTEMPTS` intentos (`NoHandler`); no queda
+     `pending` indefinidamente.
    - Queda `AuditLog` (sin tenant, solo IDs y una razon tecnica, nunca el codigo ni la contraseña):
      `auth.2fa_failed`, `auth.2fa_locked` (con `after: { level: "first" | "repeat", lockSeconds }`), `auth.2fa_succeeded`, `auth.superadmin_login` y, antes del 2FA,
      `auth.superadmin_login_failed` (contraseña incorrecta de la cuenta de superadmin).
