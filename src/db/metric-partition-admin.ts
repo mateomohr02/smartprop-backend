@@ -9,12 +9,14 @@ import {
 
 /**
  * Administrador de las particiones diarias de `MetricEvent`: la unica pieza que ejecuta DDL contra la base
- * (el SQL crudo vive solo en `src/db`). Lo usa el job `metrics-partitions` del worker y las pruebas.
+ * (el SQL crudo vive solo en `src/db`). Lo usa el comando `db:ensure-partitions` (rol de migraciones, en cada
+ * despliegue) y las pruebas. El worker y la API NUNCA lo usan: no llevan credencial de DDL.
  *
- * Necesita un rol que pueda crear tablas, y el rol `app` NO puede (D18: sin `CREATE`). Por eso abre su PROPIA
- * conexion con la URL que recibe (en produccion, `PARTITION_ADMIN_DATABASE_URL`: el rol dueño), corta, por
- * operacion, y la cierra: no hay un pool con privilegios elevados abierto dentro del worker. Solo ejecuta las
- * sentencias de `metricPartitionStatements`, cuyo nombre y fechas salen de un `DayKey` validado, nunca de un request.
+ * Abre su PROPIA conexion con la URL que recibe, por operacion, y la cierra. Cada lote corre en una transaccion
+ * con `SET LOCAL lock_timeout` y `SET LOCAL statement_timeout`: si el candado del padre no se consigue en 2 s (la
+ * ingesta tiene la tabla ocupada) o una sentencia tarda mas de 10 s, el lote falla entero (rollback) y el que
+ * llama reintenta; nunca se queda esperando un candado que frene los INSERT de la ingesta. Solo ejecuta las
+ * sentencias de `metricPartitionStatements`, cuyo nombre y fechas salen de un `DayKey` validado.
  */
 export interface PartitionAdmin {
   /** Dias que ya tienen particion. */
@@ -22,6 +24,10 @@ export interface PartitionAdmin {
   /** Crea (RLS y privilegios incluidos) las particiones de `days`, todas o ninguna. */
   createPartitions(days: readonly DayKey[]): Promise<void>;
 }
+
+/** Tiempos de la transaccion de DDL (ver arriba). */
+export const PARTITION_LOCK_TIMEOUT = "2s";
+export const PARTITION_STATEMENT_TIMEOUT = "10s";
 
 export function createPgPartitionAdmin(connectionString: string): PartitionAdmin {
   const withClient = async <T>(fn: (client: Client) => Promise<T>): Promise<T> => {
@@ -52,6 +58,8 @@ export function createPgPartitionAdmin(connectionString: string): PartitionAdmin
       withClient(async (client) => {
         await client.query("BEGIN");
         try {
+          await client.query(`SET LOCAL lock_timeout = '${PARTITION_LOCK_TIMEOUT}'`);
+          await client.query(`SET LOCAL statement_timeout = '${PARTITION_STATEMENT_TIMEOUT}'`);
           for (const day of days) {
             // Un nombre que no calza con el dia pedido seria un bug: se corta antes de ejecutar nada.
             if (!METRIC_PARTITION_NAME_REGEX.test(metricPartitionName(day))) {

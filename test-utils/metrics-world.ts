@@ -72,7 +72,6 @@ export async function startMetricsWorld(
       rateLimitSalt: randomBytes(24).toString("hex"),
       auth: { bcryptCost: 4, forgotMinDurationMs: 0, allowedOrigins: [PANEL_ORIGIN] },
       metrics: {
-        visitorSaltSecret: randomBytes(32).toString("hex"),
         ...(options.metrics ? { config: options.metrics } : {}),
       },
     },

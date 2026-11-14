@@ -19,6 +19,10 @@ La IP y el user-agent del visitante viajan en headers **dentro de la firma** (`v
 - `x-sp-user-agent`: user-agent del visitante. **Obligatorio solo en `/searches`** (el beacon lo lleva en `context.userAgent`, dentro del cuerpo firmado).
 - Si el request lleva alguno de los dos, la cadena firmada suma dos líneas al final: `…\n<SHA256(cuerpo)>\n<IP>\n<USER_AGENT>` (vacía la que falte). Sin ninguno, la cadena es la de siempre (el resto de las rutas no cambia). Agregar, quitar o cambiar uno de los dos invalida la firma (401).
 
+**No confundir con `client-ip.ts`.** `shared/http/client-ip.ts` resuelve la IP firmada `X-SP-Client-Ip/Ts/Sig` que manda el servidor de **SmartProp** (`apps/smartprop`: login y panel) para el rate limit; solo se usa en las superficies `auth`, `panel` y `admin`. `x-sp-client-ip` es **otro** mecanismo: lo manda el servidor del **sitio** de cada inmobiliaria, va dentro de la firma HMAC del sitio y solo lo lee la ingesta (la superficie `public` sigue limitando por `req.ip`). Los nombres se parecen a propósito del humano, no del código: no se comparten claves ni resolvers.
+
+**Criterio de aceptación para `apps/site` (M6-04):** la IP y el user-agent firmados deben salir **del request real del visitante** al servidor del sitio (encabezados de Vercel, `x-forwarded-for` resuelto con el número exacto de saltos, y su `user-agent`), **nunca del body ni de un dato que mande el navegador por el beacon**. Un beacon que declare su propia IP o user-agent en el body permitiría falsear el hash, esquivar `isbot` y la frecuencia. La API solo puede verificar que la firma cubre el valor, no que sea el del visitante: esa garantía es del sitio.
+
 ## Capas anti-bots (orden de L05; cada rechazo suma 1 a `MetricRejection`)
 
 | Orden | Capa de D3                                 | `reason`                | Dónde                                                    |
@@ -31,17 +35,32 @@ La IP y el user-agent del visitante viajan en headers **dentro de la firma** (`v
 
 Las capas 1, 2 y 5 de D3 (JS, visibilidad, preview/draft) son del navegador y del servidor del sitio. Clasificación de canal/plataforma/campaña (`classifyTraffic` de `shared`) **solo** en el evento de entrada, el que trae `signals` (una entrada directa manda `signals: {}`); los demás eventos guardan `channel/platform/campaign` nulos.
 
+**Límite conocido del anti-repetición.** `NonceCache` (en `validateSiteSignature`) vive **en memoria de cada réplica**: un request firmado capturado se puede repetir una vez por réplica dentro de la ventana de tolerancia (60 s). Para la ingesta el efecto es acotado (el mismo lote cuenta de nuevo como máximo una vez por réplica, y la deduplicación de ~10 s y el tope por minuto del visitante lo frenan), pero no es cero. Si hiciera falta, el nonce pasaría a una tabla o a la base.
+
 ## Privacidad
 
 - **La IP y el user-agent no se guardan, no se loguean y no van al outbox**: viven en variables locales de la llamada y se usan para `isbot`, el dispositivo y el hash. Ninguna tabla tiene columna de IP, user-agent, URL ni referrer. Hay una prueba que ingesta con una IP conocida y busca ese texto en **todas** las tablas y en el log.
-- `visitorDayHash = sha256(IP + UA + tenantId + sal diaria)` (separados por NUL). La sal es `HMAC(METRICS_VISITOR_SALT_SECRET, día UTC)`: la misma en todas las réplicas. Los únicos son **por día**. Límite conocido: quien tenga el secreto puede recalcular la sal de un día pasado (D3 dice que "se descarta a las 24 h"); `DailySaltProvider` permite pasar a una tabla de sales con borrado a las 24 h sin tocar el resto.
+- `visitorDayHash = sha256(IP + UA + tenantId + sal diaria)` (separados por NUL). Los únicos son **por día** (D3). El hash es un **seudónimo**, no un dato anónimo: mientras existe la sal (hoy y ayer) el espacio de IPs es recorrible.
+- **Sal diaria (`DailySalt`, migración 021).** Una sal **aleatoria de 32 bytes** por día UTC, en una tabla **global** (sin `tenantId`, sin RLS, sin datos personales; excepción justificada del catálogo de aislamiento, junto a `LoginRateLimit`). Se crea con `INSERT … ON CONFLICT DO NOTHING` y se lee con caché en memoria (`DbDailySaltProvider`): todas las réplicas usan la misma. Se escribe **fuera de la transacción del request** y con la conexión aparte del rate limit (si el pedido termina en rollback, la sal no desaparece; y no compite con el pool de los tenants). Al estrenar un día nuevo la propia ingesta borra las de **más de 48 h** (quedan hoy y ayer; mejor esfuerzo, se reintenta al día siguiente). **La sal de un día borrado no es recuperable**: el hash de ese día ya no se puede reconstruir desde una IP. No hay secreto de entorno.
+
+## Texto libre del navegador
+
+- `campaign` (de `utm_campaign`): solo `[A-Za-z0-9_.~ -]{1,100}`, con **CHECK en la base**. En la API, `sanitizeSignals` **ignora** cualquier `utm_*` que no cumpla esa regex (el evento no se descarta: una campaña con acento es tráfico legítimo, queda sin campaña). Slugs de las búsquedas: `^[a-z0-9-]+$` (CHECK en la base y `invalid_payload` en la API).
+- **PEDIDO para contracts (`packages/shared`):** llevar esas mismas reglas a `UtmParamsSchema` (hoy solo descarta caracteres de control) y a los slugs de `PublicSearchEventSchema`. Mientras tanto la API y la base las imponen por su cuenta.
+- **Obligación de M6-03:** `campaign` (y cualquier texto que venga del visitante) se renderiza **siempre con escape** en el panel, y la consulta por campaña **topea la cardinalidad** (las campañas menos frecuentes se agrupan en "otros"): un atacante con la clave del sitio, o un link con UTM inventado, no debe poder llenar el panel de filas.
 
 ## Datos
 
 - `MetricEvent` (migración 020): crudo, **append-only** (`app` solo SELECT/INSERT), **particionada por día UTC** (`day`). La PK es `(day, id)`. RLS `ENABLE` + `FORCE` en el padre **y en cada partición**.
 - `MetricRejection` (021): una fila por tenant, día UTC y motivo (`UPSERT` suma). `layer` atada al motivo por CHECK.
 - `SearchEvent` (021): crudo de búsquedas (filtros como slug; resolverlos a ids y armar rangos es M6-03).
+- `DailySalt` (021): ver Privacidad.
 
-## Particiones (job `metrics-partitions`)
+## Particiones: se crean en el despliegue, no en el worker
 
-El rol `app` **no puede crear tablas** (D18). El cron `metrics-partitions` del worker asegura las particiones de ayer a hoy + 7 con una conexión propia con DDL (`PARTITION_ADMIN_DATABASE_URL`; hoy, la URL del rol dueño) que solo usa ese job. Sin esa variable el cron no se programa (el worker lo avisa) y la migración 020 deja creadas las de ayer a +7 días. **Una fila sin partición para su día hace fallar el pedido (5xx, visible en `ErrorLog`) y no deja nada a medias.** El job **no borra** particiones: el borrado del crudo (30 días) depende de que exista el resumen (L06, MET-07) y es de M6-03.
+El rol `app` **no puede crear tablas** (D18) y, por decisión del humano, **el worker y la API no llevan ninguna credencial privilegiada**. Por eso:
+
+- **`pnpm db:ensure-partitions`** (`src/db/ensure-partitions.ts`) asegura las particiones de ayer a **hoy + 365 días** con el rol de migraciones (`MIGRATOR_DATABASE_URL`). **Idempotente.** Se corre **en cada despliegue, junto con las migraciones**: `pnpm db:deploy` hace `db:migrate` y después `db:ensure-partitions`. Crea en lotes de 31 días (una transacción por lote) con `SET LOCAL lock_timeout = '2s'` y `SET LOCAL statement_timeout = '10s'`, y **reintenta** cada lote (3 intentos, espera creciente): si no consigue el candado no frena los INSERT de la ingesta ni deja el despliegue colgado, falla con un error claro.
+- La migración 020 crea de ayer a +7 días (la creación inicial).
+- **Worker (solo lectura):** al arrancar y una vez por día (cron `metrics-horizon`) mide con el rol `app` cuántos días por delante tienen partición. Si quedan **< 60** registra una alerta en `ErrorLog` (tipo fijo `MetricPartitionHorizonLow`, sin datos personales; los días van al log). Si quedan **< 3** la alerta es `MetricPartitionHorizonCritical` y **en producción el worker no arranca**. Intervalo: `WORKER_METRICS_HORIZON_CHECK_INTERVAL_MS`.
+- **Una fila sin partición para su día hace fallar el pedido (5xx, visible en `ErrorLog`) y no deja nada a medias.** No se borran particiones: el borrado del crudo (30 días) depende de que exista el resumen (L06, MET-07) y es de M6-03.

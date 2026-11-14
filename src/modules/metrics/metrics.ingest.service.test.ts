@@ -9,8 +9,12 @@ import type {
 } from "../../db/repositories/metric-ingest.repository.js";
 import { FakeClock } from "../../shared/clock/index.js";
 import { DEFAULT_METRICS_CONFIG } from "./metrics.config.js";
-import { createMetricsIngestService, searchFiltersKey } from "./metrics.ingest.service.js";
-import { HmacDailySaltProvider } from "./metrics.visitor.js";
+import {
+  createMetricsIngestService,
+  sanitizeSignals,
+  searchFiltersKey,
+} from "./metrics.ingest.service.js";
+import type { DailySaltProvider } from "./metrics.visitor.js";
 
 const TENANT = "11111111-1111-4111-8111-111111111111";
 const LISTING = "33333333-3333-4333-8333-333333333333";
@@ -60,13 +64,17 @@ function fakeRepo(options: FakeRepoOptions = {}) {
   return { repository, events, searches, rejections, calls };
 }
 
+const fixedSalts: DailySaltProvider = {
+  saltFor: (day) => Promise.resolve(day.replaceAll("-", "").padEnd(64, "0")),
+};
+
 function setup(options: FakeRepoOptions = {}, config = DEFAULT_METRICS_CONFIG) {
   const fake = fakeRepo(options);
   const clock = new FakeClock(NOW);
   const service = createMetricsIngestService({
     repository: fake.repository,
     clock,
-    salts: new HmacDailySaltProvider("k".repeat(40)),
+    salts: fixedSalts,
     config,
   });
   return { ...fake, clock, service };
@@ -480,5 +488,68 @@ describe("ingesta de busquedas", () => {
     const b = searchFiltersKey({ resultCount: 99, operation: "sale", locale: "es" });
     expect(a).toBe(b);
     expect(a).not.toBe(searchFiltersKey({ locale: "pt", operation: "sale", resultCount: 3 }));
+  });
+});
+
+describe("texto libre del navegador (utm y slugs)", () => {
+  it("un utm con caracteres fuera de [A-Za-z0-9_.~ -] se ignora (el evento no se descarta)", async () => {
+    const s = setup();
+    await ingest(
+      s,
+      batch([
+        pageView({
+          signals: {
+            utm: { source: "instagram", medium: "social", campaign: "<script>alert(1)</script>" },
+          },
+        }),
+        pageView({
+          pageType: "listing",
+          signals: { utm: { source: "instagram", campaign: "Verano 2026 - promo" } },
+        }),
+      ]),
+    );
+    expect(s.events).toHaveLength(2);
+    // Sin la campania insegura el canal se sigue clasificando por el resto de los utm.
+    expect(s.events[0]).toMatchObject({
+      channel: "organic_social",
+      platform: "instagram",
+      campaign: null,
+    });
+    expect(s.events[1]).toMatchObject({ campaign: "verano 2026 - promo" });
+  });
+
+  it("cualquier campania guardada cumple la regex que la base exige", async () => {
+    const s = setup();
+    for (const campaign of ["a b", "x_y.z~w-1", "ñandú", "a".repeat(101), "a'b", "a;b", "<b>"]) {
+      await ingest(
+        s,
+        batch([pageView({ pageType: "about", signals: { utm: { source: "x", campaign } } })]),
+      );
+      s.clock.advance(11_000);
+    }
+    expect(s.events.length).toBeGreaterThan(0);
+    for (const row of s.events) {
+      expect(row.campaign === null || /^[A-Za-z0-9_.~ -]{1,100}$/.test(row.campaign)).toBe(true);
+    }
+  });
+
+  it("sanitizeSignals no toca senales sin utm y deja pasar los utm inocuos", () => {
+    expect(sanitizeSignals({ referrerHost: "google.com" })).toEqual({ referrerHost: "google.com" });
+    expect(sanitizeSignals({ utm: { source: "ig", medium: "a&b" } })).toEqual({
+      utm: { source: "ig" },
+    });
+  });
+
+  it("busqueda: un slug fuera de [a-z0-9-] cuenta invalid_payload y no se guarda", async () => {
+    const s = setup();
+    const out = await s.service.ingestSearch({
+      tenantId: TENANT,
+      clientIp: IP,
+      userAgent: HUMAN_UA,
+      body: { locale: "es", locality: "pa_rana", resultCount: 1 },
+    });
+    expect(out.accepted).toBe(0);
+    expect(s.searches).toHaveLength(0);
+    expect(out.rejected).toEqual({ invalid_payload: 1 });
   });
 });

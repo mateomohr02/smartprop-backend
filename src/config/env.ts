@@ -87,16 +87,6 @@ const EnvSchema = z.object({
     .string()
     .refine((value) => Buffer.byteLength(value, "utf8") >= 32, "debe tener al menos 32 bytes")
     .optional(),
-  /**
-   * Secreto de la sal diaria del hash del visitante (M6-02, D3): `sal(dia) = HMAC(secreto, dia)`. >= 32 bytes,
-   * distinto de los demas secretos, obligatorio en produccion (todas las replicas deben compartirlo para
-   * calcular el mismo hash). Fuera de produccion, si falta, es efimero por proceso. Rotarlo corta la
-   * continuidad de los visitantes unicos de ESE dia (no afecta a los resumenes ya calculados).
-   */
-  METRICS_VISITOR_SALT_SECRET: z
-    .string()
-    .refine((value) => Buffer.byteLength(value, "utf8") >= 32, "debe tener al menos 32 bytes")
-    .optional(),
   /** Clave anterior: solo verifica durante una rotacion. */
   SMARTPROP_SERVER_SECRET_PREVIOUS: z
     .string()
@@ -224,7 +214,6 @@ function assertDistinctSecrets(env: Env): void {
     ["SMARTPROP_SERVER_SECRET", env.SMARTPROP_SERVER_SECRET],
     ["SMARTPROP_SERVER_SECRET_PREVIOUS", env.SMARTPROP_SERVER_SECRET_PREVIOUS],
     ["PUBLIC_LOCATION_SECRET", env.PUBLIC_LOCATION_SECRET],
-    ["METRICS_VISITOR_SALT_SECRET", env.METRICS_VISITOR_SALT_SECRET],
     ["CLOUDINARY_API_SECRET", env.CLOUDINARY_API_SECRET],
   ];
   const seen = new Map<string, string>();
@@ -344,8 +333,6 @@ export interface SecurityEnv {
    * circulos cambian al reiniciar); en produccion `loadEnv` lo exige.
    */
   publicLocationSecret: string;
-  /** Secreto de la sal diaria del visitante (M6-02). Fuera de produccion, si falta, es efimero por proceso. */
-  metricsVisitorSaltSecret: string;
   /**
    * Cuenta de Cloudinary. `undefined` solo fuera de produccion (`loadEnv` la exige alli): la API usa
    * entonces el almacen de medios falso en memoria.
@@ -435,13 +422,6 @@ export function requireSecurityEnv(env: Env): SecurityEnv {
       );
     }
   }
-  // Sal diaria del visitante (M6-02): en produccion todas las replicas deben compartir el mismo secreto; uno
-  // efimero por proceso rompe la deduplicacion y los visitantes unicos. Se exige al arrancar la API.
-  if (env.NODE_ENV === "production" && !env.METRICS_VISITOR_SALT_SECRET) {
-    throw new EnvError(
-      "Configuracion de entorno invalida: METRICS_VISITOR_SALT_SECRET: es obligatoria en produccion",
-    );
-  }
   const secrets = (current: string | undefined, previous: string | undefined): string[] =>
     [current, previous].filter((value): value is string => !!value);
   return {
@@ -452,7 +432,6 @@ export function requireSecurityEnv(env: Env): SecurityEnv {
       env.SMARTPROP_SERVER_SECRET_PREVIOUS,
     ),
     publicLocationSecret: env.PUBLIC_LOCATION_SECRET ?? randomBytes(32).toString("base64"),
-    metricsVisitorSaltSecret: env.METRICS_VISITOR_SALT_SECRET ?? randomBytes(32).toString("base64"),
     cloudinary,
   };
 }
@@ -488,12 +467,11 @@ const WorkerEnvSchema = z
     WORKER_MEDIA_SWEEP_INTERVAL_MS: PositiveInt(86_400_000),
     MEDIA_ORPHAN_GRACE_HOURS: PositiveInt(24),
     /**
-     * Particiones diarias de `MetricEvent` (M6-02): cada cuanto el worker asegura las particiones de los proximos
-     * dias (ms) y conexion con permiso de DDL que usa SOLO ese job (el rol `app` no puede crear tablas). Hasta que
-     * una decision defina un rol propio para esto, es la URL del rol dueño. Sin ella el cron no se programa.
+     * Horizonte de las particiones diarias de `MetricEvent` (M6-02): cada cuanto el worker, SOLO LEYENDO, mide los dias
+     * que quedan con particion (ms). Alerta si quedan < 60 y, al arrancar en produccion, falla si quedan < 3. Las particiones
+     * las crea `db:ensure-partitions` con el rol de migraciones en cada despliegue; el worker no tiene credencial de DDL.
      */
-    WORKER_METRICS_PARTITIONS_INTERVAL_MS: PositiveInt(21_600_000),
-    PARTITION_ADMIN_DATABASE_URL: PostgresUrl.optional(),
+    WORKER_METRICS_HORIZON_CHECK_INTERVAL_MS: PositiveInt(86_400_000),
     /** Cuenta de Cloudinary (las mismas variables de la API). Sin ellas el barrido de huerfanos no se programa. */
     CLOUDINARY_CLOUD_NAME: z.string().min(1).optional(),
     CLOUDINARY_API_KEY: z.string().min(1).optional(),

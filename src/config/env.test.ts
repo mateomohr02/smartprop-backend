@@ -343,7 +343,6 @@ describe("loadEnv", () => {
       ...prod,
       SMARTPROP_SERVER_SECRET: serverSecret,
       PUBLIC_LOCATION_SECRET: locationSecret,
-      METRICS_VISITOR_SALT_SECRET: "m".repeat(40),
       SMARTPROP_SERVER_SECRET_PREVIOUS: "pp".repeat(20),
     });
     expect(requireSecurityEnv(ok).smartpropServerSecrets).toEqual([serverSecret, "pp".repeat(20)]);
@@ -422,37 +421,10 @@ describe("loadEnv", () => {
     const ok = loadEnv({
       ...prod,
       PUBLIC_LOCATION_SECRET: locationSecret,
-      METRICS_VISITOR_SALT_SECRET: "m".repeat(40),
     });
     expect(requireSecurityEnv(ok).publicLocationSecret).toBe(locationSecret);
     const dev = requireSecurityEnv(loadEnv({ ...valid, ...secretsOnly, MEDIA_STORAGE: "fake" }));
     expect(Buffer.byteLength(dev.publicLocationSecret)).toBeGreaterThanOrEqual(32);
-  });
-
-  it("METRICS_VISITOR_SALT_SECRET: >= 32 bytes, distinta de los demas secretos, obligatoria al arrancar la API en produccion; fuera de produccion falta = efimera", () => {
-    const prod = {
-      ...valid,
-      NODE_ENV: "production",
-      TRUST_PROXY_HOPS: "1",
-      RATE_LIMIT_HASH_SALT: "x".repeat(16),
-      SMARTPROP_SERVER_SECRET: serverSecret,
-      PUBLIC_LOCATION_SECRET: locationSecret,
-      ...secretsOnly,
-      ...cloudProd,
-    };
-    const loaded = loadEnv(prod);
-    expect(() => requireSecurityEnv(loaded)).toThrow(/METRICS_VISITOR_SALT_SECRET.*obligatoria/);
-    expect(() => loadEnv({ ...prod, METRICS_VISITOR_SALT_SECRET: "corta" })).toThrow(
-      /METRICS_VISITOR_SALT_SECRET.*32 bytes/,
-    );
-    expect(() => loadEnv({ ...prod, METRICS_VISITOR_SALT_SECRET: locationSecret })).toThrow(
-      /distintos entre si/,
-    );
-    const salt = "metrics-salt-secret-".repeat(2);
-    const ok = loadEnv({ ...prod, METRICS_VISITOR_SALT_SECRET: salt });
-    expect(requireSecurityEnv(ok).metricsVisitorSaltSecret).toBe(salt);
-    const dev = requireSecurityEnv(loadEnv({ ...valid, ...secretsOnly, MEDIA_STORAGE: "fake" }));
-    expect(Buffer.byteLength(dev.metricsVisitorSaltSecret)).toBeGreaterThanOrEqual(32);
   });
 
   it("limites de la ingesta de metricas: sobreescribibles y validados", () => {
@@ -569,7 +541,6 @@ describe("loadEnv", () => {
           TRUST_PROXY_HOPS: "1",
           SMARTPROP_SERVER_SECRET: serverSecret,
           PUBLIC_LOCATION_SECRET: locationSecret,
-          METRICS_VISITOR_SALT_SECRET: "m".repeat(40),
           RATE_LIMIT_HASH_SALT: "x".repeat(16),
           JWT_ACCESS_SECRET: nodeEnv === "production" ? "j".repeat(32) : undefined,
           DATA_ENCRYPTION_KEY: nodeEnv === "production" ? "clave" : undefined,

@@ -36,11 +36,6 @@ function main(): void {
       "PUBLIC_LOCATION_SECRET sin configurar: se usa uno efimero de este proceso (solo desarrollo)",
     );
   }
-  if (!env.METRICS_VISITOR_SALT_SECRET) {
-    logger.warn(
-      "METRICS_VISITOR_SALT_SECRET sin configurar: se usa uno efimero de este proceso (solo desarrollo)",
-    );
-  }
   if (!secrets.cloudinary) {
     logger.warn(
       "Cloudinary sin configurar: se usa el almacen de medios falso en memoria (solo desarrollo)",
@@ -145,7 +140,8 @@ function main(): void {
         // TODO(M8): sin `Subscription`/`TenantFeature` el sitio se sirve sin features (falla cerrado).
       },
       metrics: {
-        visitorSaltSecret: secrets.metricsVisitorSaltSecret,
+        // Conexion aparte (la del rate limit): la sal se escribe fuera de la transaccion del request.
+        saltSequelize: rateLimitSequelize,
         config: {
           ipPerMinute: env.METRICS_RATE_LIMIT_IP_PER_MINUTE,
           tenantPerMinute: env.METRICS_RATE_LIMIT_TENANT_PER_MINUTE,

@@ -24,7 +24,10 @@ import { type Migration, sqlList } from "../sql.js";
  * resumen del dia exista, es de M6-03).
  *
  * Privacidad (CLAUDE.md): no hay columna de IP, de user-agent ni de URL. El unico rastro del visitante es
- * `visitorDayHash` (hash con sal diaria, no permite reidentificar) y el pais/region de los headers de Vercel.
+ * `visitorDayHash` (un seudonimo por dia) y el pais/region de los headers de Vercel. El hash usa una sal
+ * aleatoria por dia (`DailySalt`, migracion 021) que se borra pasadas ~48 h: DESPUES de eso el hash ya no se
+ * puede reconstruir desde una IP. Mientras la sal existe (hoy y ayer) el espacio de IPs es recorrible, asi
+ * que el hash es un seudonimo y no un dato anonimo; por eso el crudo dura 30 dias y no se expone al panel.
  *
  * Aislamiento (smartprop-aislamiento):
  * - Tabla de tenant: `tenantId NOT NULL`, indices que empiezan por `tenantId`, RLS `ENABLE` + `FORCE` con
@@ -35,8 +38,9 @@ import { type Migration, sqlList } from "../sql.js";
  * Decisiones propias (ver el reporte de M6-02):
  * - Particion por `day` (fecha UTC de `occurredAt`, RT-06), una por dia. La PK debe incluir la clave de
  *   particion: `(day, id)`. El CHECK `MetricEvent_day_check` impide que `day` y `occurredAt` discrepen.
- * - Esta migracion crea las particiones de ayer a +7 dias (UTC). El job `metrics-partitions` del worker
- *   mantiene la ventana movil (el rol `app` no puede crear tablas: necesita una conexion con DDL).
+ * - Esta migracion crea las particiones de ayer a +7 dias (UTC). El horizonte de 365 dias lo mantiene el
+ *   comando `db:ensure-partitions` (rol de migraciones, en cada despliegue): el rol `app` no puede crear
+ *   tablas y el worker no lleva ninguna credencial privilegiada.
  * - Sin FK a `Listing`/`Post`: es un registro de eventos, no debe frenar el borrado de una publicacion ni
  *   atar la tabla mas voluminosa a otra; el resumen une por `(tenantId, id)`.
  * - `device` y `locale` son obligatorios (la API siempre los calcula); `channel`, `platform` y `campaign`
@@ -77,8 +81,10 @@ export const migration: Migration = {
           CHECK ("channel" IS NULL OR "channel" IN (${sqlList(TRAFFIC_CHANNELS)})),
         CONSTRAINT "MetricEvent_platform_check"
           CHECK ("platform" IS NULL OR "platform" IN (${sqlList(TRAFFIC_PLATFORMS)})),
+        -- Texto que viene del navegador del visitante (utm_campaign): solo caracteres inocuos. M6-03 debe
+        -- renderizarlo con escape y topear la cardinalidad (las campanias raras se agrupan en "otros").
         CONSTRAINT "MetricEvent_campaign_check"
-          CHECK ("campaign" IS NULL OR char_length("campaign") BETWEEN 1 AND 100),
+          CHECK ("campaign" IS NULL OR "campaign" ~ '^[A-Za-z0-9_.~ -]{1,100}$'),
         CONSTRAINT "MetricEvent_device_check" CHECK ("device" IN (${sqlList(DEVICE_TYPES)})),
         CONSTRAINT "MetricEvent_locale_check" CHECK ("locale" IN (${sqlList(LISTING_LOCALES)})),
         CONSTRAINT "MetricEvent_country_check" CHECK ("country" IS NULL OR "country" ~ '^[A-Z]{2}$'),

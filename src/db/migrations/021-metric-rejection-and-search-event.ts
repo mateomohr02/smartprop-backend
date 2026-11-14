@@ -23,6 +23,13 @@ import { type Migration, sqlList } from "../sql.js";
  * en rangos es del resumen (`SearchSummary`, M6-03). `filtersKey` es el hash de los filtros normalizados: solo
  * sirve para la deduplicacion de la ingesta (la misma busqueda repetida en pocos segundos cuenta una vez).
  *
+ * `DailySalt`: la sal ALEATORIA (32 bytes) del hash diario del visitante (D3), una fila por dia UTC. Tabla
+ * GLOBAL sin `tenantId` ni datos personales (excepcion justificada del catalogo de aislamiento, como
+ * `LoginRateLimit`): la sal es la misma para todos los tenants del dia (el hash ya incluye el tenantId). Se crea
+ * con `INSERT ... ON CONFLICT DO NOTHING` (varias replicas, una sola sal por dia) y la ingesta borra las de mas
+ * de 48 h conservando hoy y ayer: la sal de un dia borrado no es recuperable. `app` solo SELECT, INSERT y DELETE;
+ * el rol `readonly` no tiene acceso.
+ *
  * Aislamiento: tablas de tenant, `tenantId NOT NULL`, indices que empiezan por `tenantId`, RLS `ENABLE` +
  * `FORCE` con `tenantIsolationPolicy()`. Sin politica ni grant para `superadmin` ni `system`. El rol `app`
  * tiene los cuatro privilegios: el resumen de M6-03 borra el crudo vencido de `SearchEvent` y deja `MetricRejection`
@@ -62,6 +69,16 @@ export const migration: Migration = {
     await run(tenantIsolationPolicy("MetricRejection"));
 
     await run(`
+      CREATE TABLE "DailySalt" (
+        "day" date PRIMARY KEY,
+        "salt" text NOT NULL,
+        "createdAt" timestamptz NOT NULL DEFAULT now(),
+        CONSTRAINT "DailySalt_salt_check" CHECK ("salt" ~ '^[0-9a-f]{64}$')
+      );
+      GRANT SELECT, INSERT, DELETE ON "DailySalt" TO app;
+    `);
+
+    await run(`
       CREATE TABLE "SearchEvent" (
         "id" uuid PRIMARY KEY DEFAULT gen_random_uuid(),
         "tenantId" uuid NOT NULL REFERENCES "Tenant" ("id"),
@@ -86,9 +103,9 @@ export const migration: Migration = {
         CONSTRAINT "SearchEvent_currency_check"
           CHECK ("currency" IS NULL OR "currency" IN (${sqlList(PRICE_CURRENCIES)})),
         CONSTRAINT "SearchEvent_slugs_check" CHECK (
-          ("propertyType" IS NULL OR char_length("propertyType") BETWEEN 1 AND 120)
-          AND ("locality" IS NULL OR char_length("locality") BETWEEN 1 AND 120)
-          AND ("neighborhood" IS NULL OR char_length("neighborhood") BETWEEN 1 AND 120)
+          ("propertyType" IS NULL OR ("propertyType" ~ '^[a-z0-9-]+$' AND char_length("propertyType") <= 120))
+          AND ("locality" IS NULL OR ("locality" ~ '^[a-z0-9-]+$' AND char_length("locality") <= 120))
+          AND ("neighborhood" IS NULL OR ("neighborhood" ~ '^[a-z0-9-]+$' AND char_length("neighborhood") <= 120))
         ),
         CONSTRAINT "SearchEvent_price_check" CHECK (
           ("priceMin" IS NULL OR "priceMin" >= 0) AND ("priceMax" IS NULL OR "priceMax" >= 0)
@@ -111,6 +128,8 @@ export const migration: Migration = {
   },
 
   async down(run) {
-    await run(`DROP TABLE IF EXISTS "SearchEvent"; DROP TABLE IF EXISTS "MetricRejection";`);
+    await run(
+      `DROP TABLE IF EXISTS "SearchEvent"; DROP TABLE IF EXISTS "MetricRejection"; DROP TABLE IF EXISTS "DailySalt";`,
+    );
   },
 };

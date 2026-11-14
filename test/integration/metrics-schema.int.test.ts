@@ -7,12 +7,21 @@ import { MetricEventModel } from "../../src/db/models/metric-event.model.js";
 import { MetricRejectionModel } from "../../src/db/models/metric-rejection.model.js";
 import { SearchEventModel } from "../../src/db/models/search-event.model.js";
 import { TenantGuardError } from "../../src/db/tenant-guard.js";
+import {
+  PARTITION_LOCK_TIMEOUT,
+  PARTITION_STATEMENT_TIMEOUT,
+} from "../../src/db/metric-partition-admin.js";
+import { createDailySaltRepository } from "../../src/db/repositories/daily-salt.repository.js";
 import { FakeClock } from "../../src/shared/clock/index.js";
+import {
+  checkMetricPartitionHorizon,
+  horizonLevel,
+} from "../../src/worker/jobs/check-metric-partition-horizon.js";
 import { withTenantContext } from "../../src/shared/tenancy/index.js";
 import {
   createPgPartitionAdmin,
   ensureMetricPartitions,
-} from "../../src/worker/jobs/ensure-metric-partitions.js";
+} from "../../src/db/ensure-metric-partitions.js";
 import { countRows, expectSqlState, inContext } from "../../test-utils/db-context.js";
 import { connectSequelize } from "../../test-utils/migrations.js";
 import { startPostgres, type TestPostgres } from "../../test-utils/postgres.js";
@@ -23,7 +32,8 @@ const HASH = "a".repeat(64);
 /**
  * Esquema de metricas (migraciones 020 y 021): particiones diarias de `MetricEvent` con RLS propio, CHECKs,
  * append-only, `MetricRejection` (una fila por tenant, dia y motivo, capa atada al motivo) y `SearchEvent`.
- * Mas el job `metrics-partitions` contra un Postgres real (el rol `app` NO puede crear tablas).
+ * Mas `db:ensure-partitions` (365 dias, `lock_timeout`, reintento), la verificacion de horizonte del worker (solo lectura)
+ * y `DailySalt` contra un Postgres real (el rol `app` NO puede crear tablas).
  */
 describe("esquema de metricas y particiones (M6-02)", () => {
   let pg: TestPostgres;
@@ -77,10 +87,10 @@ describe("esquema de metricas y particiones (M6-02)", () => {
       const days = await createPgPartitionAdmin(pg.migratorUri).existingDays();
       const clock = new FakeClock(`${today.rows[0]!.d}T12:00:00Z`);
       const wanted = await ensureMetricPartitions(
-        { admin: createPgPartitionAdmin(pg.migratorUri) },
+        { admin: createPgPartitionAdmin(pg.migratorUri), horizonDays: 7 },
         clock,
       );
-      // La migracion ya las creo todas: el job no tiene nada que hacer.
+      // La migracion ya las creo todas: el comando no tiene nada que hacer.
       expect(wanted.created).toEqual([]);
       expect(days.length).toBeGreaterThanOrEqual(9);
 
@@ -149,16 +159,140 @@ describe("esquema de metricas y particiones (M6-02)", () => {
     it("una pasada concurrente de dos replicas no deja la base a medias (la segunda falla o no hace nada)", async () => {
       const clock = new FakeClock("2031-01-10T12:00:00Z");
       const results = await Promise.allSettled([
-        ensureMetricPartitions({ admin: createPgPartitionAdmin(pg.migratorUri) }, clock),
-        ensureMetricPartitions({ admin: createPgPartitionAdmin(pg.migratorUri) }, clock),
+        ensureMetricPartitions(
+          { admin: createPgPartitionAdmin(pg.migratorUri), horizonDays: 20 },
+          clock,
+        ),
+        ensureMetricPartitions(
+          { admin: createPgPartitionAdmin(pg.migratorUri), horizonDays: 20 },
+          clock,
+        ),
       ]);
       expect(results.some((r) => r.status === "fulfilled")).toBe(true);
       // Una pasada posterior converge: todas existen.
       const again = await ensureMetricPartitions(
-        { admin: createPgPartitionAdmin(pg.migratorUri) },
+        { admin: createPgPartitionAdmin(pg.migratorUri), horizonDays: 20 },
         clock,
       );
       expect(again.created).toEqual([]);
+    });
+
+    it("db:ensure-partitions deja ayer + hoy + 365 dias, es idempotente y no toca lo que ya existe", async () => {
+      const admin = createPgPartitionAdmin(pg.migratorUri);
+      const clock = new FakeClock("2040-01-01T10:00:00Z");
+      const first = await ensureMetricPartitions({ admin }, clock);
+      expect(first.created).toHaveLength(367);
+      expect(first.created[0]).toBe("2039-12-31");
+      expect(first.created.at(-1)).toBe("2040-12-31"); // 2040 bisiesto: hoy + 365
+      const second = await ensureMetricPartitions({ admin }, clock);
+      expect(second).toEqual({ created: [], existing: 367 });
+      // Todas con RLS forzado (revision de una muestra: la primera, una del medio y la ultima).
+      for (const name of ["MetricEvent_20391231", "MetricEvent_20400615", "MetricEvent_20401231"]) {
+        const { rows } = await migrator.query<{ f: boolean; r: boolean }>(
+          `SELECT relforcerowsecurity AS f, relrowsecurity AS r FROM pg_class WHERE relname = $1`,
+          [name],
+        );
+        expect(rows[0], name).toEqual({ f: true, r: true });
+      }
+    }, 120_000);
+
+    it("lock_timeout: con el padre bloqueado el lote falla en ~2 s (no se queda esperando), reintenta y termina al liberarse", async () => {
+      const holder = await pg.connect("migrator");
+      const clock = new FakeClock("2045-03-01T10:00:00Z");
+      const retries: number[] = [];
+      try {
+        await holder.query("BEGIN");
+        await holder.query(`LOCK TABLE "MetricEvent" IN ACCESS EXCLUSIVE MODE`);
+        const startedAt = Date.now();
+        const result = await ensureMetricPartitions(
+          {
+            admin: createPgPartitionAdmin(pg.migratorUri),
+            horizonDays: 2,
+            attempts: 3,
+            // Al primer reintento (ya vencio el lock_timeout) el otro proceso suelta el candado.
+            sleep: async () => {
+              await holder.query("ROLLBACK");
+            },
+            onRetry: ({ attempt }) => retries.push(attempt),
+          },
+          clock,
+        );
+        const elapsed = Date.now() - startedAt;
+        expect(retries).toEqual([1]);
+        expect(elapsed).toBeGreaterThanOrEqual(1_800); // espero el lock_timeout de 2 s
+        expect(elapsed).toBeLessThan(9_000);
+        expect(result.created).toHaveLength(4);
+      } finally {
+        await holder.query("ROLLBACK").catch(() => undefined);
+        await holder.end();
+      }
+    }, 60_000);
+
+    it("lock_timeout y statement_timeout quedan fijados SOLO dentro de la transaccion del lote (SET LOCAL)", async () => {
+      // Con el padre bloqueado y sin reintentos, el error es `lock_not_available` (55P03): lo corta lock_timeout.
+      const holder = await pg.connect("migrator");
+      try {
+        await holder.query("BEGIN");
+        await holder.query(`LOCK TABLE "MetricEvent" IN ACCESS EXCLUSIVE MODE`);
+        await expect(
+          createPgPartitionAdmin(pg.migratorUri).createPartitions(["2046-01-01"]),
+        ).rejects.toMatchObject({ code: "55P03" });
+      } finally {
+        await holder.query("ROLLBACK").catch(() => undefined);
+        await holder.end();
+      }
+      // Nada quedo a medias y los tiempos son los acordados.
+      expect(await createPgPartitionAdmin(pg.migratorUri).existingDays()).not.toContain(
+        "2046-01-01",
+      );
+      expect(PARTITION_LOCK_TIMEOUT).toBe("2s");
+      expect(PARTITION_STATEMENT_TIMEOUT).toBe("10s");
+    }, 60_000);
+
+    it("horizonte (solo lectura, con el rol app): mide los dias que quedan y alerta < 60; critico < 3", async () => {
+      const admin = createPgPartitionAdmin(pg.migratorUri);
+      const recorded: Array<{ errorType: string; message: string; tenantId?: string | null }> = [];
+      const errorLog = {
+        recordError: (input: { errorType: string; message: string; tenantId?: string | null }) => {
+          recorded.push(input);
+          return Promise.resolve({ recorded: true, shouldAlert: false });
+        },
+      };
+      // Con partitions a +365 (2040) y el reloj en 2040-01-01: ok.
+      await ensureMetricPartitions({ admin }, new FakeClock("2040-01-01T10:00:00Z"));
+      const ok = await checkMetricPartitionHorizon(
+        { sequelize, errorLog },
+        new FakeClock("2040-01-01T10:00:00Z"),
+      );
+      expect(ok.level).toBe("ok");
+      expect(ok.days).toBeGreaterThanOrEqual(365);
+      expect(recorded).toEqual([]);
+      // Quedan ~52 dias (la ultima particion es la del 2045-03-03, de la prueba del candado): alerta.
+      const low = await checkMetricPartitionHorizon(
+        { sequelize, errorLog },
+        new FakeClock("2045-01-10T10:00:00Z"),
+      );
+      expect(horizonLevel(low.days)).toBe("warn");
+      // Ya no queda nada por delante: critico.
+      const critical = await checkMetricPartitionHorizon(
+        { sequelize, errorLog },
+        new FakeClock("2060-01-01T10:00:00Z"),
+      );
+      expect(critical.level).toBe("critical");
+      expect(recorded.map((r) => r.errorType)).toEqual([
+        "MetricPartitionHorizonLow",
+        "MetricPartitionHorizonCritical",
+      ]);
+      for (const row of recorded) {
+        expect(row.tenantId).toBeUndefined();
+        expect(row.message).not.toMatch(/\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}|@/);
+      }
+    }, 120_000);
+
+    it("la verificacion de horizonte no escribe nada en las particiones ni crea tablas (rol app, solo lectura)", async () => {
+      const before = await createPgPartitionAdmin(pg.migratorUri).existingDays();
+      await checkMetricPartitionHorizon({ sequelize }, new FakeClock("2026-11-11T12:00:00Z"));
+      expect(await createPgPartitionAdmin(pg.migratorUri).existingDays()).toEqual(before);
     });
   });
 
@@ -218,6 +352,10 @@ describe("esquema de metricas y particiones (M6-02)", () => {
         ["channel", { channel: "otro" }],
         ["platform", { platform: "otra" }],
         ["campaign vacia", { campaign: "" }],
+        ["campaign con HTML", { campaign: "<script>x</script>" }],
+        ["campaign con comillas", { campaign: "a'b" }],
+        ["campaign con acento", { campaign: "ñandú" }],
+        ["campaign de 101 caracteres", { campaign: "a".repeat(101) }],
         ["device", { device: "tv" }],
         ["locale", { locale: "fr" }],
         ["country", { country: "ARG" }],
@@ -239,7 +377,7 @@ describe("esquema de metricas y particiones (M6-02)", () => {
         platform: null,
         country: "AR",
         region: "S",
-        campaign: "verano",
+        campaign: "Verano_2026.promo~1 x",
       });
       await migrator.query(ok.sql, ok.values);
     });
@@ -306,6 +444,10 @@ describe("esquema de metricas y particiones (M6-02)", () => {
       await insert({ operation: "rent", currency: "ARS", priceMin: 100, priceMax: 200, rooms: 2 });
       for (const bad of [
         { locale: "fr" },
+        { propertyType: "Casa" },
+        { locality: "pa_rana" },
+        { neighborhood: "centro<b>" },
+        { locality: "" },
         { operation: "otra" },
         { currency: "JPY" },
         { priceMin: 10, priceMax: 5, currency: "USD" },
@@ -318,6 +460,75 @@ describe("esquema de metricas y particiones (M6-02)", () => {
       ]) {
         await expectSqlState(insert(bad), "23514");
       }
+    });
+  });
+
+  describe("DailySalt: sal aleatoria diaria (global, sin RLS ni datos personales)", () => {
+    const repo = () => createDailySaltRepository(sequelize);
+
+    it("la sal es unica por dia: la misma entre replicas (incluso concurrentes) y no cambia una vez creada", async () => {
+      const [a, b] = await Promise.all([
+        repo().getOrCreate("2031-05-05", "a".repeat(64)),
+        repo().getOrCreate("2031-05-05", "b".repeat(64)),
+      ]);
+      expect(a).toBe(b);
+      expect(["a".repeat(64), "b".repeat(64)]).toContain(a);
+      expect(await repo().getOrCreate("2031-05-05", "c".repeat(64))).toBe(a);
+    });
+
+    it("deleteBefore borra las anteriores a la fecha y la sal de un dia borrado NO es recuperable", async () => {
+      const original = await repo().getOrCreate("2031-06-01", "1".repeat(64));
+      await repo().getOrCreate("2031-06-02", "2".repeat(64));
+      await repo().getOrCreate("2031-06-03", "3".repeat(64));
+      expect(await repo().deleteBefore("2031-06-02")).toBeGreaterThanOrEqual(1);
+      const { rows } = await migrator.query<{ day: string }>(
+        `SELECT "day"::text AS day FROM "DailySalt" WHERE "day" BETWEEN '2031-06-01' AND '2031-06-03' ORDER BY 1`,
+      );
+      expect(rows.map((r) => r.day)).toEqual(["2031-06-02", "2031-06-03"]);
+      // Nada en la tabla (ni en ninguna otra) conserva la sal borrada.
+      const { rows: leaked } = await migrator.query<{ n: string }>(
+        `SELECT count(*) AS n FROM "DailySalt" WHERE "salt" = $1`,
+        [original],
+      );
+      expect(Number(leaked[0]!.n)).toBe(0);
+      // Pedirla otra vez crea una sal NUEVA: la de ese dia ya no se puede reconstruir.
+      expect(await repo().getOrCreate("2031-06-01", "9".repeat(64))).not.toBe(original);
+    });
+
+    it("el rol app puede leer, insertar y borrar, pero no actualizar; readonly no accede; CHECKs de la sal", async () => {
+      await app.query(`INSERT INTO "DailySalt" ("day","salt") VALUES ('2031-07-01', $1)`, [
+        "d".repeat(64),
+      ]);
+      expect(
+        (await app.query(`SELECT 1 FROM "DailySalt" WHERE "day" = '2031-07-01'`)).rowCount,
+      ).toBe(1);
+      await expectSqlState(
+        app.query(`UPDATE "DailySalt" SET "salt" = $1`, ["e".repeat(64)]),
+        "42501",
+      );
+      await expectSqlState(app.query(`TRUNCATE "DailySalt"`), "42501");
+      expect((await app.query(`DELETE FROM "DailySalt" WHERE "day" = '2031-07-01'`)).rowCount).toBe(
+        1,
+      );
+      const readonly = await pg.connect("readonly");
+      try {
+        await expectSqlState(readonly.query(`SELECT 1 FROM "DailySalt"`), "42501");
+      } finally {
+        await readonly.end();
+      }
+      for (const bad of ["corta", "G".repeat(64), "a".repeat(63)]) {
+        await expectSqlState(
+          migrator.query(`INSERT INTO "DailySalt" ("day","salt") VALUES ('2031-08-01', $1)`, [bad]),
+          "23514",
+        );
+      }
+    });
+
+    it("no tiene tenantId ni columnas de datos personales", async () => {
+      const { rows } = await migrator.query<{ column_name: string }>(
+        `SELECT column_name FROM information_schema.columns WHERE table_name = 'DailySalt' ORDER BY 1`,
+      );
+      expect(rows.map((r) => r.column_name)).toEqual(["createdAt", "day", "salt"]);
     });
   });
 

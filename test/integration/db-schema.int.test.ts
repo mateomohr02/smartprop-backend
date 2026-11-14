@@ -34,6 +34,7 @@ const EXPECTED_TABLES = [
   "Amenity",
   "AuditLog",
   "Country",
+  "DailySalt",
   "Department",
   "ErrorLog",
   "Invitation",

@@ -140,7 +140,7 @@ export async function startIsolationWorld(): Promise<IsolationWorld> {
         // Rutas publicas del sitio (M4-02) con el cableado de produccion; features habilitadas (como ALLOW_ALL_FEATURES).
         publicSite: { locationKey: randomBytes(32), features: ALLOW_ALL_SITE_FEATURES },
         // Ingesta de metricas (M6-02) con el cableado de produccion.
-        metrics: { visitorSaltSecret: randomBytes(32).toString("hex") },
+        metrics: {},
       },
       ...(extraRoutes ? { extraRoutes } : {}),
     });

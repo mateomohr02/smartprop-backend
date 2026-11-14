@@ -27,6 +27,16 @@ const GLOBAL_TABLES: Record<string, string> = {
   RoomType: "catalogo global (filtros coherentes); lo administra el superadmin",
 };
 const READ_ALL_TABLES = Object.keys(GLOBAL_TABLES).filter((table) => table !== "Neighborhood");
+/**
+ * Tablas globales SIN RLS: excepcion explicita y justificada del catalogo de aislamiento. Una tabla global nueva sin
+ * RLS obliga a decidir (y justificar) aca; si lleva datos de un tenant, no es una excepcion valida.
+ */
+const GLOBAL_WITHOUT_RLS: Record<string, string> = {
+  LoginRateLimit: "solo hashes de claves de rate limit; sin tenantId ni datos personales",
+  DailySalt:
+    "sal aleatoria diaria del hash del visitante (D3, M6-02): sin tenantId ni datos personales, la misma para todos los tenants del dia (el hash ya incluye el tenantId); ningun endpoint la expone y se borra pasadas 48 h",
+};
+
 const FIVE_LOOKUPS = [
   "auth_lookup_invitation",
   "auth_lookup_password_reset",
@@ -90,6 +100,14 @@ describe("catalogo · modelos registrados vs tablas reales", () => {
         .filter((table) => REGISTRY[table]?.globalRls)
         .sort(),
     ).toEqual(Object.keys(GLOBAL_TABLES).sort());
+    // Las globales sin RLS son EXACTAMENTE las justificadas (con su motivo).
+    expect(
+      registered("global")
+        .filter((table) => !REGISTRY[table]?.globalRls)
+        .sort(),
+    ).toEqual(Object.keys(GLOBAL_WITHOUT_RLS).sort());
+    for (const reason of Object.values(GLOBAL_WITHOUT_RLS))
+      expect(reason.length).toBeGreaterThan(20);
     for (const table of registered("global")) {
       expect(await tablesWithTenantId()).not.toContain(table);
       const [row] = (

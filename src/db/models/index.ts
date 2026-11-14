@@ -3,6 +3,7 @@ import { installTenantGuard } from "../tenant-guard.js";
 import { AmenityModel } from "./amenity.model.js";
 import { AuditLogModel } from "./audit-log.model.js";
 import { CountryModel } from "./country.model.js";
+import { DailySaltModel } from "./daily-salt.model.js";
 import { DepartmentModel } from "./department.model.js";
 import { ErrorLogModel } from "./error-log.model.js";
 import { InvitationModel } from "./invitation.model.js";
@@ -33,6 +34,7 @@ export {
   AmenityModel,
   AuditLogModel,
   CountryModel,
+  DailySaltModel,
   DepartmentModel,
   ErrorLogModel,
   InvitationModel,
@@ -86,6 +88,8 @@ export function initModels(sequelize: Sequelize) {
     MetricEventModel,
     MetricRejectionModel,
     SearchEventModel,
+    // Sal diaria del visitante (global, sin RLS): ver tenant-models.ts.
+    DailySaltModel,
     // Catalogos globales (D9): sin tenantId, con RLS propia (ver tenant-models.ts y la migracion 013).
     CountryModel,
     ProvinceModel,

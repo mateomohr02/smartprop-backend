@@ -7,10 +7,8 @@ import { createDefaultCatalogReferenceRegistry } from "../../../src/modules/cata
 import { createAesGcmCipher } from "../../../src/shared/crypto/index.js";
 import { createRevalidateHandler } from "../../../src/worker/handlers/revalidate.handler.js";
 import { reassignMergedNeighborhoods } from "../../../src/worker/jobs/reassign-neighborhoods.js";
-import {
-  createPgPartitionAdmin,
-  ensureMetricPartitions,
-} from "../../../src/worker/jobs/ensure-metric-partitions.js";
+import { checkMetricPartitionHorizon } from "../../../src/worker/jobs/check-metric-partition-horizon.js";
+import { createErrorLogService } from "../../../src/shared/errorlog/index.js";
 import { sweepMediaOrphans } from "../../../src/worker/jobs/sweep-media-orphans.js";
 import { tenantColumnTables } from "../../../src/db/tenant-models.js";
 import type { JobContext, JobHandler } from "../../../src/shared/outbox/index.js";
@@ -176,15 +174,16 @@ export const OUTBOX_JOB_CASES: Record<OutboxJobType, JobCase> = {
   admin_alert: reference("Alerta al superadmin; puede ser global (TODO: handler real, M9).", true),
 };
 
-async function expectPartitionRestored(world: IsolationWorld): Promise<void> {
-  const { rows } = await world.migrator.query<{
-    relrowsecurity: boolean;
-    relforcerowsecurity: boolean;
-  }>(
-    `SELECT relrowsecurity, relforcerowsecurity FROM pg_class WHERE relname = 'MetricEvent_20261118'`,
+async function expectHorizonAlert(world: IsolationWorld): Promise<void> {
+  const { rows } = await world.migrator.query<{ tenantId: string | null; message: string }>(
+    `SELECT "tenantId", "message" FROM "ErrorLog" WHERE "errorType" LIKE 'MetricPartitionHorizon%'`,
   );
-  expect(rows, "el job no recreo la particion").toHaveLength(1);
-  expect(rows[0]).toEqual({ relrowsecurity: true, relforcerowsecurity: true });
+  expect(rows.length, "la verificacion no dejo su alerta").toBeGreaterThan(0);
+  for (const row of rows) {
+    // Alerta global (sin tenant) y sin ningun dato personal.
+    expect(row.tenantId).toBeNull();
+    expect(row.message).not.toMatch(/@|\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}/);
+  }
 }
 
 /** Tipos de job que la suite exige cubrir. */
@@ -210,22 +209,29 @@ export interface CronCase {
  * agregar aca su caso (la suite lo exige).
  */
 export const CRON_CASES: Record<string, CronCase> = {
-  "metrics-partitions": {
+  "metrics-horizon": {
     description:
-      "Particiones diarias de MetricEvent (DDL global, sin recorrer tenants): no toca ninguna fila de metricas de A ni de B, y la particion que faltaba vuelve con su RLS forzado.",
+      "Horizonte de particiones de MetricEvent (SOLO LECTURA del catalogo, sin recorrer tenants): alerta en ErrorLog global y no toca ninguna fila de metricas de A ni de B.",
     async prepare(world) {
-      // Una particion vacia que falte: el job debe recrearla (ventana de START: ayer a +7 dias).
-      await world.migrator.query(`DROP TABLE IF EXISTS "MetricEvent_20261118"`);
+      // Un alerta previa no cuenta: se mide que la corrida deja el registro.
+      await world.migrator.query(
+        `DELETE FROM "ErrorLog" WHERE "errorType" = 'MetricPartitionHorizonLow'`,
+      );
     },
     async run(world, clock) {
-      const admin = createPgPartitionAdmin(world.harness.pg.migratorUri);
-      await ensureMetricPartitions({ admin }, clock);
+      const errorLog = createErrorLogService({ sequelize: world.sequelize, clock });
+      const result = await checkMetricPartitionHorizon(
+        { sequelize: world.sequelize, errorLog },
+        clock,
+      );
+      // El mundo de pruebas solo tiene particiones de la semana: el horizonte es bajo y debe alertar.
+      expect(result.level).not.toBe("ok");
     },
     async verify(world) {
-      await expectPartitionRestored(world);
+      await expectHorizonAlert(world);
     },
     async verifyAll(world) {
-      await expectPartitionRestored(world);
+      await expectHorizonAlert(world);
       // Las filas de metricas de ambos tenants siguen intactas.
       for (const tenant of [world.seed.a, world.seed.b]) {
         const { rows } = await world.migrator.query<{ n: string }>(

@@ -30,6 +30,13 @@ const MINUTE_MS = 60_000;
 const badSignedHeader = (header: string, message: string) =>
   validationError([{ field: header, message }]);
 
+/**
+ * IP del visitante: header `x-sp-client-ip`, que va DENTRO de la firma HMAC del sitio (ya verificada por
+ * `validateSiteSignature`). NO es el mecanismo de `shared/http/client-ip.ts` (`X-SP-Client-Ip/Ts/Sig`, la IP firmada
+ * por el servidor de SmartProp para auth/panel/admin): son claves, firmas y superficies distintas. Aca la API solo
+ * garantiza que el valor es el que el sitio firmo; que sea el del visitante real (y no uno que mande el navegador
+ * en el body) es un criterio de aceptacion de `apps/site` (M6-04, ver README del modulo).
+ */
 function clientIpOf(req: Request): string {
   const value = req.headers[SITE_HEADERS.clientIp];
   if (typeof value !== "string" || !isValidClientIp(value)) {

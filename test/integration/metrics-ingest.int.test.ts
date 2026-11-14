@@ -147,6 +147,35 @@ describe("ingesta de metricas (M6-02)", () => {
       expect(next.visitorDayHash).not.toBe(byPage.home);
     });
 
+    it("la sal diaria es aleatoria y vive en DailySalt: una por dia, 64 hex; al estrenar un dia se borran las de mas de 48 h", async () => {
+      const { migrator } = w.h;
+      await migrator.query(
+        `INSERT INTO "DailySalt" ("day","salt") VALUES ('2026-11-01', $1), ('2026-11-12', $2)
+         ON CONFLICT ("day") DO NOTHING`,
+        ["1".repeat(64), "2".repeat(64)],
+      );
+      w.h.clock.set("2026-11-13T09:00:00Z");
+      await w.postEvents([pageView()]);
+      const salts = async () =>
+        (
+          await migrator.query<{ day: string; salt: string }>(
+            `SELECT "day"::text AS day, "salt" FROM "DailySalt" WHERE "day" >= '2026-11-01' AND "day" <= '2026-11-13' ORDER BY 1`,
+          )
+        ).rows;
+      // La limpieza es de mejor esfuerzo y corre despues de responder: se espera a que termine.
+      const deadline = Date.now() + 5_000;
+      while ((await salts()).some((r) => r.day === "2026-11-01") && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      const rows = await salts();
+      expect(rows.map((r) => r.day)).toEqual(["2026-11-12", "2026-11-13"]);
+      expect(rows.find((r) => r.day === "2026-11-13")!.salt).toMatch(/^[0-9a-f]{64}$/);
+      // La sal del dia se reutiliza: otro pedido del mismo dia no la cambia.
+      const before = rows.find((r) => r.day === "2026-11-13")!.salt;
+      await w.postEvents([pageView({ pageType: "contact" })]);
+      expect((await salts()).find((r) => r.day === "2026-11-13")!.salt).toBe(before);
+    });
+
     it("el corte del dia crudo es UTC: 23:59:59 y 00:00:01 caen en particiones distintas", async () => {
       w.h.clock.set("2026-11-11T23:59:59Z");
       await w.postEvents([pageView()]);

@@ -11,6 +11,7 @@ import {
   type IngestContext,
   type MetricRejectionReason,
   type PublicSearchEvent,
+  type TrafficSignals,
 } from "@smartprop/shared";
 import { isbot } from "isbot";
 import { z } from "zod";
@@ -64,6 +65,24 @@ const BatchEnvelopeSchema = z.strictObject({
   context: IngestContextSchema,
 });
 
+/**
+ * Refuerzo del lado de la API para el texto libre que viene del navegador (`utm_*`): el schema de `shared` solo
+ * descarta caracteres de control. Un valor que no sea texto inocuo se IGNORA (no se descarta el evento: un
+ * `utm_campaign` con acento es trafico legitimo) y queda como si no hubiera venido. PEDIDO para contracts:
+ * llevar esta misma regex a `UtmParamsSchema`. M6-03 debe renderizar `campaign` con escape y topear la cardinalidad.
+ */
+export const SAFE_UTM_VALUE = /^[A-Za-z0-9_.~ -]{1,100}$/;
+/** Slug de catalogo de una busqueda (se guarda tal cual en `SearchEvent`). */
+export const SEARCH_SLUG = /^[a-z0-9-]+$/;
+
+export function sanitizeSignals(signals: TrafficSignals): TrafficSignals {
+  if (signals.utm === undefined) return signals;
+  const utm = Object.fromEntries(
+    Object.entries(signals.utm).filter(([, value]) => SAFE_UTM_VALUE.test(value)),
+  );
+  return { ...signals, utm };
+}
+
 function addRejection(counts: RejectionCounts, reason: MetricRejectionReason, n = 1): void {
   if (n > 0) counts[reason] = (counts[reason] ?? 0) + n;
 }
@@ -93,8 +112,13 @@ export function searchFiltersKey(search: PublicSearchEvent): string {
 export function createMetricsIngestService(deps: MetricsIngestDeps) {
   const { repository, clock, salts, config } = deps;
 
-  const identify = (tenantId: string, clientIp: string, userAgent: string, day: DayKey): string =>
-    visitorDayHash({ ip: clientIp, userAgent, tenantId, salt: salts.saltFor(day) });
+  const identify = async (
+    tenantId: string,
+    clientIp: string,
+    userAgent: string,
+    day: DayKey,
+  ): Promise<string> =>
+    visitorDayHash({ ip: clientIp, userAgent, tenantId, salt: await salts.saltFor(day) });
 
   /** Frecuencia del visitante: eventos aceptados en el ultimo minuto (los rechazados no se guardan). */
   const recentFor = (
@@ -169,13 +193,19 @@ export function createMetricsIngestService(deps: MetricsIngestDeps) {
         return { accepted: 0, rejected };
       }
       const search = parsed.data;
+      const slugs = [search.propertyType, search.locality, search.neighborhood];
+      if (slugs.some((slug) => slug !== undefined && !SEARCH_SLUG.test(slug))) {
+        addRejection(rejected, "invalid_payload");
+        await repository.recordRejections(tenantId, day, rejected);
+        return { accepted: 0, rejected };
+      }
       if (isbot(userAgent)) {
         addRejection(rejected, "bot_user_agent");
         await repository.recordRejections(tenantId, day, rejected);
         return { accepted: 0, rejected };
       }
 
-      const hash = identify(tenantId, clientIp, userAgent, day);
+      const hash = await identify(tenantId, clientIp, userAgent, day);
       const recent = await recentFor(tenantId, day, hash, now);
       if (recent.length >= config.visitorMaxEventsPerMinute) {
         addRejection(rejected, "visitor_rate_exceeded");
@@ -265,7 +295,7 @@ export function createMetricsIngestService(deps: MetricsIngestDeps) {
     });
     if (candidates.length === 0) return 0;
 
-    const hash = identify(tenantId, clientIp, context.userAgent, day);
+    const hash = await identify(tenantId, clientIp, context.userAgent, day);
     const device = deviceFromUserAgent(context.userAgent);
     const recent = await recentFor(tenantId, day, hash, now);
     const duplicateSince = now.getTime() - config.duplicateWindowMs;
@@ -286,7 +316,9 @@ export function createMetricsIngestService(deps: MetricsIngestDeps) {
       }
       // Canal, plataforma y campania: solo el evento de entrada (el que trae `signals`).
       const traffic =
-        event.signals === undefined ? undefined : classifyTraffic(event.signals, { ownHosts });
+        event.signals === undefined
+          ? undefined
+          : classifyTraffic(sanitizeSignals(event.signals), { ownHosts });
       const row: MetricEventInsert = {
         tenantId,
         day,

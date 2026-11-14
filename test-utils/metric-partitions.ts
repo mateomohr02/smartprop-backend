@@ -1,6 +1,6 @@
 import type { DayKey } from "@smartprop/shared";
 import { metricPartitionDays } from "../src/db/metric-partitions.js";
-import { createPgPartitionAdmin } from "../src/worker/jobs/ensure-metric-partitions.js";
+import { createPgPartitionAdmin } from "../src/db/ensure-metric-partitions.js";
 import type { TestPostgres } from "./postgres.js";
 
 /**

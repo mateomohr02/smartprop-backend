@@ -18,6 +18,8 @@
     "test:isolation": "vitest run --config vitest.isolation.config.ts",
     "db:bootstrap": "tsx src/db/bootstrap.ts",
     "db:migrate": "tsx src/db/migrate.ts up",
+    "db:ensure-partitions": "tsx src/db/ensure-partitions.ts",
+    "db:deploy": "tsx src/db/migrate.ts up && tsx src/db/ensure-partitions.ts",
     "db:migrate:undo": "tsx src/db/migrate.ts down",
     "db:migrate:undo:all": "tsx src/db/migrate.ts down --all",
     "db:seed:geo": "tsx src/db/seeds/seed-geo-cli.ts",

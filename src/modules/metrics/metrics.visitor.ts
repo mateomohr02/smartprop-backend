@@ -1,34 +1,52 @@
-import { createHash, createHmac } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { isIP } from "node:net";
-import type { DayKey } from "@smartprop/shared";
+import { addDays, type DayKey } from "@smartprop/shared";
+import type { DailySaltRepository } from "../../db/repositories/daily-salt.repository.js";
 
 /**
  * Identidad diaria del visitante (D3, "Privacidad"): `sha256(IP + user-agent + tenantId + sal diaria)`,
  * calculada EN MEMORIA en la API. La IP y el user-agent llegan firmados desde el servidor del sitio, se usan
  * para este hash y se descartan: no se guardan, no se loguean, no viajan al outbox. Sin cookies ni storage.
  *
- * La sal es distinta cada dia UTC, asi que el mismo visitante tiene otro hash manana (los unicos son POR DIA,
- * decision de D3). Se DERIVA de un secreto de entorno (`HMAC(secreto, dia)`) en lugar de generarse al azar por
- * proceso: la API corre en varias replicas y todas deben calcular el MISMO hash para el mismo visitante (si no,
- * la deduplicacion y los unicos se rompen entre replicas). Limite conocido (ver el reporte de M6-02): quien
- * tenga el secreto puede recalcular la sal de un dia pasado; D3 dice que la sal "se descarta a las 24 h". La
- * interfaz permite cambiar la fuente (una tabla de sales con borrado a las 24 h) sin tocar el resto.
+ * La sal es ALEATORIA (32 bytes), una por dia UTC, guardada en `DailySalt` para que todas las replicas usen la
+ * misma. Se crea con `INSERT ... ON CONFLICT DO NOTHING` y se cachea en memoria; al estrenar un dia nuevo se
+ * borran las de mas de 48 h (queda hoy y ayer). Pasado eso la sal no existe en ningun lado: el hash de ese dia
+ * ya no se puede reconstruir desde una IP. Los unicos son POR DIA (decision de D3).
  */
 export interface DailySaltProvider {
   /** Sal del dia UTC `day`. */
-  saltFor(day: DayKey): string;
+  saltFor(day: DayKey): Promise<string>;
 }
 
-export class HmacDailySaltProvider implements DailySaltProvider {
-  constructor(private readonly secret: string) {
-    if (secret.length < 32)
-      throw new Error("El secreto de la sal diaria debe tener 32+ caracteres");
+export class DbDailySaltProvider implements DailySaltProvider {
+  private readonly cache = new Map<DayKey, Promise<string>>();
+  private newestDay: DayKey | null = null;
+
+  constructor(private readonly repository: DailySaltRepository) {}
+
+  saltFor(day: DayKey): Promise<string> {
+    const cached = this.cache.get(day);
+    if (cached) return cached;
+    const pending = this.repository.getOrCreate(day, randomBytes(32).toString("hex"));
+    this.cache.set(day, pending);
+    pending.then(
+      () => this.afterCreate(day),
+      // Un fallo no se cachea: el proximo pedido reintenta.
+      () => {
+        if (this.cache.get(day) === pending) this.cache.delete(day);
+      },
+    );
+    return pending;
   }
 
-  saltFor(day: DayKey): string {
-    return createHmac("sha256", this.secret)
-      .update(`smartprop:visitor-salt:v1:${day}`)
-      .digest("hex");
+  /** Al ver un dia mas nuevo que cualquiera conocido: borra las sales de antes de ayer (y las saca del cache). */
+  private afterCreate(day: DayKey): void {
+    if (this.newestDay !== null && day <= this.newestDay) return;
+    this.newestDay = day;
+    const keepFrom = addDays(day, -1);
+    for (const known of this.cache.keys()) if (known < keepFrom) this.cache.delete(known);
+    // Mejor esfuerzo: la limpieza se reintenta cuando llegue el dia siguiente y nunca frena la ingesta.
+    this.repository.deleteBefore(keepFrom).catch(() => undefined);
   }
 }
 

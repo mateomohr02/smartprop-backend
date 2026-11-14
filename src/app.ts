@@ -24,7 +24,8 @@ import type {
 import { registerPublicSiteRoutes } from "./modules/public-site/public-site.routes.js";
 import type { MetricsConfig } from "./modules/metrics/metrics.config.js";
 import { registerMetricsRoutes } from "./modules/metrics/metrics.routes.js";
-import { HmacDailySaltProvider } from "./modules/metrics/metrics.visitor.js";
+import { DbDailySaltProvider } from "./modules/metrics/metrics.visitor.js";
+import { createDailySaltRepository } from "./db/repositories/daily-salt.repository.js";
 import { registerUserRoutes } from "./modules/user/user.routes.js";
 import { createHealthService, type HealthCheck } from "./modules/health/health.service.js";
 import { registerHealthRoutes } from "./modules/health/health.routes.js";
@@ -80,11 +81,12 @@ export interface SecurityDeps {
     config?: Partial<PublicSiteConfig>;
   };
   /**
-   * Ingesta de metricas (M6-02): `POST /public/events` y `/public/searches`. `visitorSaltSecret` (>= 32
-   * caracteres) deriva la sal diaria del hash del visitante. Sin esto las rutas no se registran (arneses que
-   * no las prueban); `server.ts` siempre lo pasa.
+   * Ingesta de metricas (M6-02): `POST /public/events` y `/public/searches`. La sal diaria del hash del visitante
+   * vive en `DailySalt`; `saltSequelize` es la conexion con la que se lee y escribe (por defecto la de la API;
+   * `server.ts` pasa la del rate limit para no competir con el pool de las transacciones de tenant). Sin esto las
+   * rutas no se registran (arneses que no las prueban); `server.ts` siempre lo pasa.
    */
-  metrics?: { visitorSaltSecret: string; config?: Partial<MetricsConfig> };
+  metrics?: { saltSequelize?: Sequelize; config?: Partial<MetricsConfig> };
   /** Vida de las invitaciones (dias). */
   invitationTtlDays?: number;
   /**
@@ -206,7 +208,9 @@ export function registerModuleRoutes(
     registerMetricsRoutes(registry, {
       sequelize: security.sequelize,
       clock: deps.clock,
-      salts: new HmacDailySaltProvider(security.metrics.visitorSaltSecret),
+      salts: new DbDailySaltProvider(
+        createDailySaltRepository(security.metrics.saltSequelize ?? security.sequelize),
+      ),
       config: security.metrics.config,
     });
   }
