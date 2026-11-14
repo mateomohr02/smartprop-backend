@@ -14,8 +14,9 @@ const valid = { NODE_ENV: "development", PORT: "3001", DATABASE_URL: dbUrl };
 /** Valores de prueba armados en runtime (no son secretos reales). */
 const serverSecret = "ss".repeat(20);
 const secretsOnly = { JWT_ACCESS_SECRET: "j".repeat(32), DATA_ENCRYPTION_KEY: "clave" };
-/** Cuenta de Cloudinary de prueba (obligatoria en produccion), armada en runtime. */
+/** Cuenta de Cloudinary y clave de Turnstile de prueba (obligatorias para arrancar en produccion), armadas en runtime. */
 const cloudProd = {
+  TURNSTILE_SECRET_KEY: ["ts", "t".repeat(24)].join("-"),
   CLOUDINARY_CLOUD_NAME: "nube-de-prueba",
   CLOUDINARY_API_KEY: "1".repeat(15),
   CLOUDINARY_API_SECRET: ["cs", "k".repeat(24)].join("-"),
@@ -49,6 +50,12 @@ describe("loadEnv", () => {
       LOGIN_RATE_LIMIT_MAX: 10,
       LOGIN_RATE_LIMIT_WINDOW_MS: 900_000,
       ERROR_ALERT_INTERVAL_MS: 3_600_000,
+      LEADS_PUBLIC_IP_PER_MINUTE: 1_200,
+      LEADS_PUBLIC_TENANT_PER_MINUTE: 120,
+      LEADS_VISITOR_IP_PER_HOUR: 10,
+      LEADS_CONTACT_PER_HOUR: 5,
+      LEADS_WRITE_RATE_LIMIT_TENANT_PER_MINUTE: 600,
+      LEADS_WRITE_RATE_LIMIT_USER_PER_MINUTE: 120,
       TRUST_PROXY_HOPS: 0,
       JWT_ACCESS_TTL_SECONDS: 900,
       JWT_ISSUER: "smartprop-api",
@@ -160,7 +167,8 @@ describe("loadEnv", () => {
 
     describe("almacen falso (M3-04b): solo NODE_ENV=test o MEDIA_STORAGE=fake, con base de loopback", () => {
       const remoteDb = "postgresql://u:p@db.ejemplo.com:5432/x";
-      const sec = { ...valid, ...secretsOnly };
+      // Cloudinary y Turnstile se prueban por separado: aca Turnstile siempre esta resuelto con el falso explicito.
+      const sec = { ...valid, ...secretsOnly, TURNSTILE_VERIFIER: "fake" };
 
       it("NODE_ENV=test con base local arranca con el falso (cloudinary undefined)", () => {
         expect(
@@ -195,6 +203,75 @@ describe("loadEnv", () => {
         expect(() => loadEnv({ ...prod, ...cloud, MEDIA_STORAGE: "fake" })).toThrow(
           /MEDIA_STORAGE.*produccion/,
         );
+      });
+    });
+
+    describe("Turnstile (M5-02): clave real, o verificador falso solo con NODE_ENV=test o TURNSTILE_VERIFIER=fake y base local", () => {
+      const remoteDb = "postgresql://u:p@db.ejemplo.com:5432/x";
+      const base = { ...valid, ...secretsOnly, MEDIA_STORAGE: "fake" };
+      const key = ["ts", "q".repeat(24)].join("-");
+      // La cuenta de Cloudinary sola (sin la clave de Turnstile que `cloud` agrega para los casos de produccion).
+      const cloudOnly = {
+        CLOUDINARY_CLOUD_NAME: cloud.CLOUDINARY_CLOUD_NAME,
+        CLOUDINARY_API_KEY: cloud.CLOUDINARY_API_KEY,
+        CLOUDINARY_API_SECRET: cloud.CLOUDINARY_API_SECRET,
+      };
+
+      it("con clave la entrega; con TURNSTILE_VERIFIER=fake explicito usa el falso aunque haya clave", () => {
+        expect(
+          requireSecurityEnv(loadEnv({ ...base, TURNSTILE_SECRET_KEY: key })).turnstileSecret,
+        ).toBe(key);
+        expect(
+          requireSecurityEnv(
+            loadEnv({ ...base, TURNSTILE_SECRET_KEY: key, TURNSTILE_VERIFIER: "fake" }),
+          ).turnstileSecret,
+        ).toBeUndefined();
+      });
+
+      it("NODE_ENV=test con base local arranca con el falso", () => {
+        expect(
+          requireSecurityEnv(loadEnv({ ...base, NODE_ENV: "test" })).turnstileSecret,
+        ).toBeUndefined();
+      });
+
+      it("desarrollo sin clave y sin TURNSTILE_VERIFIER=fake NO arranca (nombra la variable, no valores)", () => {
+        expect(() => requireSecurityEnv(loadEnv(base))).toThrow(
+          /TURNSTILE_SECRET_KEY.*obligatoria/,
+        );
+      });
+
+      it("con una base que no es de loopback no hay verificador falso ni con NODE_ENV=test ni con TURNSTILE_VERIFIER=fake", () => {
+        for (const extra of [{ NODE_ENV: "test" }, { TURNSTILE_VERIFIER: "fake" }]) {
+          expect(() =>
+            requireSecurityEnv(
+              loadEnv({ ...valid, ...secretsOnly, ...cloudOnly, DATABASE_URL: remoteDb, ...extra }),
+            ),
+          ).toThrow(/TURNSTILE_SECRET_KEY.*obligatoria/);
+        }
+      });
+
+      it("en produccion el falso nunca se admite (arrancar sin la clave real, o con TURNSTILE_VERIFIER, falla)", () => {
+        const real = { ...prod, ...cloudOnly };
+        expect(() => requireSecurityEnv(loadEnv(real))).toThrow(
+          /TURNSTILE_SECRET_KEY.*obligatoria/,
+        );
+        expect(() => requireSecurityEnv(loadEnv({ ...real, TURNSTILE_VERIFIER: "fake" }))).toThrow(
+          /TURNSTILE_SECRET_KEY.*obligatoria/,
+        );
+        expect(() =>
+          requireSecurityEnv(
+            loadEnv({ ...real, TURNSTILE_VERIFIER: "fake", TURNSTILE_SECRET_KEY: key }),
+          ),
+        ).toThrow(/TURNSTILE_SECRET_KEY.*obligatoria/);
+        expect(
+          requireSecurityEnv(loadEnv({ ...real, TURNSTILE_SECRET_KEY: key })).turnstileSecret,
+        ).toBe(key);
+      });
+
+      it("la clave de Turnstile debe ser distinta de los demas secretos", () => {
+        expect(() =>
+          loadEnv({ ...base, TURNSTILE_SECRET_KEY: secretsOnly.JWT_ACCESS_SECRET }),
+        ).toThrow(/distintos entre si/);
       });
     });
 
@@ -343,7 +420,9 @@ describe("loadEnv", () => {
     });
     expect(requireSecurityEnv(ok).smartpropServerSecrets).toEqual([serverSecret, "pp".repeat(20)]);
     // Fuera de produccion es opcional: sin ella los headers firmados se ignoran.
-    const dev = requireSecurityEnv(loadEnv({ ...valid, ...secretsOnly, MEDIA_STORAGE: "fake" }));
+    const dev = requireSecurityEnv(
+      loadEnv({ ...valid, ...secretsOnly, MEDIA_STORAGE: "fake", TURNSTILE_VERIFIER: "fake" }),
+    );
     expect(dev.smartpropServerSecrets).toEqual([]);
   });
 
@@ -416,7 +495,9 @@ describe("loadEnv", () => {
     );
     const ok = loadEnv({ ...prod, PUBLIC_LOCATION_SECRET: locationSecret });
     expect(requireSecurityEnv(ok).publicLocationSecret).toBe(locationSecret);
-    const dev = requireSecurityEnv(loadEnv({ ...valid, ...secretsOnly, MEDIA_STORAGE: "fake" }));
+    const dev = requireSecurityEnv(
+      loadEnv({ ...valid, ...secretsOnly, MEDIA_STORAGE: "fake", TURNSTILE_VERIFIER: "fake" }),
+    );
     expect(Buffer.byteLength(dev.publicLocationSecret)).toBeGreaterThanOrEqual(32);
   });
 
@@ -593,6 +674,7 @@ describe("loadEnv", () => {
       JWT_ACCESS_SECRET_PREVIOUS: "b".repeat(32),
       DATA_ENCRYPTION_KEY: "clave-actual",
       MEDIA_STORAGE: "fake",
+      TURNSTILE_VERIFIER: "fake",
     });
     expect(requireSecurityEnv(env)).toMatchObject({
       jwtAccessSecrets: ["a".repeat(32), "b".repeat(32)],
