@@ -29,6 +29,80 @@ export interface SeededTenant {
   translationId: string;
   translationSlug: string;
   historyId: string;
+  /**
+   * CRM sembrado (M5-02): un contacto con su consentimiento, un lead con una consulta y una visita. Los valores de
+   * texto son UNICOS por tenant y largos: `tenantMarkers` los busca como marcadores de fuga entre tenants.
+   */
+  contactId: string;
+  contactName: string;
+  contactEmail: string;
+  consentId: string;
+  leadId: string;
+  leadActivityId: string;
+  leadMessage: string;
+  visitId: string;
+}
+
+/** CRM de un tenant (M5-02): contacto con consentimiento, lead asignado al agente sobre la publicacion sembrada, consulta y visita. */
+async function seedCrm(
+  client: Client,
+  key: "a" | "b",
+  tenantId: string,
+  agentId: string,
+  listingId: string,
+): Promise<
+  Pick<
+    SeededTenant,
+    | "contactId"
+    | "contactName"
+    | "contactEmail"
+    | "consentId"
+    | "leadId"
+    | "leadActivityId"
+    | "leadMessage"
+    | "visitId"
+  >
+> {
+  const contactName = `Persona reservada ${key.toUpperCase()} Semilla`;
+  const contactEmail = `persona-reservada-${key}@example.com`;
+  const leadMessage = `Mensaje reservado del lead ${key.toUpperCase()}`;
+  const contactId = await id(
+    client,
+    `INSERT INTO "Contact" ("tenantId","name","emailNorm","phoneE164") VALUES ($1,$2,$3,$4) RETURNING "id"`,
+    [tenantId, contactName, contactEmail, key === "a" ? "+5493434000001" : "+5493434000002"],
+  );
+  const consentId = await id(
+    client,
+    `INSERT INTO "Consent" ("tenantId","contactId","textVersion") VALUES ($1,$2,1) RETURNING "id"`,
+    [tenantId, contactId],
+  );
+  const leadId = await id(
+    client,
+    `INSERT INTO "Lead" ("tenantId","contactId","listingId","assignedUserId","source","channel","locale","seenAt")
+     VALUES ($1,$2,$3,$4,'form','direct','es', now()) RETURNING "id"`,
+    [tenantId, contactId, listingId, agentId],
+  );
+  const leadActivityId = await id(
+    client,
+    `INSERT INTO "LeadActivity" ("tenantId","leadId","type","body","data") VALUES ($1,$2,'inquiry',$3,'{"source":"form"}'::jsonb) RETURNING "id"`,
+    [tenantId, leadId, leadMessage],
+  );
+  const visitId = await id(
+    client,
+    `INSERT INTO "Visit" ("tenantId","leadId","listingId","agentId","scheduledAt")
+     VALUES ($1,$2,$3,$4, now() + interval '30 days') RETURNING "id"`,
+    [tenantId, leadId, listingId, agentId],
+  );
+  return {
+    contactId,
+    contactName,
+    contactEmail,
+    consentId,
+    leadId,
+    leadActivityId,
+    leadMessage,
+    visitId,
+  };
 }
 
 /** Filas de los catalogos globales que usa el inventario sembrado (compartidas por A y B). */
@@ -214,8 +288,10 @@ async function seedTenant(
     [tenantId, `seed:${key}:revalidate`],
   );
   const inventory = await seedInventory(client, tenantId, agentId, catalog);
+  const crm = await seedCrm(client, key, tenantId, agentId, inventory.listingId);
   return {
     ...inventory,
+    ...crm,
     id: tenantId,
     slug,
     ownerId,

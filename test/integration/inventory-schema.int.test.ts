@@ -14,7 +14,7 @@ import { createMigrator } from "../../src/db/migrator.js";
 import { TenantGuardError } from "../../src/db/tenant-guard.js";
 import { withTenantContext } from "../../src/shared/tenancy/index.js";
 import { expectSqlState, inContext } from "../../test-utils/db-context.js";
-import { connectSequelize } from "../../test-utils/migrations.js";
+import { connectSequelize, MIGRATIONS_AFTER_017 } from "../../test-utils/migrations.js";
 import { startPostgres, type TestPostgres } from "../../test-utils/postgres.js";
 
 /**
@@ -196,8 +196,9 @@ describe("migracion 015 · inventario (Postgres real)", () => {
     it("down quita las tablas y el trigger; up los restaura (y el down no toca los catalogos)", async () => {
       const api = createMigrator(sequelize);
       // Con la base vacia de inventario: se prueba el ciclo completo.
-      const reverted = await api.down({ step: 3 });
+      const reverted = await api.down({ step: 3 + MIGRATIONS_AFTER_017.length });
       expect(reverted.map((m) => m.name)).toEqual([
+        ...[...MIGRATIONS_AFTER_017].reverse(),
         "017-tenant-site",
         "016-property-media-unique",
         "015-inventory",
@@ -214,6 +215,7 @@ describe("migracion 015 · inventario (Postgres real)", () => {
         "015-inventory",
         "016-property-media-unique",
         "017-tenant-site",
+        ...MIGRATIONS_AFTER_017,
       ]);
       expect(await present()).toEqual(TABLES);
     });
