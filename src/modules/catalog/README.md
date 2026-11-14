@@ -86,19 +86,13 @@ validan (`[A-Za-z][A-Za-z0-9_]*`); la reasignación es un `UPDATE "<tabla>" SET 
 > una edición que, tras la fusión, dejó un inmueble apuntando al alias) y encola la revalidación del sitio de los
 > inmuebles con publicaciones. Mientras no corre, el alias resuelve igual: toda lectura usa `COALESCE(aliasOfId, id)`.
 
-## Handler provisional de avisos al superadmin (worker)
+## Handler de avisos al superadmin (worker)
 
-`worker/provisional-handlers.ts` registra un handler **provisional** para `admin_alert`: valida el payload
-(solo IDs y etiquetas; una clave con pinta de dato personal, como `email`, lo rechaza y el job falla), deja un
-log `warn` con los ids (`userId`, `kind`, `neighborhoodId`: no son datos personales) y termina (`done`). Cruza el
-payload con el `tenantId` del job: el aviso de barrio exige `tenantId` no nulo y el de 2FA, nulo; si no, el job
-falla. **No envía ningún email.** Cubre dos avisos:
+`worker/handlers/admin-alert.handler.ts` (M5-03) envia por email los avisos `admin_alert` al equipo de SmartProp
+(`ADMIN_ALERT_EMAIL`, desde el dominio de respaldo de SmartProp, texto plano, solo ids y el `slug` del tenant). Valida el
+payload (solo IDs y etiquetas; una clave con pinta de dato personal, como `email`, lo rechaza y el job falla) y lo
+cruza con el `tenantId` del job: el aviso de barrio exige `tenantId` no nulo y el de 2FA, nulo; si no, el job falla.
+Cubre: alta de un barrio (M2-04, `{ neighborhoodId, event: "neighborhood.pending_review" }`), revalidacion agotada
+(M3-05), email de lead agotado (M5-03) y bloqueo del 2FA del superadmin (D21.1, job global).
 
-- alta de un barrio (M2-04): `{ neighborhoodId, event: "neighborhood.pending_review" }`, job del tenant creador;
-- bloqueo del 2FA del superadmin (D21.1): `{ template: "superadmin_2fa_locked", userId, kind }`, job global.
-
-`TODO(M5)`: reemplazarlo por el envío real con la integración de email. Mientras tanto el aviso de barrio se ve en
-la bandeja y **D21.1 sigue incompleta de punta a punta** (el aviso del bloqueo de 2FA no llega por email).
-
-> **D21.1 sigue abierta hasta M5.** Mientras no exista el envío de email, el aviso del bloqueo de 2FA del
-> superadmin queda solo en el log del worker (`warn`, con `userId` y `kind`) y no llega a ninguna persona.
+> **D21.1 queda cerrada de punta a punta con M5-03**: el aviso del bloqueo del 2FA llega por email a `ADMIN_ALERT_EMAIL`.
