@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { Client } from "pg";
 import { defaultSiteConfig } from "../src/db/seeds/data/default-site-config.js";
 
@@ -29,6 +30,10 @@ export interface SeededTenant {
   translationId: string;
   translationSlug: string;
   historyId: string;
+  /** Metricas sembradas (M6-02): un evento crudo, un contador de rechazos y una busqueda. */
+  metricEventId: string;
+  metricRejectionId: string;
+  searchEventId: string;
 }
 
 /** Filas de los catalogos globales que usa el inventario sembrado (compartidas por A y B). */
@@ -214,8 +219,10 @@ async function seedTenant(
     [tenantId, `seed:${key}:revalidate`],
   );
   const inventory = await seedInventory(client, tenantId, agentId, catalog);
+  const metrics = await seedMetrics(client, tenantId, key);
   return {
     ...inventory,
+    ...metrics,
     id: tenantId,
     slug,
     ownerId,
@@ -235,6 +242,38 @@ async function seedTenant(
     domain,
     brandName,
   };
+}
+
+/**
+ * Metricas de un tenant (M6-02). `occurredAt` es el `now()` de la base de pruebas: la migracion 020 ya creo la
+ * particion de hoy, asi que no hace falta preparar particiones para sembrar.
+ */
+async function seedMetrics(
+  client: Client,
+  tenantId: string,
+  key: string,
+): Promise<Pick<SeededTenant, "metricEventId" | "metricRejectionId" | "searchEventId">> {
+  const hash = createHash("sha256").update(`seed-visitor-${key}`).digest("hex");
+  const metricEventId = await id(
+    client,
+    `INSERT INTO "MetricEvent" ("id","tenantId","day","eventType","pageType","device","locale","visitorDayHash","occurredAt")
+     VALUES (gen_random_uuid(),$1,(now() AT TIME ZONE 'UTC')::date,'page_view','home','desktop','es',$2,now())
+     RETURNING "id"`,
+    [tenantId, hash],
+  );
+  const metricRejectionId = await id(
+    client,
+    `INSERT INTO "MetricRejection" ("tenantId","day","reason","layer","count")
+     VALUES ($1,(now() AT TIME ZONE 'UTC')::date,'bot_user_agent',3,7) RETURNING "id"`,
+    [tenantId],
+  );
+  const searchEventId = await id(
+    client,
+    `INSERT INTO "SearchEvent" ("tenantId","day","occurredAt","visitorDayHash","filtersKey","locale","operation","resultCount")
+     VALUES ($1,(now() AT TIME ZONE 'UTC')::date,now(),$2,$3,'es','sale',0) RETURNING "id"`,
+    [tenantId, hash, `seed-filters-${key}`],
+  );
+  return { metricEventId, metricRejectionId, searchEventId };
 }
 
 /**

@@ -47,14 +47,14 @@ async function names(sql: string, params: unknown[] = []): Promise<string[]> {
 const tablesWithTenantId = () =>
   names(
     `SELECT c.relname AS name FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-     WHERE n.nspname = 'public' AND c.relkind IN ('r','p')
+     WHERE n.nspname = 'public' AND c.relkind IN ('r','p') AND NOT c.relispartition
        AND EXISTS (SELECT 1 FROM pg_attribute a WHERE a.attrelid = c.oid AND a.attname = 'tenantId' AND NOT a.attisdropped)`,
   );
 
 const publicTables = () =>
   names(
     `SELECT c.relname AS name FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-     WHERE n.nspname = 'public' AND c.relkind IN ('r','p') AND c.relname <> 'SequelizeMeta'`,
+     WHERE n.nspname = 'public' AND c.relkind IN ('r','p') AND NOT c.relispartition AND c.relname <> 'SequelizeMeta'`,
   );
 
 const registered = (scope: string) =>

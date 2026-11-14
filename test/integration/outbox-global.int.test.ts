@@ -13,7 +13,7 @@ import {
 } from "../../src/shared/outbox/index.js";
 import { withSystemContext } from "../../src/shared/tenancy/index.js";
 import { inContext } from "../../test-utils/db-context.js";
-import { connectSequelize } from "../../test-utils/migrations.js";
+import { connectSequelize, revertedDownTo } from "../../test-utils/migrations.js";
 import { clearOutbox, insertJob, outboxRows } from "../../test-utils/outbox.js";
 import { startPostgres, type TestPostgres } from "../../test-utils/postgres.js";
 import { seedTwoTenants, type SeedResult } from "../../test-utils/seed.js";
@@ -240,17 +240,10 @@ describe("outbox · alertas globales (tenantId nulo) bajo contexto system (Postg
         "Tenant.system_read",
         "Tenant.system_update",
       ]);
-      // La 017 (TenantSite), la 016, la 015 (inventario), la 014 y la 013 (catalogos) y la 011 (endurecimiento de auth) van encima de la 010: se revierten primero.
-      const reverted = await api.down({ step: 7 });
-      expect(reverted.map((m) => m.name)).toEqual([
-        "017-tenant-site",
-        "016-property-media-unique",
-        "015-inventory",
-        "014-catalog-alias-names",
-        "013-catalog",
-        "011-auth-hardening",
-        "010-system-worker-policies",
-      ]);
+      // Todo lo posterior a la 010 va encima: se revierte primero.
+      const toRevert = revertedDownTo("010-system-worker-policies");
+      const reverted = await api.down({ step: toRevert.length });
+      expect(reverted.map((m) => m.name)).toEqual(toRevert);
       expect(await policies()).toEqual(["Tenant.system_read"]);
 
       // Sin la 010, system no ve las filas globales ni puede cambiar status.

@@ -4,6 +4,7 @@ import { AUTH_CASES } from "./auth-cases.js";
 import { CATALOG_ADMIN_CASES, CATALOG_CASES } from "./catalog-cases.js";
 import { MEDIA_CASES } from "./media-cases.js";
 import { INVENTORY_CASES } from "./inventory-cases.js";
+import { METRICS_CASES } from "./metrics-cases.js";
 import { PUBLIC_CASES } from "./public-cases.js";
 
 /**
@@ -40,6 +41,7 @@ export const ROUTE_CASES: Record<string, RouteCase> = {
   ...MEDIA_CASES,
   ...INVENTORY_CASES,
   ...PUBLIC_CASES,
+  ...METRICS_CASES,
   "GET /api/v1/users": {
     kind: "panel",
     expectOwnMarkers: (world) => [world.seed.a.ownerEmail],

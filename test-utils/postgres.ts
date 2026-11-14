@@ -3,7 +3,9 @@ import { fileURLToPath } from "node:url";
 import { PostgreSqlContainer, type StartedPostgreSqlContainer } from "@testcontainers/postgresql";
 import { Client } from "pg";
 import { bootstrapRoles, type RolePasswords } from "../src/db/roles.js";
+import { ensureTestMetricPartitions } from "./metric-partitions.js";
 import { connectSequelize, migrateUp } from "./migrations.js";
+import { stopContainer } from "./stop-container.js";
 
 /** Misma imagen que `docker-compose.test.yml` y que produccion (Railway). */
 export const POSTGRES_IMAGE = "postgres:16";
@@ -18,6 +20,12 @@ export type TestRole = "superuser" | "migrator" | "app" | "readonly";
 export interface StartPostgresOptions {
   /** Aplica las migraciones como `migrator` al arrancar (por defecto, si). */
   migrate?: boolean;
+  /**
+   * Particiones diarias de `MetricEvent` a crear ademas de las de la migracion 020 (que parte del dia real de
+   * la corrida). Solo las pruebas que usan un reloj falso en noviembre de 2026 las necesitan: crearlas en todas
+   * las pruebas agrega DDL a cada contenedor sin que nadie lo use.
+   */
+  metricPartitions?: { from: string; to: string };
 }
 
 export interface TestPostgres {
@@ -106,7 +114,7 @@ export async function startPostgres(options: StartPostgresOptions = {}): Promise
     async stop() {
       if (stopped) return;
       stopped = true;
-      await container.stop({ remove: true, removeVolumes: true });
+      await stopContainer(container);
     },
   };
 
@@ -123,6 +131,14 @@ export async function startPostgres(options: StartPostgresOptions = {}): Promise
         await migrateUp(sequelize);
       } finally {
         await sequelize.close();
+      }
+      if (options.metricPartitions) {
+        // El rol dueño es el unico con DDL: las crea el, igual que el job `metrics-partitions`.
+        await ensureTestMetricPartitions(
+          instance,
+          options.metricPartitions.from,
+          options.metricPartitions.to,
+        );
       }
     }
   } catch (error) {

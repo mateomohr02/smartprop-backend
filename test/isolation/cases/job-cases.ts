@@ -7,6 +7,10 @@ import { createDefaultCatalogReferenceRegistry } from "../../../src/modules/cata
 import { createAesGcmCipher } from "../../../src/shared/crypto/index.js";
 import { createRevalidateHandler } from "../../../src/worker/handlers/revalidate.handler.js";
 import { reassignMergedNeighborhoods } from "../../../src/worker/jobs/reassign-neighborhoods.js";
+import {
+  createPgPartitionAdmin,
+  ensureMetricPartitions,
+} from "../../../src/worker/jobs/ensure-metric-partitions.js";
 import { sweepMediaOrphans } from "../../../src/worker/jobs/sweep-media-orphans.js";
 import { tenantColumnTables } from "../../../src/db/tenant-models.js";
 import type { JobContext, JobHandler } from "../../../src/shared/outbox/index.js";
@@ -172,6 +176,17 @@ export const OUTBOX_JOB_CASES: Record<OutboxJobType, JobCase> = {
   admin_alert: reference("Alerta al superadmin; puede ser global (TODO: handler real, M9).", true),
 };
 
+async function expectPartitionRestored(world: IsolationWorld): Promise<void> {
+  const { rows } = await world.migrator.query<{
+    relrowsecurity: boolean;
+    relforcerowsecurity: boolean;
+  }>(
+    `SELECT relrowsecurity, relforcerowsecurity FROM pg_class WHERE relname = 'MetricEvent_20261118'`,
+  );
+  expect(rows, "el job no recreo la particion").toHaveLength(1);
+  expect(rows[0]).toEqual({ relrowsecurity: true, relforcerowsecurity: true });
+}
+
 /** Tipos de job que la suite exige cubrir. */
 export const REQUIRED_JOB_TYPES: readonly string[] = OUTBOX_JOB_TYPES;
 
@@ -195,6 +210,32 @@ export interface CronCase {
  * agregar aca su caso (la suite lo exige).
  */
 export const CRON_CASES: Record<string, CronCase> = {
+  "metrics-partitions": {
+    description:
+      "Particiones diarias de MetricEvent (DDL global, sin recorrer tenants): no toca ninguna fila de metricas de A ni de B, y la particion que faltaba vuelve con su RLS forzado.",
+    async prepare(world) {
+      // Una particion vacia que falte: el job debe recrearla (ventana de START: ayer a +7 dias).
+      await world.migrator.query(`DROP TABLE IF EXISTS "MetricEvent_20261118"`);
+    },
+    async run(world, clock) {
+      const admin = createPgPartitionAdmin(world.harness.pg.migratorUri);
+      await ensureMetricPartitions({ admin }, clock);
+    },
+    async verify(world) {
+      await expectPartitionRestored(world);
+    },
+    async verifyAll(world) {
+      await expectPartitionRestored(world);
+      // Las filas de metricas de ambos tenants siguen intactas.
+      for (const tenant of [world.seed.a, world.seed.b]) {
+        const { rows } = await world.migrator.query<{ n: string }>(
+          `SELECT count(*) AS n FROM "MetricEvent" WHERE "tenantId" = $1`,
+          [tenant.id],
+        );
+        expect(Number(rows[0]!.n), "las filas de metricas no cambian").toBeGreaterThan(0);
+      }
+    },
+  },
   "catalog-reassign": {
     description:
       "Reasigna Property.neighborhoodId tras una fusion: una transaccion por tenant; solo A se mueve, el inmueble de B sigue en el alias.",

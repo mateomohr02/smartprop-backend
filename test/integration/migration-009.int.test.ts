@@ -3,7 +3,7 @@ import type { Sequelize } from "sequelize";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createMigrator } from "../../src/db/migrator.js";
 import { expectSqlState } from "../../test-utils/db-context.js";
-import { connectSequelize } from "../../test-utils/migrations.js";
+import { connectSequelize, revertedDownTo } from "../../test-utils/migrations.js";
 import { startPostgres, type TestPostgres } from "../../test-utils/postgres.js";
 
 describe("migracion 009 · User.name, Invitation.name y unicidad de ErrorLog (Postgres real)", () => {
@@ -100,18 +100,10 @@ describe("migracion 009 · User.name, Invitation.name y unicidad de ErrorLog (Po
     it("`down` de 009 quita name y restaura el unico global; `up` rellena name desde el email", async () => {
       await migrator.query(`DELETE FROM "ErrorLog"`);
       const migratorApi = createMigrator(sequelize);
-      // La 017, la 016, la 015, la 014, la 013, la 011 y la 010 se revierten primero; esta prueba solo ejercita la 009.
-      const reverted = await migratorApi.down({ step: 8 });
-      expect(reverted.map((m) => m.name)).toEqual([
-        "017-tenant-site",
-        "016-property-media-unique",
-        "015-inventory",
-        "014-catalog-alias-names",
-        "013-catalog",
-        "011-auth-hardening",
-        "010-system-worker-policies",
-        "009-user-name-and-error-fingerprint",
-      ]);
+      // Todo lo posterior a la 009 se revierte primero; esta prueba solo ejercita la 009.
+      const toRevert = revertedDownTo("009-user-name-and-error-fingerprint");
+      const reverted = await migratorApi.down({ step: toRevert.length });
+      expect(reverted.map((m) => m.name)).toEqual(toRevert);
       const { rows: columns } = await migrator.query(
         `SELECT 1 FROM information_schema.columns WHERE table_name IN ('User','Invitation') AND column_name = 'name'`,
       );

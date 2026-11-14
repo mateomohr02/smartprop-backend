@@ -48,6 +48,9 @@ export interface SignOptions {
   body?: string;
   /** Segundos desde epoch; por defecto, el del reloj de prueba. */
   timestamp?: number;
+  /** IP y user-agent del visitante (ingesta de metricas, M6-02): viajan en headers y van DENTRO de la firma. */
+  clientIp?: string;
+  userAgent?: string;
 }
 
 /**
@@ -97,7 +100,10 @@ export interface IsolationWorld {
 
 export async function startIsolationWorld(): Promise<IsolationWorld> {
   const rateLimitSalt = randomBytes(24).toString("hex");
-  const harness = await startAuthHarness({ rateLimitSalt });
+  const harness = await startAuthHarness({
+    rateLimitSalt,
+    metricPartitions: { from: "2026-11-10", to: "2026-11-13" },
+  });
   const { pg, migrator, sequelize, clock, cipher, jwt } = harness;
   const appClient = await pg.connect("app");
   const siteKeys: Record<TenantKey, string> = { a: "", b: "" };
@@ -133,6 +139,8 @@ export async function startIsolationWorld(): Promise<IsolationWorld> {
         media: { storage: harness.mediaStorage },
         // Rutas publicas del sitio (M4-02) con el cableado de produccion; features habilitadas (como ALLOW_ALL_FEATURES).
         publicSite: { locationKey: randomBytes(32), features: ALLOW_ALL_SITE_FEATURES },
+        // Ingesta de metricas (M6-02) con el cableado de produccion.
+        metrics: { visitorSaltSecret: randomBytes(32).toString("hex") },
       },
       ...(extraRoutes ? { extraRoutes } : {}),
     });
@@ -232,12 +240,16 @@ export async function startIsolationWorld(): Promise<IsolationWorld> {
         nonce,
         tenantId: options.declaredTenantId,
         body: options.body ?? "",
+        clientIp: options.clientIp,
+        userAgent: options.userAgent,
       });
       return {
         [SITE_HEADERS.tenantId]: options.declaredTenantId,
         [SITE_HEADERS.timestamp]: String(timestamp),
         [SITE_HEADERS.nonce]: nonce,
         [SITE_HEADERS.signature]: signature,
+        ...(options.clientIp === undefined ? {} : { [SITE_HEADERS.clientIp]: options.clientIp }),
+        ...(options.userAgent === undefined ? {} : { [SITE_HEADERS.userAgent]: options.userAgent }),
       };
     },
     async reset() {

@@ -13,6 +13,21 @@ export function connectSequelize(
   return createSequelize(connectionUri, { poolMax: options.poolMax ?? 3, ...options });
 }
 
+/**
+ * Migraciones de `name` en adelante, en orden ascendente: lo que `up` reaplica despues de revertir hasta `name`.
+ * Las pruebas de `down` lo usan en vez de listar nombres a mano, asi una migracion nueva no las rompe.
+ */
+export function migrationsFrom(name: string): string[] {
+  const index = MIGRATION_NAMES.indexOf(name);
+  if (index < 0) throw new Error(`Migracion desconocida: ${name}`);
+  return MIGRATION_NAMES.slice(index);
+}
+
+/** Lo que revierte `down({ step })` para dejar `name` sin aplicar: de la ultima hasta `name` (descendente). */
+export function revertedDownTo(name: string): string[] {
+  return migrationsFrom(name).reverse();
+}
+
 /** Aplica todas las migraciones pendientes. */
 export async function migrateUp(sequelize: Sequelize): Promise<string[]> {
   const done = await createMigrator(sequelize).up();

@@ -42,6 +42,8 @@ const EXPECTED_TABLES = [
   "ListingTranslation",
   "Locality",
   "LoginRateLimit",
+  "MetricEvent",
+  "MetricRejection",
   "Neighborhood",
   "OutboxJob",
   "PasswordResetToken",
@@ -53,6 +55,7 @@ const EXPECTED_TABLES = [
   "Province",
   "RefreshToken",
   "RoomType",
+  "SearchEvent",
   "Tenant",
   "TenantSite",
   "User",
@@ -69,6 +72,8 @@ const EXPECTED_TENANT_ID_TABLES: Record<string, "NOT NULL" | "NULLABLE"> = {
   Listing: "NOT NULL",
   ListingStatusHistory: "NOT NULL",
   ListingTranslation: "NOT NULL",
+  MetricEvent: "NOT NULL",
+  MetricRejection: "NOT NULL",
   OutboxJob: "NULLABLE",
   PasswordResetToken: "NOT NULL",
   Property: "NOT NULL",
@@ -76,6 +81,7 @@ const EXPECTED_TENANT_ID_TABLES: Record<string, "NOT NULL" | "NULLABLE"> = {
   PropertyMedia: "NOT NULL",
   PropertyRoom: "NOT NULL",
   RefreshToken: "NULLABLE",
+  SearchEvent: "NOT NULL",
   TenantSite: "NOT NULL",
   User: "NULLABLE",
 };
@@ -93,6 +99,7 @@ describe("esquema base · migraciones, CHECKs y modelos (Postgres real)", () => 
     const { rows } = await client.query<{ table_name: string }>(
       `SELECT table_name FROM information_schema.tables
        WHERE table_schema = 'public' AND table_type = 'BASE TABLE' AND table_name <> 'SequelizeMeta'
+         AND table_name !~ '^MetricEvent_[0-9]{8}$'
        ORDER BY table_name`,
     );
     return rows.map((row) => row.table_name);
@@ -167,6 +174,7 @@ describe("esquema base · migraciones, CHECKs y modelos (Postgres real)", () => 
          JOIN information_schema.tables t
            ON t.table_schema = c.table_schema AND t.table_name = c.table_name
          WHERE c.table_schema = 'public' AND c.column_name = 'tenantId' AND t.table_type = 'BASE TABLE'
+           AND c.table_name !~ '^MetricEvent_[0-9]{8}$'
          ORDER BY c.table_name`,
       );
       const found = Object.fromEntries(

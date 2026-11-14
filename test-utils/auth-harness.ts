@@ -135,9 +135,16 @@ export async function startAuthHarness(
      * arreglo (con N requests en vuelo = pool, espera circular). Por defecto el pool es aparte, como en `server.ts`.
      */
     sharedRateLimitPool?: boolean;
+    /**
+     * Particiones diarias de `MetricEvent` extra (el reloj falso del arnes es 2026-11-11; la migracion 020 solo cubre
+     * desde el dia real). Solo las pruebas que ingestan o siembran metricas en esa fecha las piden.
+     */
+    metricPartitions?: { from: string; to: string };
   } = {},
 ): Promise<AuthHarness> {
-  const pg = await startPostgres();
+  const pg = await startPostgres(
+    options.metricPartitions ? { metricPartitions: options.metricPartitions } : {},
+  );
   const migrator = await pg.connect("migrator");
   const poolOptions = {
     ...(options.poolMax !== undefined ? { poolMax: options.poolMax } : {}),

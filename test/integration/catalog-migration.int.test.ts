@@ -2,7 +2,7 @@ import type { Client } from "pg";
 import type { Sequelize } from "sequelize";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createMigrator } from "../../src/db/migrator.js";
-import { connectSequelize } from "../../test-utils/migrations.js";
+import { connectSequelize, migrationsFrom, revertedDownTo } from "../../test-utils/migrations.js";
 import { startPostgres, type TestPostgres } from "../../test-utils/postgres.js";
 
 const CATALOG_TABLES = [
@@ -526,14 +526,10 @@ describe("migracion 013 · catalogos globales (Postgres real)", () => {
          (SELECT t."nameNorm" FROM "Neighborhood" t WHERE t."aliasOfId" IS NULL)`,
     );
     const api = createMigrator(sequelize);
-    // La 017 (TenantSite), la 016 y la 015 (inventario) van encima de la 014: se revierten primero.
-    const reverted = await api.down({ step: 4 });
-    expect(reverted.map((m) => m.name)).toEqual([
-      "017-tenant-site",
-      "016-property-media-unique",
-      "015-inventory",
-      "014-catalog-alias-names",
-    ]);
+    // Todo lo posterior a la 014 (inventario, sitio, metricas...) va encima: se revierte primero.
+    const toRevert = revertedDownTo("014-catalog-alias-names");
+    const reverted = await api.down({ step: toRevert.length });
+    expect(reverted.map((m) => m.name)).toEqual(toRevert);
     const indexes = async () =>
       (
         await migrator.query<{ indexname: string; indexdef: string }>(
@@ -550,12 +546,7 @@ describe("migracion 013 · catalogos globales (Postgres real)", () => {
       ),
     ).toBe(0);
     const applied = await api.up();
-    expect(applied.map((m) => m.name)).toEqual([
-      "014-catalog-alias-names",
-      "015-inventory",
-      "016-property-media-unique",
-      "017-tenant-site",
-    ]);
+    expect(applied.map((m) => m.name)).toEqual(migrationsFrom("014-catalog-alias-names"));
     const restored = await indexes();
     expect(
       restored.find((r) => r.indexname === "Neighborhood_approved_name_key")?.indexdef,
@@ -564,14 +555,9 @@ describe("migracion 013 · catalogos globales (Postgres real)", () => {
 
   it("down quita las tablas y las funciones; up las restaura", async () => {
     const api = createMigrator(sequelize);
-    const reverted = await api.down({ step: 5 });
-    expect(reverted.map((m) => m.name)).toEqual([
-      "017-tenant-site",
-      "016-property-media-unique",
-      "015-inventory",
-      "014-catalog-alias-names",
-      "013-catalog",
-    ]);
+    const toRevert = revertedDownTo("013-catalog");
+    const reverted = await api.down({ step: toRevert.length });
+    expect(reverted.map((m) => m.name)).toEqual(toRevert);
     expect(await tables()).toEqual([]);
     expect(
       await scalar<number>(
@@ -579,13 +565,7 @@ describe("migracion 013 · catalogos globales (Postgres real)", () => {
       ),
     ).toBe(0);
     const applied = await api.up();
-    expect(applied.map((m) => m.name)).toEqual([
-      "013-catalog",
-      "014-catalog-alias-names",
-      "015-inventory",
-      "016-property-media-unique",
-      "017-tenant-site",
-    ]);
+    expect(applied.map((m) => m.name)).toEqual(migrationsFrom("013-catalog"));
     expect(await tables()).toEqual(CATALOG_TABLES);
   });
 });
