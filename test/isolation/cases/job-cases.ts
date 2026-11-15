@@ -13,6 +13,7 @@ import { reassignMergedNeighborhoods } from "../../../src/worker/jobs/reassign-n
 import { checkMetricPartitionHorizon } from "../../../src/worker/jobs/check-metric-partition-horizon.js";
 import { createErrorLogService } from "../../../src/shared/errorlog/index.js";
 import { summarizeMetrics } from "../../../src/worker/jobs/summarize-metrics.js";
+import { reconcilePayments } from "../../../src/worker/jobs/reconcile-payments.js";
 import { sweepMediaOrphans } from "../../../src/worker/jobs/sweep-media-orphans.js";
 import { tenantColumnTables } from "../../../src/db/tenant-models.js";
 import type { JobContext, JobHandler } from "../../../src/shared/outbox/index.js";
@@ -306,7 +307,107 @@ async function summaryDays(world: IsolationWorld, tenantId: string): Promise<str
   return rows.map((row) => row.day);
 }
 
+/** Pagos que `billing-reconcile` ve en el proveedor falso: uno aprobado por tenant (A y B), con ids propios de la suite. */
+/** Instante de la suite de crons (el mismo reloj que `jobs.iso.test.ts`). */
+const START_ISO = "2026-11-11T12:00:00.000Z";
+const RECONCILE_PAYMENT = (key: "a" | "b"): string => `mp-pay-iso-cron-${key}`;
+
+async function billingState(world: IsolationWorld, tenantId: string) {
+  const { rows } = await world.migrator.query<{
+    status: string;
+    periodEnd: string;
+    payments: string;
+  }>(
+    `SELECT t."status", s."currentPeriodEnd"::text AS "periodEnd",
+            (SELECT count(*) FROM "Payment" p WHERE p."tenantId" = t."id" AND p."providerPaymentId" LIKE 'mp-pay-iso-cron-%')::text AS payments
+       FROM "Tenant" t JOIN "Subscription" s ON s."tenantId" = t."id" WHERE t."id" = $1`,
+    [tenantId],
+  );
+  return rows[0]!;
+}
+
 export const CRON_CASES: Record<string, CronCase> = {
+  "billing-reconcile": {
+    description:
+      "Conciliacion diaria de pagos con Mercado Pago (D16, M8-03): `system` solo lista tenants; cada uno se concilia en SU transaccion por el camino del webhook. El pago perdido de A reactiva solo a A; el de B espera a su turno.",
+    async prepare(world) {
+      const { migrator, billing } = world;
+      billing.provider.reset();
+      // Pizarra limpia: A y B vencidos ayer, sin pagos de esta suite y con su pago aprobado esperando en Mercado Pago.
+      await migrator.query(
+        `DELETE FROM "Payment" WHERE "providerPaymentId" LIKE 'mp-pay-iso-cron-%'`,
+      );
+      await migrator.query("BEGIN");
+      try {
+        await migrator.query(`SELECT set_config('app.role', 'superadmin', true)`);
+        await migrator.query(
+          `UPDATE "Tenant" SET "status" = 'past_due' WHERE "id" = ANY($1::uuid[])`,
+          [[world.seed.a.id, world.seed.b.id]],
+        );
+        await migrator.query("COMMIT");
+      } catch (error) {
+        await migrator.query("ROLLBACK");
+        throw error;
+      }
+      await migrator.query(`UPDATE "Subscription" SET "currentPeriodEnd" = '2026-11-10'`);
+      for (const key of ["a", "b"] as const) {
+        const tenant = world.seed[key];
+        const { rows } = await migrator.query<{ priceSnapshot: number }>(
+          `SELECT "priceSnapshot" FROM "Subscription" WHERE "id" = $1`,
+          [tenant.subscriptionId],
+        );
+        const externalReference = `sub:${tenant.subscriptionId}`;
+        billing.provider.setPayment({
+          providerPaymentId: RECONCILE_PAYMENT(key),
+          status: "approved",
+          amount: rows[0]!.priceSnapshot,
+          currency: "ARS",
+          externalReference,
+          providerSubscriptionId: tenant.providerSubscriptionId,
+          createdAt: START_ISO,
+          approvedAt: START_ISO,
+        });
+        billing.provider.setSubscription({
+          providerSubscriptionId: tenant.providerSubscriptionId,
+          status: "authorized",
+          amount: rows[0]!.priceSnapshot,
+          currency: "ARS",
+          externalReference,
+          nextPaymentDay: "2026-12-10",
+        });
+      }
+    },
+    async run(world, clock, tenantIds) {
+      const summary = await reconcilePayments(
+        { sequelize: world.sequelize, provider: world.billing.provider },
+        clock,
+        { tenantIds },
+      );
+      if (summary.tenantErrors > 0) throw new Error("billing-reconcile fallo");
+    },
+    async verify(world) {
+      const a = await billingState(world, world.seed.a.id);
+      expect(a, "A se concilio: pago registrado y tenant reactivado").toEqual({
+        status: "active",
+        periodEnd: "2026-12-09",
+        payments: "1",
+      });
+      const b = await billingState(world, world.seed.b.id);
+      expect(b, "B no se toco: sigue vencido y sin su pago").toEqual({
+        status: "past_due",
+        periodEnd: "2026-11-10",
+        payments: "0",
+      });
+    },
+    async verifyAll(world) {
+      for (const key of ["a", "b"] as const) {
+        expect(
+          await billingState(world, world.seed[key].id),
+          `${key}: cada tenant se concilia en SU transaccion`,
+        ).toEqual({ status: "active", periodEnd: "2026-12-09", payments: "1" });
+      }
+    },
+  },
   "metrics-summary": {
     description:
       "Resumen nocturno de metricas y retencion del crudo (L06): `system` solo lista tenants y cada uno se resume en SU transaccion; el resumen de A no toca a B y el de B queda para cuando le toque.",

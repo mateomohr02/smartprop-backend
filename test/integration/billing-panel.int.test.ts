@@ -1,0 +1,460 @@
+import {
+  BillingSubscriptionResponseSchema,
+  CheckoutResponseSchema,
+  PaymentListResponseSchema,
+  PLAN_FEATURES,
+  PlanListResponseSchema,
+} from "@smartprop/shared";
+import request from "supertest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { startBillingWorld, type BillingWorld } from "../../test-utils/billing-world.js";
+import { diffSnapshots, snapshotTenant } from "../../test-utils/isolation-world.js";
+import { TEST_PLAN_PRICES } from "../../src/db/seeds/seed-plans.js";
+
+/**
+ * Panel de facturacion (P8, UC-12; M8-03): estado de la suscripcion, historial de pagos, planes y checkout (alta y cambio
+ * de plan) con Mercado Pago FALSO. Roles de D10 (solo dueño y admin), contrato contra `packages/shared`, un recurso de otro
+ * tenant no existe, el monto sale de la base, y el alta/upgrade/downgrade rigen cuando se confirma el pago (D24).
+ */
+describe("panel de facturacion (M8-03)", () => {
+  let w: BillingWorld;
+
+  beforeAll(async () => {
+    w = await startBillingWorld({
+      billing: { checkoutPerTenantPerHour: 4, checkoutPerUserPerHour: 4 },
+    });
+  }, 240_000);
+  afterAll(async () => {
+    await w?.close();
+  });
+  beforeEach(async () => {
+    await w.reset();
+  });
+
+  const checkout = (user: Parameters<BillingWorld["post"]>[0], body: object) =>
+    w.post(user, "/api/v1/billing/checkout", body);
+  /** Quita la suscripcion y los pagos del tenant (un tenant sin contratar o un piloto). */
+  const withoutSubscription = async (tenant: "a" | "b"): Promise<void> => {
+    await w.q(`DELETE FROM "Payment" WHERE "tenantId" = $1`, [w.tenantId[tenant]]);
+    await w.q(`DELETE FROM "Subscription" WHERE "tenantId" = $1`, [w.tenantId[tenant]]);
+  };
+  const featuresOf = async (tenant: "a" | "b"): Promise<string[]> => {
+    const sub = await w.subscription(tenant);
+    return (sub.featuresSnapshot as { features: string[] }).features;
+  };
+
+  describe("GET /billing/subscription", () => {
+    it("devuelve el estado de A cumpliendo el contrato: plan Premium, proximo cobro, planes disponibles", async () => {
+      const res = await w.get("ownerA", "/api/v1/billing/subscription").expect(200);
+      const dto = BillingSubscriptionResponseSchema.parse(res.body).data!;
+      expect(dto.plan).toMatchObject({ slug: "premium", name: "Premium" });
+      expect(dto.status).toBe("active");
+      expect(dto.tenantStatus).toBe("active");
+      expect(dto.access).toEqual({ panel: "full", site: "online", blockReason: null });
+      expect(dto.price).toEqual({ amount: TEST_PLAN_PRICES.premium, currency: "ARS" });
+      expect(dto.currentPeriodEnd).toBe("2026-11-20");
+      expect(dto.nextCharge).toEqual({ day: "2026-11-21", price: dto.price });
+      expect(dto.overdue).toBeNull();
+      expect(dto.notices).toEqual([]);
+      // Los planes a los que puede cambiar: los vendibles menos el actual.
+      expect(dto.availablePlans.map((plan) => plan.slug)).toEqual(["base"]);
+      expect(Number.isInteger(dto.price.amount)).toBe(true);
+    });
+
+    it("el dueño y el admin ven la pantalla; el agente (D10) y sin sesion no", async () => {
+      await w.get("adminA", "/api/v1/billing/subscription").expect(200);
+      const agent = await w.get("agentA", "/api/v1/billing/subscription").expect(403);
+      expect(agent.body.code).toBe("FORBIDDEN");
+      await w.get("ownerA", "/api/v1/billing/subscription").expect(200);
+      const anonymous = await request(w.app).get("/api/v1/billing/subscription");
+      expect(anonymous.status).toBe(401);
+    });
+
+    it("cada tenant ve SU suscripcion: B (Base) no ve nada de A", async () => {
+      const res = await w.get("ownerB", "/api/v1/billing/subscription").expect(200);
+      const text = JSON.stringify(res.body);
+      const dto = BillingSubscriptionResponseSchema.parse(res.body).data!;
+      expect(dto.plan.slug).toBe("base");
+      expect(dto.availablePlans.map((plan) => plan.slug)).toEqual(["premium"]);
+      for (const secret of [
+        w.tenantId.a,
+        w.h.seed.a.providerSubscriptionId,
+        w.h.seed.a.subscriptionId,
+      ]) {
+        expect(text).not.toContain(secret);
+      }
+      // Nunca el id de la suscripcion en el proveedor ni el del tenant propio.
+      expect(text).not.toContain(w.h.seed.b.providerSubscriptionId);
+      expect(text).not.toContain(w.tenantId.b);
+    });
+
+    it("con el cobro vencido muestra la deuda, los plazos y el aviso; el panel bloqueado llega igual a la pantalla de pago", async () => {
+      await w.setTenantStatus("a", "blocked");
+      await w.setPeriodEnd("a", "2026-11-04");
+      const dto = BillingSubscriptionResponseSchema.parse(
+        (await w.get("ownerA", "/api/v1/billing/subscription").expect(200)).body,
+      ).data!;
+      expect(dto.tenantStatus).toBe("blocked");
+      expect(dto.access).toMatchObject({ panel: "payment_only" });
+      expect(dto.nextCharge).toBeNull();
+      expect(dto.overdue).toMatchObject({
+        since: "2026-11-05",
+        daysOverdue: 6,
+        panelBlockOn: "2026-11-12",
+      });
+      expect(dto.notices).toEqual([
+        { code: "panel_blocked", severity: "error", since: "2026-11-05", deadline: "2026-11-20" },
+      ]);
+      // El resto del panel esta bloqueado (L01 A5-A6): las rutas de facturacion son la unica salida.
+      const blocked = await w.get("ownerA", "/api/v1/ping").expect(403);
+      expect(blocked.body.code).toBe("SUBSCRIPTION_BLOCKED");
+    });
+
+    it("sin suscripcion confirmada (piloto sin fila o alta sin pagar) responde 404: el panel muestra los planes", async () => {
+      await withoutSubscription("b");
+      const res = await w.get("ownerB", "/api/v1/billing/subscription").expect(404);
+      expect(res.body.code).toBe("NOT_FOUND");
+    });
+  });
+
+  describe("GET /billing/payments", () => {
+    it("lista el historial del tenant con el contrato, paginado, sin pagos de otro tenant ni datos del proveedor", async () => {
+      await w.setTenantStatus("a", "active");
+      await w.seedProviderSubscription("a", "2026-12-10");
+      await w.deliver(await w.paymentFor("a", { status: "rejected", approvedAt: null }));
+      await w.deliver(await w.paymentFor("a"));
+      const res = await w
+        .get("ownerA", "/api/v1/billing/payments?pageSize=2&page=1&order=desc")
+        .expect(200);
+      const page = PaymentListResponseSchema.parse(res.body).data!;
+      expect(page).toMatchObject({ page: 1, pageSize: 2, total: 3, totalPages: 2 });
+      expect(page.items).toHaveLength(2);
+      const second = PaymentListResponseSchema.parse(
+        (await w.get("ownerA", "/api/v1/billing/payments?pageSize=2&page=2").expect(200)).body,
+      ).data!;
+      expect(second.items).toHaveLength(1);
+      const all = [...page.items, ...second.items];
+      expect(all.map((item) => item.status).sort()).toEqual(["approved", "approved", "rejected"]);
+      const text = JSON.stringify(res.body);
+      expect(text).not.toContain(w.h.seed.b.providerPaymentId);
+      expect(text).not.toContain(w.tenantId.a);
+      for (const item of all) expect(Number.isInteger(item.price.amount)).toBe(true);
+    });
+
+    it("B solo ve su pago sembrado; A, el suyo", async () => {
+      const b = PaymentListResponseSchema.parse(
+        (await w.get("ownerB", "/api/v1/billing/payments").expect(200)).body,
+      ).data!;
+      expect(b.items.map((item) => item.reference)).toEqual([w.h.seed.b.providerPaymentId]);
+      const a = PaymentListResponseSchema.parse(
+        (await w.get("ownerA", "/api/v1/billing/payments").expect(200)).body,
+      ).data!;
+      expect(a.items.map((item) => item.reference)).toEqual([w.h.seed.a.providerPaymentId]);
+    });
+
+    it("valida la paginacion (422) y el rol (agente 403)", async () => {
+      await w.get("ownerA", "/api/v1/billing/payments?pageSize=0").expect(422);
+      await w.get("ownerA", "/api/v1/billing/payments?page=-1").expect(422);
+      await w.get("ownerA", "/api/v1/billing/payments?order=sideways").expect(422);
+      await w.get("agentA", "/api/v1/billing/payments").expect(403);
+    });
+  });
+
+  describe("GET /billing/plans", () => {
+    it("lista los 4 planes con precio entero en ARS y marca los que se venden; solo dueño y admin", async () => {
+      const dto = PlanListResponseSchema.parse(
+        (await w.get("ownerA", "/api/v1/billing/plans").expect(200)).body,
+      ).data!;
+      expect(dto.items.map((plan) => [plan.slug, plan.isSellable])).toEqual([
+        ["base", true],
+        ["premium", true],
+        ["pro", false],
+        ["full", false],
+      ]);
+      expect(dto.items.find((plan) => plan.slug === "premium")?.features).toEqual([
+        ...PLAN_FEATURES.premium,
+      ]);
+      await w.get("agentA", "/api/v1/billing/plans").expect(403);
+    });
+  });
+
+  describe("POST /billing/checkout", () => {
+    it("upgrade (B: Base -> Premium): crea la suscripcion en el proveedor con el precio de la BASE y deja el cambio pendiente hasta el primer pago", async () => {
+      const res = await checkout("ownerB", { planSlug: "premium" }).expect(201);
+      const dto = CheckoutResponseSchema.parse(res.body).data!;
+      expect(dto.provider).toBe("mercadopago");
+      expect(dto.checkoutUrl.startsWith("https://")).toBe(true);
+
+      expect(w.provider.created).toHaveLength(1);
+      const created = w.provider.created[0]!;
+      const sub = await w.subscription("b");
+      const [owner] = await w.q<{ email: string }>(`SELECT "email" FROM "User" WHERE "id" = $1`, [
+        w.w.userId.ownerB,
+      ]);
+      expect(created).toMatchObject({
+        amount: TEST_PLAN_PRICES.premium,
+        currency: "ARS",
+        externalReference: `sub:${String(sub.id)}`,
+        startsAt: null,
+        payerEmail: owner!.email,
+        reason: "SmartProp Premium",
+      });
+      // La referencia lleva la suscripcion, jamas el tenant.
+      expect(created.externalReference).not.toContain(w.tenantId.b);
+      // Pendiente: el plan, las features y el precio vigentes NO cambian hasta confirmar el pago (D24).
+      expect(sub).toMatchObject({
+        pendingPlanId: w.h.seed.plans.premium,
+        pendingProviderSubscriptionId: "fake-preapproval-1",
+        planId: w.h.seed.plans.base,
+        priceSnapshot: TEST_PLAN_PRICES.base,
+        providerSubscriptionId: w.h.seed.b.providerSubscriptionId,
+      });
+      expect(await featuresOf("b")).toEqual([...PLAN_FEATURES.base]);
+    });
+
+    it("al confirmarse el primer pago de la suscripcion nueva rige el plan: snapshot regrabado, precio nuevo y la anterior se cancela", async () => {
+      await checkout("ownerB", { planSlug: "premium" }).expect(201);
+      w.provider.setSubscription({
+        ...w.provider.subscription("fake-preapproval-1")!,
+        status: "authorized",
+        nextPaymentDay: "2026-12-11",
+      });
+      const payment = await w.paymentFor("b", {
+        providerSubscriptionId: "fake-preapproval-1",
+        amount: TEST_PLAN_PRICES.premium,
+      });
+      const res = await w.deliver(payment);
+      expect(res.body.data.outcome).toBe("applied");
+      const sub = await w.subscription("b");
+      expect(sub).toMatchObject({
+        planId: w.h.seed.plans.premium,
+        priceSnapshot: TEST_PLAN_PRICES.premium,
+        providerSubscriptionId: "fake-preapproval-1",
+        pendingPlanId: null,
+        pendingProviderSubscriptionId: null,
+        status: "active",
+        currentPeriodEnd: "2026-12-10",
+      });
+      expect(await featuresOf("b")).toEqual([...PLAN_FEATURES.premium]);
+      expect(w.provider.callsTo("cancelSubscription")).toEqual([
+        { method: "cancelSubscription", id: w.h.seed.b.providerSubscriptionId },
+      ]);
+      // El cambio se ve en el panel.
+      const dto = BillingSubscriptionResponseSchema.parse(
+        (await w.get("ownerB", "/api/v1/billing/subscription").expect(200)).body,
+      ).data!;
+      expect(dto.plan.slug).toBe("premium");
+    });
+
+    it("el pago de la suscripcion nueva con OTRO monto no cambia el plan (el precio lo fija la API)", async () => {
+      await checkout("ownerB", { planSlug: "premium" }).expect(201);
+      w.provider.setSubscription({
+        ...w.provider.subscription("fake-preapproval-1")!,
+        status: "authorized",
+        nextPaymentDay: "2026-12-11",
+      });
+      const payment = await w.paymentFor("b", {
+        providerSubscriptionId: "fake-preapproval-1",
+        amount: TEST_PLAN_PRICES.base,
+      });
+      expect((await w.deliver(payment)).body.data.outcome).toBe("anomaly");
+      expect(await featuresOf("b")).toEqual([...PLAN_FEATURES.base]);
+      expect((await w.subscription("b")).planId).toBe(w.h.seed.plans.base);
+    });
+
+    it("downgrade (A: Premium -> Base): la suscripcion nueva empieza el dia siguiente al fin del periodo pagado", async () => {
+      await checkout("ownerA", { planSlug: "base" }).expect(201);
+      const created = w.provider.created[0]!;
+      expect(created.amount).toBe(TEST_PLAN_PRICES.base);
+      // Periodo pagado hasta 2026-11-20: el primer cobro es el 21 a las 00:00 de Cordoba (UTC-3).
+      expect(created.startsAt?.toISOString()).toBe("2026-11-21T03:00:00.000Z");
+      // Hasta entonces sigue en Premium.
+      expect(await featuresOf("a")).toEqual([...PLAN_FEATURES.premium]);
+      expect((await w.subscription("a")).planId).toBe(w.h.seed.plans.premium);
+    });
+
+    it("un downgrade con el periodo ya vencido empieza ahora (no hay periodo que esperar)", async () => {
+      await w.setPeriodEnd("a", "2026-11-01");
+      await checkout("ownerA", { planSlug: "base" }).expect(201);
+      expect(w.provider.created[0]!.startsAt).toBeNull();
+    });
+
+    it("alta (sin suscripcion): crea la fila SIN features ni periodo hasta el primer pago, y el panel sigue mostrando los planes (404)", async () => {
+      await withoutSubscription("b");
+      await checkout("ownerB", { planSlug: "base" }).expect(201);
+      const sub = await w.subscription("b");
+      expect(sub).toMatchObject({
+        planId: w.h.seed.plans.base,
+        status: "active",
+        currentPeriodEnd: null,
+        providerSubscriptionId: null,
+        pendingPlanId: w.h.seed.plans.base,
+        pendingProviderSubscriptionId: "fake-preapproval-1",
+        priceSnapshot: TEST_PLAN_PRICES.base,
+      });
+      expect(await featuresOf("b")).toEqual([]);
+      await w.get("ownerB", "/api/v1/billing/subscription").expect(404);
+      expect(w.provider.created[0]).toMatchObject({
+        externalReference: `sub:${String(sub.id)}`,
+        amount: TEST_PLAN_PRICES.base,
+      });
+    });
+
+    it("alta: el primer pago aprobado activa la suscripcion con las features del plan y fija el periodo", async () => {
+      await withoutSubscription("b");
+      await checkout("ownerB", { planSlug: "premium" }).expect(201);
+      w.provider.setSubscription({
+        ...w.provider.subscription("fake-preapproval-1")!,
+        status: "authorized",
+        nextPaymentDay: "2026-12-11",
+      });
+      const sub = await w.subscription("b");
+      const payment = {
+        providerPaymentId: "mp-pay-alta-1",
+        status: "approved" as const,
+        amount: TEST_PLAN_PRICES.premium,
+        currency: "ARS" as const,
+        externalReference: `sub:${String(sub.id)}`,
+        providerSubscriptionId: "fake-preapproval-1",
+        createdAt: w.h.clock.now().toISOString(),
+        approvedAt: w.h.clock.now().toISOString(),
+      };
+      expect((await w.deliver(payment)).body.data.outcome).toBe("applied");
+      expect(await w.subscription("b")).toMatchObject({
+        providerSubscriptionId: "fake-preapproval-1",
+        pendingProviderSubscriptionId: null,
+        currentPeriodEnd: "2026-12-10",
+      });
+      expect(await featuresOf("b")).toEqual([...PLAN_FEATURES.premium]);
+      // Sin una suscripcion anterior no hay nada que cancelar.
+      expect(w.provider.callsTo("cancelSubscription")).toEqual([]);
+      await w.get("ownerB", "/api/v1/billing/subscription").expect(200);
+    });
+
+    it("un alta que se reintenta antes de pagar reutiliza la fila, apunta al plan nuevo y cancela la suscripcion pendiente anterior", async () => {
+      await withoutSubscription("b");
+      await checkout("ownerB", { planSlug: "base" }).expect(201);
+      await checkout("ownerB", { planSlug: "premium" }).expect(201);
+      expect(
+        await w.q(`SELECT 1 FROM "Subscription" WHERE "tenantId" = $1`, [w.tenantId.b]),
+      ).toHaveLength(1);
+      expect(await w.subscription("b")).toMatchObject({
+        planId: w.h.seed.plans.premium,
+        priceSnapshot: TEST_PLAN_PRICES.premium,
+        pendingPlanId: w.h.seed.plans.premium,
+        pendingProviderSubscriptionId: "fake-preapproval-2",
+      });
+      expect(w.provider.callsTo("cancelSubscription")).toEqual([
+        { method: "cancelSubscription", id: "fake-preapproval-1" },
+      ]);
+      expect(await featuresOf("b")).toEqual([]);
+    });
+
+    it("el cuerpo es estricto: un tenantId, un precio o un campo de mas se rechaza (422) y nada se llama ni se guarda", async () => {
+      const before = await snapshotTenant(w.h.migrator, w.tenantId.b);
+      for (const body of [
+        { planSlug: "premium", tenantId: w.tenantId.a },
+        { planSlug: "premium", price: 1 },
+        { planSlug: "premium", amount: 1, currency: "USD" },
+        { planSlug: "enterprise" },
+        { planSlug: 7 },
+        {},
+      ]) {
+        const res = await checkout("ownerB", body);
+        expect(res.status, JSON.stringify(body)).toBe(422);
+      }
+      expect(w.provider.calls).toEqual([]);
+      expect(diffSnapshots(before, await snapshotTenant(w.h.migrator, w.tenantId.b))).toEqual([]);
+    });
+
+    it("un plan que no se vende todavia (Pro, Full) o sin precio responde 422 con el campo", async () => {
+      const res = await checkout("ownerB", { planSlug: "pro" }).expect(422);
+      expect(res.body.errors).toEqual([expect.objectContaining({ field: "planSlug" })]);
+      await checkout("ownerB", { planSlug: "full" }).expect(422);
+      await w.q(`UPDATE "Plan" SET "priceAmount" = 0 WHERE "slug" = 'premium'`);
+      try {
+        await checkout("ownerB", { planSlug: "premium" }).expect(422);
+      } finally {
+        await w.q(`UPDATE "Plan" SET "priceAmount" = $1 WHERE "slug" = 'premium'`, [
+          TEST_PLAN_PRICES.premium,
+        ]);
+      }
+      expect(w.provider.calls).toEqual([]);
+    });
+
+    it("elegir el plan que ya tiene es 409; un tenant dado de baja (canceled, purged) no puede contratar (409 INVALID_TRANSITION)", async () => {
+      expect((await checkout("ownerA", { planSlug: "premium" }).expect(409)).body.code).toBe(
+        "CONFLICT",
+      );
+      for (const status of ["canceled", "purged"]) {
+        await w.setTenantStatus("b", status);
+        const res = await checkout("ownerB", { planSlug: "premium" }).expect(409);
+        expect(res.body.code).toBe("INVALID_TRANSITION");
+      }
+      expect(w.provider.calls).toEqual([]);
+    });
+
+    it("solo el dueño y el admin contratan (D10): el agente recibe 403 y sin sesion 401", async () => {
+      await checkout("adminA", { planSlug: "base" }).expect(201);
+      await w.reset();
+      const agent = await checkout("agentB", { planSlug: "premium" });
+      expect(agent.status).toBe(403);
+      expect(agent.body.code).toBe("FORBIDDEN");
+      expect(w.provider.calls).toEqual([]);
+    });
+
+    it("el panel bloqueado por falta de pago puede contratar (ruta exenta de L01 A5-A6)", async () => {
+      await w.setTenantStatus("b", "blocked");
+      await checkout("ownerB", { planSlug: "premium" }).expect(201);
+    });
+
+    it("Mercado Pago caido: 503 sin guardar nada; direccion de pago que no es https: tampoco se guarda ni se usa", async () => {
+      const before = await snapshotTenant(w.h.migrator, w.tenantId.b);
+      w.provider.unavailable = true;
+      const down = await checkout("ownerB", { planSlug: "premium" });
+      expect(down.status).toBe(503);
+      expect(down.body.message).toBe("Servicio no disponible");
+      w.provider.unavailable = false;
+
+      const spy = vi.spyOn(w.provider, "createSubscription").mockResolvedValue({
+        providerSubscriptionId: "x-1",
+        checkoutUrl: "http://www.mercadopago.test/x",
+      });
+      try {
+        expect((await checkout("ownerB", { planSlug: "premium" })).status).toBe(503);
+      } finally {
+        spy.mockRestore();
+      }
+      // El unico cambio permitido: el registro del 5xx en `ErrorLog` (sin datos personales).
+      const changed = diffSnapshots(before, await snapshotTenant(w.h.migrator, w.tenantId.b));
+      expect(changed.filter((table) => !table.startsWith("ErrorLog"))).toEqual([]);
+    });
+
+    it("limita las altas por hora (por tenant y por usuario): la siguiente es 429", async () => {
+      for (let i = 0; i < 4; i += 1) {
+        // Alterna el plan para no chocar con "ya tiene ese plan" (el cambio es solo pendiente).
+        await checkout("ownerB", { planSlug: "premium" }).expect(201);
+      }
+      const limited = await checkout("ownerB", { planSlug: "premium" });
+      expect(limited.status).toBe(429);
+    });
+
+    it("el email del pagador viaja solo a Mercado Pago: no queda en el ErrorLog ni en la respuesta", async () => {
+      const res = await checkout("ownerB", { planSlug: "premium" }).expect(201);
+      const [owner] = await w.q<{ email: string }>(`SELECT "email" FROM "User" WHERE "id" = $1`, [
+        w.w.userId.ownerB,
+      ]);
+      expect(JSON.stringify(res.body)).not.toContain(owner!.email);
+      expect(JSON.stringify(await w.q(`SELECT * FROM "ErrorLog"`))).not.toContain(owner!.email);
+    });
+
+    it("un cliente no elige el tenant: A y B contratan cada uno sobre su propia suscripcion", async () => {
+      await checkout("ownerB", { planSlug: "premium" }).expect(201);
+      const [a] = await w.q<{ pendingProviderSubscriptionId: string | null }>(
+        `SELECT "pendingProviderSubscriptionId" FROM "Subscription" WHERE "tenantId" = $1`,
+        [w.tenantId.a],
+      );
+      expect(a?.pendingProviderSubscriptionId).toBeNull();
+    });
+  });
+});

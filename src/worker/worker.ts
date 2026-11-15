@@ -6,6 +6,7 @@ import {
   ResendEmailSender,
   type EmailSender,
 } from "../integrations/email/index.js";
+import { createMercadoPagoClient } from "../integrations/mercadopago/index.js";
 import { HttpSiteRevalidator } from "../integrations/revalidate/index.js";
 import { createDefaultCatalogReferenceRegistry } from "../modules/catalog/catalog-references.js";
 import { createAesGcmCipher } from "../shared/crypto/index.js";
@@ -19,6 +20,7 @@ import { registerEmailHandlers } from "./handlers/index.js";
 import { createRevalidateHandler } from "./handlers/revalidate.handler.js";
 import { checkMetricPartitionHorizon } from "./jobs/check-metric-partition-horizon.js";
 import { reassignMergedNeighborhoods } from "./jobs/reassign-neighborhoods.js";
+import { reconcilePayments } from "./jobs/reconcile-payments.js";
 import { summarizeMetrics } from "./jobs/summarize-metrics.js";
 import { sweepMediaOrphans } from "./jobs/sweep-media-orphans.js";
 import { cronTask, createScheduler, type ScheduledTask } from "./scheduler.js";
@@ -170,6 +172,41 @@ async function main(): Promise<void> {
         const summary = await summarizeMetrics({ sequelize, errorLog, logger }, now);
         if (summary.daysSummarized > 0 || summary.rawDeleted > 0 || summary.tenantErrors > 0)
           logger.info(summary, "metrics summary pass");
+      },
+      { locker, logger },
+    ),
+  );
+  // D16 (M8-03): conciliacion diaria de pagos con Mercado Pago, por si se perdio un webhook. Idempotente. Sin token, fuera de
+  // produccion, usa el cliente FALSO en memoria (`loadWorkerEnv` exige el token en produccion).
+  const mercadoPago = createMercadoPagoClient(
+    env.MP_ACCESS_TOKEN && env.MERCADOPAGO !== "fake"
+      ? {
+          accessToken: env.MP_ACCESS_TOKEN,
+          ...(env.MP_API_BASE_URL ? { apiBaseUrl: env.MP_API_BASE_URL } : {}),
+        }
+      : undefined,
+  );
+  if (!env.MP_ACCESS_TOKEN || env.MERCADOPAGO === "fake") {
+    logger.warn({}, "Mercado Pago no configurado: la conciliacion usa el cliente falso en memoria");
+  }
+  tasks.push(
+    cronTask(
+      "billing-reconcile",
+      env.WORKER_BILLING_RECONCILE_INTERVAL_MS,
+      clock,
+      async (now) => {
+        const summary = await reconcilePayments(
+          {
+            sequelize,
+            provider: mercadoPago,
+            errorLog,
+            logger,
+            lookbackDays: env.BILLING_RECONCILE_LOOKBACK_DAYS,
+          },
+          now,
+        );
+        if (summary.repaired > 0 || summary.unmatched > 0 || summary.tenantErrors > 0)
+          logger.info(summary, "billing reconcile pass");
       },
       { locker, logger },
     ),

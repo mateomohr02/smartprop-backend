@@ -11,6 +11,7 @@ import {
   warmUpPasswordHashing,
 } from "./shared/crypto/index.js";
 import { createMediaStorage } from "./integrations/cloudinary/index.js";
+import { createMercadoPagoClient } from "./integrations/mercadopago/index.js";
 import { createTurnstileVerifier } from "./integrations/turnstile/index.js";
 import { createRejectionRecorder } from "./modules/metrics/metrics.rejections.js";
 import { createErrorLogService } from "./shared/errorlog/index.js";
@@ -41,6 +42,11 @@ function main(): void {
   if (!secrets.turnstileSecret) {
     logger.warn(
       "Turnstile sin configurar: se usa el verificador falso en memoria (solo desarrollo)",
+    );
+  }
+  if (!secrets.mercadoPago.credentials) {
+    logger.warn(
+      "Mercado Pago sin configurar: se usa el cliente falso en memoria (solo desarrollo); los cobros no salen a ningun lado",
     );
   }
   if (!secrets.cloudinary) {
@@ -171,6 +177,14 @@ function main(): void {
           writePerTenantPerMinute: env.LEADS_WRITE_RATE_LIMIT_TENANT_PER_MINUTE,
           writePerUserPerMinute: env.LEADS_WRITE_RATE_LIMIT_USER_PER_MINUTE,
         },
+      },
+      billing: {
+        // Sin credenciales solo con NODE_ENV=test o MERCADOPAGO=fake y base local (`requireSecurityEnv`): cliente falso.
+        provider: createMercadoPagoClient(secrets.mercadoPago.credentials),
+        webhookSecrets: secrets.mercadoPago.webhookSecrets,
+        ...(secrets.mercadoPago.backUrl
+          ? { config: { backUrl: secrets.mercadoPago.backUrl } }
+          : {}),
       },
       invitationTtlDays: env.INVITATION_TTL_DAYS,
       siteSignatureToleranceSeconds: env.SITE_SIGNATURE_TOLERANCE_SECONDS,

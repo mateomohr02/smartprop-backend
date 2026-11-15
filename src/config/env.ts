@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { MAX_MEDIA_PER_PROPERTY } from "@smartprop/shared";
+import type { MercadoPagoSettings } from "../integrations/mercadopago/index.js";
 import { z } from "zod";
 
 const PostgresUrl = z
@@ -193,6 +194,20 @@ const EnvSchema = z.object({
    * produccion. Es la unica forma (junto con `NODE_ENV=test`) de arrancar sin las claves de Cloudinary.
    */
   MEDIA_STORAGE: z.enum(["fake"]).optional(),
+  /**
+   * Mercado Pago (M8-03). `MP_ACCESS_TOKEN` firma los pedidos a su API y `MP_WEBHOOK_SECRET` verifica la firma
+   * `x-signature` de los webhooks; los dos son obligatorios en produccion y viajan solo por variables de entorno (nunca en
+   * el repo ni en un log). `MP_WEBHOOK_SECRET_PREVIOUS` solo verifica durante una rotacion. `MP_API_BASE_URL` apunta al
+   * servidor de fakes en E2E (en produccion solo `https://api.mercadopago.com`). `MERCADOPAGO=fake`: cliente falso en
+   * memoria, solo con una base de datos de loopback y NUNCA en produccion (igual que Cloudinary y Turnstile).
+   * `BILLING_BACK_URL`: a donde vuelve el pagador tras autorizar el cobro (https).
+   */
+  MP_ACCESS_TOKEN: z.string().min(1).optional(),
+  MP_WEBHOOK_SECRET: z.string().min(16, "debe tener al menos 16 caracteres").optional(),
+  MP_WEBHOOK_SECRET_PREVIOUS: z.string().min(16, "debe tener al menos 16 caracteres").optional(),
+  MP_API_BASE_URL: z.url().optional(),
+  MERCADOPAGO: z.enum(["fake"]).optional(),
+  BILLING_BACK_URL: z.url().optional(),
 });
 
 export type Env = z.infer<typeof EnvSchema>;
@@ -236,6 +251,9 @@ function assertDistinctSecrets(env: Env): void {
     ["PUBLIC_LOCATION_SECRET", env.PUBLIC_LOCATION_SECRET],
     ["CLOUDINARY_API_SECRET", env.CLOUDINARY_API_SECRET],
     ["TURNSTILE_SECRET_KEY", env.TURNSTILE_SECRET_KEY],
+    ["MP_ACCESS_TOKEN", env.MP_ACCESS_TOKEN],
+    ["MP_WEBHOOK_SECRET", env.MP_WEBHOOK_SECRET],
+    ["MP_WEBHOOK_SECRET_PREVIOUS", env.MP_WEBHOOK_SECRET_PREVIOUS],
   ];
   const seen = new Map<string, string>();
   const clashes: string[] = [];
@@ -309,6 +327,24 @@ export function loadEnv(source: Record<string, string | undefined> = process.env
     );
   }
   if (env.NODE_ENV === "production") {
+    if (env.MERCADOPAGO) {
+      throw new EnvError(
+        "Configuracion de entorno invalida: MERCADOPAGO: no se admite en produccion (usa Mercado Pago real)",
+      );
+    }
+    // El token firma pedidos HTTP: en produccion solo puede apuntar a Mercado Pago, por https.
+    if (env.MP_API_BASE_URL && !isMercadoPagoHttpsUrl(env.MP_API_BASE_URL)) {
+      throw new EnvError(
+        "Configuracion de entorno invalida: MP_API_BASE_URL: en produccion debe ser https://api.mercadopago.com",
+      );
+    }
+    if (env.BILLING_BACK_URL && !env.BILLING_BACK_URL.startsWith("https://")) {
+      throw new EnvError(
+        "Configuracion de entorno invalida: BILLING_BACK_URL: en produccion debe ser https",
+      );
+    }
+  }
+  if (env.NODE_ENV === "production") {
     if (env.MEDIA_STORAGE) {
       throw new EnvError(
         "Configuracion de entorno invalida: MEDIA_STORAGE: no se admite en produccion (usa Cloudinary real)",
@@ -364,6 +400,18 @@ export interface SecurityEnv {
    * entonces el verificador falso en memoria.
    */
   turnstileSecret: string | undefined;
+  /**
+   * Mercado Pago (M8-03). `credentials` es `undefined` solo fuera de produccion (`requireSecurityEnv` la exige alli): la
+   * API usa entonces el cliente falso en memoria. `webhookSecrets`: el vigente y, en una rotacion, el anterior; sin ellos
+   * el webhook rechaza todo (falla cerrado).
+   */
+  mercadoPago: MercadoPagoEnv;
+}
+
+export interface MercadoPagoEnv {
+  credentials: Pick<MercadoPagoSettings, "accessToken" | "apiBaseUrl"> | undefined;
+  webhookSecrets: string[];
+  backUrl: string | undefined;
 }
 
 export interface CloudinarySettings {
@@ -404,6 +452,23 @@ function isResendHttpsUrl(value: string): boolean {
       url.password === "" &&
       url.port === "" &&
       url.hostname === "api.resend.com" &&
+      (url.pathname === "/" || url.pathname === "")
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** `https:` y host `api.mercadopago.com`, sin credenciales, puerto ni ruta. */
+function isMercadoPagoHttpsUrl(value: string): boolean {
+  try {
+    const url = new URL(value);
+    return (
+      url.protocol === "https:" &&
+      url.username === "" &&
+      url.password === "" &&
+      url.port === "" &&
+      url.hostname === "api.mercadopago.com" &&
       (url.pathname === "/" || url.pathname === "")
     );
   } catch {
@@ -478,6 +543,25 @@ export function requireSecurityEnv(env: Env): SecurityEnv {
       );
     }
   }
+  // Mercado Pago: mismo criterio que Turnstile y los medios (el cliente falso solo con NODE_ENV=test o MERCADOPAGO=fake y base local).
+  const mpToken = env.MERCADOPAGO === "fake" ? undefined : env.MP_ACCESS_TOKEN;
+  if (!mpToken) {
+    const fakeAllowed =
+      (env.NODE_ENV === "test" || env.MERCADOPAGO === "fake") &&
+      env.NODE_ENV !== "production" &&
+      isLoopbackDatabaseUrl(env.DATABASE_URL);
+    if (!fakeAllowed) {
+      throw new EnvError(
+        "Configuracion de entorno invalida: MP_ACCESS_TOKEN: obligatoria para arrancar la API (el cliente falso solo se admite con NODE_ENV=test o MERCADOPAGO=fake y una base de datos local)",
+      );
+    }
+  }
+  // En produccion el secreto del webhook tambien es obligatorio: sin el, ningun webhook se podria verificar.
+  if (env.NODE_ENV === "production" && !env.MP_WEBHOOK_SECRET) {
+    throw new EnvError(
+      "Configuracion de entorno invalida: MP_WEBHOOK_SECRET: obligatoria para arrancar la API en produccion",
+    );
+  }
   const secrets = (current: string | undefined, previous: string | undefined): string[] =>
     [current, previous].filter((value): value is string => !!value);
   return {
@@ -490,6 +574,16 @@ export function requireSecurityEnv(env: Env): SecurityEnv {
     publicLocationSecret: env.PUBLIC_LOCATION_SECRET ?? randomBytes(32).toString("base64"),
     cloudinary,
     turnstileSecret,
+    mercadoPago: {
+      credentials: mpToken
+        ? {
+            accessToken: mpToken,
+            ...(env.MP_API_BASE_URL ? { apiBaseUrl: env.MP_API_BASE_URL } : {}),
+          }
+        : undefined,
+      webhookSecrets: secrets(env.MP_WEBHOOK_SECRET, env.MP_WEBHOOK_SECRET_PREVIOUS),
+      backUrl: env.BILLING_BACK_URL,
+    },
   };
 }
 
@@ -566,6 +660,17 @@ const WorkerEnvSchema = z
     LEAD_CONFIRMATION_PER_TENANT_PER_HOUR: PositiveInt(60),
     /** Tope de confirmaciones por destinatario (email canonico) y por dia, por inmobiliaria: limita el mail-bombing a un tercero. */
     LEAD_CONFIRMATION_PER_RECIPIENT_PER_DAY: PositiveInt(3),
+    /**
+     * Mercado Pago (M8-03): la conciliacion diaria compara los pagos del proveedor con la base. `MP_ACCESS_TOKEN` es
+     * obligatorio en produccion; fuera de ella, sin token (o con `MERCADOPAGO=fake`) se usa el cliente FALSO en memoria.
+     * `MP_API_BASE_URL` apunta al servidor de fakes en E2E (en produccion solo https://api.mercadopago.com).
+     */
+    MP_ACCESS_TOKEN: z.string().min(1).optional(),
+    MP_API_BASE_URL: z.url().optional(),
+    MERCADOPAGO: z.enum(["fake"]).optional(),
+    /** Cada cuanto corre la conciliacion de pagos (ms; por defecto una vez al dia) y cuantos dias hacia atras compara. */
+    WORKER_BILLING_RECONCILE_INTERVAL_MS: PositiveInt(86_400_000),
+    BILLING_RECONCILE_LOOKBACK_DAYS: PositiveInt(40),
   })
   .refine((env) => env.WORKER_BACKOFF_MAX_MS >= env.WORKER_BACKOFF_BASE_MS, {
     message: "WORKER_BACKOFF_MAX_MS debe ser >= WORKER_BACKOFF_BASE_MS",
@@ -592,6 +697,14 @@ const WorkerEnvSchema = z
       missing("ADMIN_ALERT_EMAIL", "es obligatoria en produccion");
     }
     if (env.EMAIL_SENDER) missing("EMAIL_SENDER", "no se admite en produccion (usa Resend real)");
+    if (!env.MP_ACCESS_TOKEN) missing("MP_ACCESS_TOKEN", "es obligatoria en produccion");
+    if (env.MERCADOPAGO) {
+      missing("MERCADOPAGO", "no se admite en produccion (usa Mercado Pago real)");
+    }
+    // El token firma pedidos HTTP: en produccion solo puede apuntar a Mercado Pago, por https.
+    if (env.MP_API_BASE_URL && !isMercadoPagoHttpsUrl(env.MP_API_BASE_URL)) {
+      missing("MP_API_BASE_URL", "en produccion debe ser https://api.mercadopago.com");
+    }
     // La clave firma pedidos HTTP: en produccion solo puede apuntar a Resend, por https.
     if (env.RESEND_API_BASE_URL && !isResendHttpsUrl(env.RESEND_API_BASE_URL)) {
       missing("RESEND_API_BASE_URL", "en produccion debe ser https://api.resend.com");

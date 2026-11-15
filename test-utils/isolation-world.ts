@@ -6,6 +6,7 @@ import { pino } from "pino";
 import type { Sequelize } from "sequelize";
 import { createApp } from "../src/app.js";
 import { MODEL_REGISTRY, tenantColumnTables } from "../src/db/tenant-models.js";
+import { FakeMercadoPagoClient } from "../src/integrations/mercadopago/index.js";
 import { FakeTurnstileVerifier } from "../src/integrations/turnstile/index.js";
 import type { SiteFeatureSource } from "../src/modules/public-site/public-site.config.js";
 import type { FakeClock } from "../src/shared/clock/index.js";
@@ -78,6 +79,8 @@ export interface IsolationWorld {
   readonly adminIds: Record<TenantKey, string>;
   readonly adminEmails: Record<TenantKey, string>;
   readonly siteKeys: Record<TenantKey, string>;
+  /** Mercado Pago FALSO que usa la app (M8-03) y el secreto con que se firman sus webhooks de prueba. */
+  readonly billing: { provider: FakeMercadoPagoClient; webhookSecret: string };
   /** Contrasenas en claro de los usuarios sembrados (owner y agent de A y B, y el superadmin). */
   readonly passwords: AuthHarness["passwords"];
   /** La app de produccion (sin rutas extra). */
@@ -108,6 +111,10 @@ export async function startIsolationWorld(): Promise<IsolationWorld> {
   const { pg, migrator, sequelize, clock, cipher, jwt } = harness;
   const appClient = await pg.connect("app");
   const siteKeys: Record<TenantKey, string> = { a: "", b: "" };
+  const billing = {
+    provider: new FakeMercadoPagoClient(),
+    webhookSecret: randomBytes(24).toString("hex"),
+  };
   const adminIds = {} as Record<TenantKey, string>;
   const adminEmails = {} as Record<TenantKey, string>;
   let sessions = new Map<string, string>();
@@ -144,6 +151,8 @@ export async function startIsolationWorld(): Promise<IsolationWorld> {
         leads: { turnstile: new FakeTurnstileVerifier() },
         // Ingesta de metricas (M6-02) con el cableado de produccion.
         metrics: {},
+        // Facturacion (M8-03): rutas del panel y webhook con Mercado Pago FALSO (nunca se llama a Mercado Pago).
+        billing: { provider: billing.provider, webhookSecrets: [billing.webhookSecret] },
       },
       ...(extraRoutes ? { extraRoutes } : {}),
     });
@@ -209,6 +218,7 @@ export async function startIsolationWorld(): Promise<IsolationWorld> {
     adminIds,
     adminEmails,
     siteKeys,
+    billing,
     get passwords() {
       return harness.passwords;
     },
@@ -257,6 +267,7 @@ export async function startIsolationWorld(): Promise<IsolationWorld> {
     },
     async reset() {
       await harness.reset();
+      billing.provider.reset();
       await prepare();
     },
     async createUser(tenant, role) {

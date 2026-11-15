@@ -20,7 +20,10 @@ import { registerLeadRoutes } from "./modules/leads/leads.routes.js";
 import type { InventoryConfig } from "./modules/listing/listing.config.js";
 import { registerListingRoutes } from "./modules/listing/listing.routes.js";
 import { registerPropertyRoutes } from "./modules/property/property.routes.js";
+import type { MercadoPagoClient } from "./integrations/mercadopago/index.js";
+import type { BillingConfig } from "./modules/billing/billing.config.js";
 import { createBillingFeatureWiring } from "./modules/billing/billing.features.js";
+import { registerBillingRoutes } from "./modules/billing/billing.routes.js";
 import {
   denyAllSiteFeatures,
   type PublicSiteConfig,
@@ -112,6 +115,16 @@ export interface SecurityDeps {
    * `server.ts` siempre lo pasa.
    */
   leads?: { turnstile: TurnstileVerifier; config?: Partial<LeadsConfig> };
+  /**
+   * Facturacion (M8-03): rutas `/billing/*` del panel y el webhook de Mercado Pago. `provider` es Mercado Pago (real o
+   * falso) y `webhookSecrets` los secretos de la firma `x-signature`. Sin esto las rutas no se registran (arneses que
+   * no las prueban); `server.ts` siempre lo pasa.
+   */
+  billing?: {
+    provider: MercadoPagoClient;
+    webhookSecrets: readonly string[];
+    config?: Partial<BillingConfig>;
+  };
   /** Vida de las invitaciones (dias). */
   invitationTtlDays?: number;
   /**
@@ -177,6 +190,8 @@ export function registerModuleRoutes(
     logger: Logger;
     /** Features por tenant (M8-02): `Subscription` + `TenantFeature` reales, salvo que se inyecte otra fuente (pruebas). */
     features: BillingFeatureSources;
+    /** Registro nativo de errores (alertas de facturacion sin datos personales). */
+    errorLog?: ErrorRecorder | undefined;
   },
 ): { observability: AuthObservability } | undefined {
   registerHealthRoutes(registry, createHealthService({ checks: deps.healthChecks ?? [] }));
@@ -271,6 +286,18 @@ export function registerModuleRoutes(
       config: security.metrics.config,
     });
   }
+  if (security.billing) {
+    registerBillingRoutes(registry, {
+      sequelize: security.sequelize,
+      clock: deps.clock,
+      limiter: rateLimiter,
+      provider: security.billing.provider,
+      webhookSecrets: security.billing.webhookSecrets,
+      config: security.billing.config,
+      errorLog: deps.errorLog,
+      logger: deps.logger,
+    });
+  }
   if (security.leads) {
     registerLeadRoutes(registry, {
       sequelize: security.sequelize,
@@ -354,6 +381,7 @@ export function createApp({
     nodeEnv: env.NODE_ENV,
     logger,
     features,
+    errorLog,
   });
   extraRoutes?.(registry);
   registry.mount(app, {
