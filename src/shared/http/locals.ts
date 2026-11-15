@@ -38,6 +38,8 @@ declare global {
       actor?: RequestActor;
       session?: SessionLocals;
       site?: SiteLocals;
+      /** Contacto comercial (M10-02): IP del visitante con firma valida del servidor de SmartProp. Solo en memoria. */
+      verifiedClientIp?: string;
     }
   }
 }

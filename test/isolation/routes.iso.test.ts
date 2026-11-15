@@ -87,10 +87,14 @@ describe("aislamiento · SEC-02 · rutas publicas reales", () => {
 
   it("el registro tiene EXACTAMENTE las rutas publicas del sitio (las seis de lectura de M4-02, el formulario de M5-02, la ingesta de metricas de M6-02 y el blog de M7-02) y ninguna ruta de /public/ con otra superficie", () => {
     expect(publicRoutes.map(routeKey).sort()).toEqual(EXPECTED);
+    // La unica ruta bajo /public/ que no es de superficie `public` es el contacto comercial (M10-02: sin tenant, autenticada con la
+    // IP firmada por el servidor de SmartProp). Cualquier otra con otra superficie es un intento de escapar de la firma del sitio.
     const disguised = routes.filter(
       (route) => route.path.startsWith("/api/v1/public/") && route.surface !== "public",
     );
-    expect(disguised.map(routeKey)).toEqual([]);
+    expect(disguised.map((route) => `${routeKey(route)} [${route.surface}]`)).toEqual([
+      "POST /api/v1/public/commercial-inquiries [commercial]",
+    ]);
   });
 
   it("ninguna esta exenta y cada una tiene un caso que prueba SEC-02 (sin firma, firma de A declarando B, clave inventada, firma vencida)", () => {
