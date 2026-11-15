@@ -41,3 +41,16 @@ Las notas también salen en `GET /public/sitemap` (`posts`, solo con la feature 
   una nota publicada y editar una publicada. Un borrador no es público: no encola. Los tags salen de `postRevalidateTags`.
 - `updatedAt` se fija con el `Clock` inyectado (`PostRepository.touchPost`): Sequelize trata `updatedAt` como solo lectura.
 - **Auditoría** sin contenido: `post.create`, `post.update` (nombres de campos) y `post.transition`.
+- **`status` de una traducción en `PUT`**: si el cliente no lo manda se conserva el actual (una `approved` sigue aprobada); una traducción
+  nueva sin `status` nace `draft`.
+- **Detalle público**: las `listingCard` cuyo id no está entre las tarjetas visibles se quitan del documento que sale al visitante.
+- **`GET /metrics/posts`**: `totals` hace JOIN con `Post` del tenant (no suma eventos de ids inventados).
+
+## Deuda registrada
+
+- **Barrido de huérfanos** de `smartprop/<tenantId>/blog/` en Cloudinary: una imagen subida con la firma que nunca llega a una nota
+  (portada o cuerpo), o que se quita de ella, queda en el proveedor. Falta un job por tenant como `sweep-media-orphans` (hoy solo cubre
+  `properties/`).
+- **Verificación de existencia de la portada**: al guardar solo se valida la carpeta del tenant, no que el archivo exista ni su formato
+  o tamaño reales en Cloudinary (como sí hace `POST /properties/:id/media`).
+- Pedido para contracts: `status` opcional sin `default` en `UpdatePostSchema`; hoy lo resuelve `validatePostBody` (`keepOmittedStatus`).

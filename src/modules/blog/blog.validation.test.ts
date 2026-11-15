@@ -83,7 +83,7 @@ describe("validatePostBody (segunda pasada con el tenant de la SESION)", () => {
     const stored = (
       out.body as { translations: Array<{ contentJson: unknown; status: string; excerpt: string }> }
     ).translations[0]!;
-    expect(stored.status).toBe("draft");
+    expect(stored).not.toHaveProperty("status");
     expect(stored.excerpt).toBe("");
     expect(stored.contentJson).toEqual({
       type: "doc",
@@ -145,5 +145,23 @@ describe("validatePostBody (segunda pasada con el tenant de la SESION)", () => {
       translations: [translation(doc(para("hola"), image))],
     });
     expect(out.error).toMatchObject({ statusCode: 422 });
+  });
+
+  it("en una edicion, una traduccion sin `status` queda sin status (se conserva el actual); con status se respeta; en el alta rige draft", () => {
+    const t = (extra: object) => ({
+      locale: "es",
+      title: "Un titulo de prueba",
+      contentJson: doc(para("hola")),
+      ...extra,
+    });
+    type Out = { translations: Array<{ status?: string }> };
+    const upd = run("update", TENANT_A, {
+      translations: [t({}), t({ locale: "pt", status: "approved" })],
+    });
+    const list = (upd.body as Out).translations;
+    expect(list[0]).not.toHaveProperty("status");
+    expect(list[1]!.status).toBe("approved");
+    const created = run("create", TENANT_A, { translations: [t({})] });
+    expect((created.body as Out).translations[0]!.status).toBe("draft");
   });
 });

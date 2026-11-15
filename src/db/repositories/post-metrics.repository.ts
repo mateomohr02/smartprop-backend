@@ -67,12 +67,13 @@ export function createPostMetricsRepository(sequelize: Sequelize) {
         [tenantId, from, to, limit + 1],
       );
       const totals = await query<PostMetricsTotals>(
-        `SELECT COALESCE(sum("count") FILTER (WHERE "eventType" = 'post_view'), 0)::float8 AS "views",
-                COALESCE(sum("count") FILTER (WHERE "eventType" = 'post_interaction'), 0)::float8 AS "interactions",
-                COALESCE(sum("count") FILTER (WHERE "eventType" = 'post_share'), 0)::float8 AS "shares"
-         FROM "MetricSummary"
-         WHERE "tenantId" = $1::uuid AND "day" BETWEEN $2::date AND $3::date
-           AND "eventType" IN ('post_view', 'post_interaction', 'post_share')`,
+        `SELECT COALESCE(sum(m."count") FILTER (WHERE m."eventType" = 'post_view'), 0)::float8 AS "views",
+                COALESCE(sum(m."count") FILTER (WHERE m."eventType" = 'post_interaction'), 0)::float8 AS "interactions",
+                COALESCE(sum(m."count") FILTER (WHERE m."eventType" = 'post_share'), 0)::float8 AS "shares"
+         FROM "MetricSummary" m
+         JOIN "Post" p ON p."id" = m."entityId" AND p."tenantId" = m."tenantId"
+         WHERE m."tenantId" = $1::uuid AND m."day" BETWEEN $2::date AND $3::date
+           AND m."eventType" IN ('post_view', 'post_interaction', 'post_share')`,
         [tenantId, from, to],
       );
       return { rows, totals: totals[0] ?? { views: 0, interactions: 0, shares: 0 } };

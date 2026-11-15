@@ -94,6 +94,20 @@ function storedDocument(value: unknown): TiptapDoc {
 }
 
 /**
+ * Quita del documento publico las tarjetas `listingCard` cuyo id NO esta entre las tarjetas visibles (publicacion pausada,
+ * cerrada, borrador, sin traduccion publica, de otro tenant o no mencionada): el visitante no recibe ni siquiera ese id.
+ */
+export function stripHiddenListingCards(
+  doc: TiptapDoc,
+  visibleIds: ReadonlySet<string>,
+): TiptapDoc {
+  const content = doc.content.filter(
+    (block) => block.type !== "listingCard" || visibleIds.has(block.attrs.listingId),
+  );
+  return { type: "doc", content: content.length > 0 ? content : [{ type: "paragraph" }] };
+}
+
+/**
  * Blog publico (M7-02; D1.1, D1.4, FUN-05/07 aplicado a notas). Todo corre en la transaccion de tenant que abre la cadena
  * publica: el `tenantId` sale del contexto (la firma HMAC verificada), nunca de la query ni de la URL. Una nota que no es
  * `published`, sin traduccion publica en ese idioma, de otro tenant, inexistente o con la feature `blog` apagada responde
@@ -196,7 +210,7 @@ export function createPublicPostService(deps: PublicPostServiceDeps) {
 
       const row = await posts.detail(found.id, params.locale, site.locales.default);
       if (!row) return { kind: "not_found" };
-      const doc = storedDocument(row.contentJson);
+      const stored = storedDocument(row.contentJson);
 
       // Tarjetas de las publicaciones mencionadas que siguen `published` con traduccion publica en ese idioma
       // (las demas simplemente no se dibujan; las reglas de visibilidad las aplica la misma consulta del listado).
@@ -221,6 +235,7 @@ export function createPublicPostService(deps: PublicPostServiceDeps) {
         cards = rows.map((card) => toCardDto(card, ctx));
       }
 
+      const doc = stripHiddenListingCards(stored, new Set(cards.map((card) => card.id)));
       const alternates = orderAlternates(
         publicTranslations(refs, site.locales).map((t) => ({ locale: t.locale, slug: t.slug })),
         site.locales.default,

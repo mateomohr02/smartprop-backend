@@ -232,4 +232,15 @@ describe("metricas por nota: GET /metrics/posts (M7-02)", () => {
     ]);
     expect(b.totals.views).toBe(2);
   });
+
+  it("`totals` solo suma eventos de notas REALES del tenant: un id inventado o de otro tenant no cuenta", async () => {
+    const ids = await scenario();
+    await view("a", randomUUID(), "2026-11-10T13:00:00Z", "v1");
+    await view("a", ids.ofB, "2026-11-10T13:00:00Z", "v1");
+    await w.summarize("2026-11-14T12:00:00Z");
+    const dto = PostMetricsResponseSchema.parse(
+      (await w.get("ownerA", `/api/v1/metrics/posts?${RANGE}`)).body,
+    ).data;
+    expect(dto.totals).toEqual({ views: 7, interactions: 1, shares: 2 });
+  });
 });
