@@ -3,6 +3,7 @@ import {
   PostListQuerySchema,
   PostMediaSignRequestSchema,
   PostTransitionSchema,
+  UpdatePostSchema,
   blogCloudinaryFolder,
   type CreatePostBody,
   type PostListQuery,
@@ -154,7 +155,7 @@ export function registerBlogRoutes(registry: RouteRegistry, deps: BlogModuleDeps
       surface: "panel",
       feature,
       resource: post,
-      // Sin `body` del registro: `validatePostBody("update")` valida el pedido CRUDO (necesita saber si viajo `status`).
+      body: UpdatePostSchema,
       middlewares: [...writeLimits, validatePostBody("update")],
       handler: catchAsync(async (req, res) => {
         const updated = await service

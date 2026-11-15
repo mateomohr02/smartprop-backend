@@ -53,4 +53,3 @@ Las notas también salen en `GET /public/sitemap` (`posts`, solo con la feature 
   `properties/`).
 - **Verificación de existencia de la portada**: al guardar solo se valida la carpeta del tenant, no que el archivo exista ni su formato
   o tamaño reales en Cloudinary (como sí hace `POST /properties/:id/media`).
-- Pedido para contracts: `status` opcional sin `default` en `UpdatePostSchema`; hoy lo resuelve `validatePostBody` (`keepOmittedStatus`).

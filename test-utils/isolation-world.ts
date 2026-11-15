@@ -28,6 +28,9 @@ import type { SeedResult } from "./seed.js";
 import { ensureSessions } from "./sessions.js";
 
 export type TenantKey = "a" | "b";
+
+/** Clave del servidor del sitio comercial (`SMARTPROP_SERVER_SECRET`) de la suite: firma la IP del visitante (M10-02). */
+export const ISO_SERVER_SECRET = "i".repeat(40);
 export type PanelRole = Extract<UserRole, "owner" | "admin" | "agent">;
 
 /** Plan de prueba: todas las features habilitadas (la suite prueba aislamiento, no planes). */
@@ -144,6 +147,9 @@ export async function startIsolationWorld(): Promise<IsolationWorld> {
         leads: { turnstile: new FakeTurnstileVerifier() },
         // Ingesta de metricas (M6-02) con el cableado de produccion.
         metrics: {},
+        // Contacto comercial de SmartProp (M10-02): sin tenant; exige la IP del visitante firmada con la clave del servidor.
+        smartpropServerSecrets: [ISO_SERVER_SECRET],
+        commercial: { turnstile: new FakeTurnstileVerifier() },
       },
       ...(extraRoutes ? { extraRoutes } : {}),
     });

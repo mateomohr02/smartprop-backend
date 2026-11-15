@@ -1,3 +1,4 @@
+import { CommercialInquiryAlertPayloadSchema } from "@smartprop/shared";
 import { createHash } from "node:crypto";
 import type { Sequelize } from "sequelize";
 import { z } from "zod";
@@ -9,7 +10,14 @@ import {
   type JobHandler,
 } from "../../shared/outbox/index.js";
 import { withTenantContext } from "../../shared/tenancy/index.js";
-import { buildAdminAlertEmail, type AdminAlertEmailInput } from "./email-content.js";
+import { CommercialInquiryModel } from "../../db/models/commercial-inquiry.model.js";
+import { withSystemContext } from "../../shared/tenancy/index.js";
+import {
+  buildAdminAlertEmail,
+  buildCommercialInquiryEmail,
+  type AdminAlertEmailInput,
+  type BuiltEmail,
+} from "./email-content.js";
 
 /**
  * HANDLER DE `admin_alert` (M5-03; cierra D21.1). Envia un email de texto plano al equipo de SmartProp
@@ -138,6 +146,15 @@ export function describeAdminAlert(
       ids: { userId: locked.data.userId, kind: locked.data.kind },
     };
   }
+  const commercial = CommercialInquiryAlertPayloadSchema.safeParse(payload);
+  if (commercial.success) {
+    if (tenantId !== null) {
+      throw new AdminAlertPayloadError(
+        "commercial_inquiry_new exige un job global (tenantId nulo): la tabla no tiene tenant",
+      );
+    }
+    return { alert: "commercial_inquiry.new", ids: { inquiryId: commercial.data.inquiryId } };
+  }
   throw new AdminAlertPayloadError(
     "admin_alert desconocido: no coincide con ningun aviso conocido",
   );
@@ -179,7 +196,26 @@ export function createAdminAlertHandler(deps: AdminAlertHandlerDeps): JobHandler
       job.tenantId === null
         ? null
         : await withTenantContext(sequelize, job.tenantId, () => loadTenantSlug(job.tenantId!));
-    const built = buildAdminAlertEmail({ alert, ids, tenantSlug });
+    let built: BuiltEmail;
+    if (alert === "commercial_inquiry.new") {
+      // La consulta se lee AL EJECUTAR (el outbox solo guarda el id), en un contexto `system` propio y sin loguear nada de ella.
+      const row = await withSystemContext(sequelize, ({ transaction }) =>
+        CommercialInquiryModel.findOne({ where: { id: ids.inquiryId! }, transaction }),
+      );
+      if (!row) {
+        logger.warn(fields, "consulta comercial inexistente: no se envia el aviso");
+        return;
+      }
+      built = buildCommercialInquiryEmail({
+        inquiryId: row.id,
+        name: row.name,
+        email: row.email,
+        phone: row.phone,
+        message: row.message,
+      });
+    } else {
+      built = buildAdminAlertEmail({ alert, ids, tenantSlug });
+    }
     for (const recipient of deps.recipients) {
       await sender.send({
         from: { address: deps.fromAddress, name: "SmartProp" },

@@ -129,7 +129,8 @@ export interface AdminAlertEmailInput {
     | "neighborhood.pending_review"
     | "revalidation.failed"
     | "superadmin_2fa_locked"
-    | "email.delivery_failed";
+    | "email.delivery_failed"
+    | "commercial_inquiry.new";
   /** Solo identificadores y etiquetas tecnicas. */
   ids: Readonly<Record<string, string>>;
   /** `slug` del tenant de un aviso de tenant (nunca datos de contacto). */
@@ -149,6 +150,10 @@ const ALERT_COPY: Record<AdminAlertEmailInput["alert"], { subject: string; what:
     subject: "[SmartProp] Bloqueo del 2FA del superadmin",
     what: "El segundo factor de un superadmin se bloqueó por intentos fallidos.",
   },
+  "commercial_inquiry.new": {
+    subject: "[SmartProp] Nueva consulta comercial",
+    what: "Alguien escribió desde el formulario de contacto de smartbusiness.ar (backoffice: Consultas comerciales).",
+  },
   "email.delivery_failed": {
     subject: "[SmartProp] No se pudo enviar un email de leads",
     what: "Se agotaron los reintentos de un email de una consulta (backoffice: Cola de trabajos).",
@@ -165,5 +170,42 @@ export function buildAdminAlertEmail(input: AdminAlertEmailInput): BuiltEmail {
     lines.push(`${key}: ${neutralizeVisitorText(value, { max: 80 })}`);
   }
   lines.push("", "Aviso automático de SmartProp.");
+  return { subject: copy.subject, text: lines.join("\n") };
+}
+
+export interface CommercialInquiryEmailInput {
+  inquiryId: string;
+  name: string | null;
+  email: string | null;
+  phone: string | null;
+  message: string | null;
+}
+
+/**
+ * Aviso al equipo de SmartProp de una consulta comercial nueva (M10-02). TEXTO PLANO y con todo lo que escribio la persona
+ * NEUTRALIZADO (`neutralizeVisitorText`: sin controles ni angulos ni enlaces); el email y el telefono solo se muestran si tienen forma
+ * valida. El asunto no lleva texto de la persona. Una consulta ya anonimizada no trae datos y el aviso lo dice.
+ */
+export function buildCommercialInquiryEmail(input: CommercialInquiryEmailInput): BuiltEmail {
+  const copy = ALERT_COPY["commercial_inquiry.new"];
+  const email = input.email && isSafeAddress(input.email) ? input.email : "no informado";
+  const phone =
+    input.phone && /^[+0-9 ()-]{6,30}$/.test(input.phone) ? input.phone : "no informado";
+  const lines = [copy.what, ""];
+  if (input.name === null && input.message === null) {
+    lines.push(
+      "La consulta ya fue anonimizada (retención de 90 días): no quedan datos de contacto.",
+    );
+  } else {
+    lines.push(
+      `Nombre: ${input.name ? cleanName(input.name) : "Sin nombre"}`,
+      `Email: ${email}`,
+      `Teléfono: ${phone}`,
+      "",
+      "Mensaje:",
+      input.message ? cleanMessage(input.message) : "(sin mensaje)",
+    );
+  }
+  lines.push("", `Consulta: ${input.inquiryId}`, "", "Aviso automático de SmartProp.");
   return { subject: copy.subject, text: lines.join("\n") };
 }
