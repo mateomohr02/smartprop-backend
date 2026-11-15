@@ -400,6 +400,40 @@ describe("webhook de Mercado Pago (M8-03, SEC-03, FUN-10)", () => {
       expect(await w.tenantStatus("a")).toBe("active");
     });
 
+    it("un pago ya aplicado reentregado despues de un cambio de precio sigue siendo `duplicate` (no se reevalua el monto)", async () => {
+      await overdueA("past_due");
+      const payment = await w.paymentFor("a");
+      expect(outcome(await w.deliver(payment))).toBe("applied");
+      const afterFirst = await w.subscription("a");
+      // El plan cambia de precio (o el tenant pasa a otro): el monto vigente ya no es el del pago viejo.
+      await w.q(
+        `UPDATE "Subscription" SET "priceSnapshot" = "priceSnapshot" + 1000 WHERE "tenantId" = $1`,
+        [w.h.seed.a.id],
+      );
+      const changed = await w.subscription("a");
+      const res = await w.deliver(payment);
+      expect(outcome(res)).toBe("duplicate");
+      expect(await w.subscription("a")).toEqual(changed);
+      expect(changed.currentPeriodEnd).toBe(afterFirst.currentPeriodEnd);
+      expect(await w.tenantStatus("a")).toBe("active");
+    });
+
+    it("un pago del plan anterior (ya aplicado) reentregado tras un cambio de plan es `duplicate`, no anomalia", async () => {
+      await overdueA("past_due");
+      const old = await w.paymentFor("a");
+      expect(outcome(await w.deliver(old))).toBe("applied");
+      // Cambio de plan: el precio vigente es otro.
+      await w.q(`UPDATE "Subscription" SET "priceSnapshot" = 999999 WHERE "tenantId" = $1`, [
+        w.h.seed.a.id,
+      ]);
+      expect(outcome(await w.deliver(old))).toBe("duplicate");
+      const [row] = await w.q<{ appliedKey: string }>(
+        `SELECT "appliedKey" FROM "Payment" WHERE "providerPaymentId" = $1`,
+        [old.providerPaymentId],
+      );
+      expect(row!.appliedKey.endsWith(":held")).toBe(false);
+    });
+
     it("la repeticion masiva de una notificacion identica se descarta sin consultar a Mercado Pago (tope por hora)", async () => {
       await w.seedProviderSubscription("a", "2026-12-10");
       const payment = await w.paymentFor("a");

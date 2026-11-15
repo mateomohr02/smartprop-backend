@@ -176,6 +176,22 @@ export function createPaymentsService(deps: PaymentsServiceDeps) {
     const pendingMissing = isPending && (!pendingPlan || sub.pendingPriceSnapshot === null);
     const expectedAmount = isPending ? sub.pendingPriceSnapshot : sub.priceSnapshot;
 
+    const finalKey = paymentApplyIdempotencyKey(payment.providerPaymentId, payment.status);
+    const where = { tenantId, provider: PROVIDER, providerPaymentId: payment.providerPaymentId };
+    let row = await PaymentModel.findOne({ where, transaction });
+
+    // Un pago ya aplicado de forma DEFINITIVA (su clave es la final) es un duplicado: se devuelve antes de reevaluar nada.
+    // Si no, un cambio de precio o de plan posterior haria que la reentrega de un pago viejo (del plan anterior) pareciera
+    // una anomalia de monto. `held` se evalua solo si el pago es nuevo o estaba retenido.
+    if (row && row.appliedKey === finalKey) {
+      return {
+        ...none,
+        outcome: "duplicate",
+        approved: payment.status === "approved",
+        coveredThrough: sub.currentPeriodEnd,
+      };
+    }
+
     // Un aprobado con anomalia se REGISTRA pero queda "retenido": su clave de idempotencia NO es la de `approved`, asi un
     // reintento o la conciliacion lo reevaluan cuando la causa se resuelve (revision manual, recontratacion).
     const held: BillingAnomaly | null =
@@ -188,10 +204,7 @@ export function createPaymentsService(deps: PaymentsServiceDeps) {
             : payment.amount !== expectedAmount
               ? "amount_mismatch"
               : null;
-    const finalKey = paymentApplyIdempotencyKey(payment.providerPaymentId, payment.status);
     const key = held ? `${finalKey}:held` : finalKey;
-    const where = { tenantId, provider: PROVIDER, providerPaymentId: payment.providerPaymentId };
-    let row = await PaymentModel.findOne({ where, transaction });
     let isNewState = false;
     if (row) {
       if (row.appliedKey !== key) {
