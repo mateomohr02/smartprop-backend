@@ -447,6 +447,91 @@ describe("panel de facturacion (M8-03)", () => {
       }
     });
 
+    describe("vencida (past_due o blocked) se admite CUALQUIER plan vendible (D24.6)", () => {
+      /** [tenant, dueño, plan elegido, relacion con el plan actual del tenant]. A tiene premium; B tiene base. */
+      const MATRIX = [
+        ["a", "ownerA", "premium", "actual"],
+        ["a", "ownerA", "base", "inferior"],
+        ["b", "ownerB", "base", "actual"],
+        ["b", "ownerB", "premium", "superior"],
+      ] as const;
+
+      for (const status of ["past_due", "blocked"] as const) {
+        for (const [tenant, owner, planSlug, relation] of MATRIX) {
+          it(`${status} · plan ${relation} (${planSlug}): checkout con el precio del servidor y, pagado, queda el plan elegido y active`, async () => {
+            const other = tenant === "a" ? "b" : "a";
+            await w.setTenantStatus(tenant, status);
+            await w.setPeriodEnd(tenant, "2026-11-10");
+            const beforeOther = await snapshotTenant(w.h.migrator, w.tenantId[other]);
+            // El precio sale del `Plan` de hoy: se cambia para distinguirlo de cualquier valor viejo o del cuerpo.
+            const price = TEST_PLAN_PRICES[planSlug] + 777;
+            await w.q(`UPDATE "Plan" SET "priceAmount" = $1 WHERE "slug" = $2`, [price, planSlug]);
+            try {
+              // Un precio en el cuerpo se rechaza: nunca decide el monto.
+              await checkout(owner, { planSlug, price: 1 }).expect(422);
+              await checkout(owner, { planSlug }).expect(201);
+              expect(w.provider.created.at(-1)?.amount).toBe(price);
+              // Vencida, un plan inferior tambien cobra YA (el periodo pagado ya termino).
+              expect(w.provider.created.at(-1)?.startsAt).toBeNull();
+              expect(await w.subscription(tenant)).toMatchObject({
+                pendingPlanId: w.h.seed.plans[planSlug],
+                pendingPriceSnapshot: price,
+              });
+              const preapproval = w.provider.subscription("fake-preapproval-1")!;
+              w.provider.setSubscription({
+                ...preapproval,
+                status: "authorized",
+                nextPaymentDay: "2026-12-10",
+              });
+              const sub = await w.subscription(tenant);
+              const payment = {
+                providerPaymentId: `mp-pay-matrix-${tenant}-${status}-${planSlug}`,
+                status: "approved" as const,
+                amount: price,
+                currency: "ARS" as const,
+                externalReference: `sub:${String(sub.id)}`,
+                providerSubscriptionId: "fake-preapproval-1",
+                createdAt: w.h.clock.now().toISOString(),
+                approvedAt: w.h.clock.now().toISOString(),
+              };
+              expect((await w.deliver(payment)).body.data.outcome).toBe("applied");
+              expect(await w.tenantStatus(tenant)).toBe("active");
+              expect(await w.subscription(tenant)).toMatchObject({
+                status: "active",
+                planId: w.h.seed.plans[planSlug],
+                priceSnapshot: price,
+                pendingPlanId: null,
+                pendingProviderSubscriptionId: null,
+              });
+              expect(await featuresOf(tenant)).toEqual([...PLAN_FEATURES[planSlug]]);
+              // El otro tenant no cambia.
+              expect(
+                diffSnapshots(beforeOther, await snapshotTenant(w.h.migrator, w.tenantId[other])),
+              ).toEqual([]);
+            } finally {
+              await w.q(`UPDATE "Plan" SET "priceAmount" = $1 WHERE "slug" = $2`, [
+                TEST_PLAN_PRICES[planSlug],
+                planSlug,
+              ]);
+            }
+          });
+        }
+
+        it(`${status} · un plan inexistente o no vendible sigue siendo 422 y nada se llama ni se guarda`, async () => {
+          await w.setTenantStatus("a", status);
+          await w.setPeriodEnd("a", "2026-11-10");
+          const before = await snapshotTenant(w.h.migrator, w.tenantId.a);
+          for (const planSlug of ["enterprise", "pro", "full"]) {
+            expect((await checkout("ownerA", { planSlug })).status, planSlug).toBe(422);
+          }
+          expect(w.provider.calls).toEqual([]);
+          expect(diffSnapshots(before, await snapshotTenant(w.h.migrator, w.tenantId.a))).toEqual(
+            [],
+          );
+        });
+      }
+    });
+
     it("con la suscripcion al dia (active) el mismo plan sigue siendo 409; site_suspended tampoco regulariza por este camino", async () => {
       await checkout("ownerA", { planSlug: "premium" }).expect(409);
       await w.setTenantStatus("a", "site_suspended");
