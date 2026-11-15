@@ -3,7 +3,7 @@ import { join, relative } from "node:path";
 import { describe, expect, it } from "vitest";
 
 /**
- * El `DELETE` sobre `MetricEvent` (migracion 023, PENDIENTE DE APROBACION DEL HUMANO) es solo para la retencion del
+ * El `DELETE` sobre `MetricEvent` (migracion 023, aprobado en D23) es solo para la retencion del
  * crudo con resumen. Esta prueba falla si otro archivo de `src/` borra eventos crudos: el unico lugar permitido es
  * `metric-summary.repository.ts` (`deleteSummarizedRaw`), que solo corre desde el job `metrics-summary`.
  */

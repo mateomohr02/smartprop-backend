@@ -29,7 +29,7 @@ import { type Migration, sqlList } from "../sql.js";
  *   al cron idempotente y lo unico que autoriza a borrar el crudo (MET-07: el crudo solo se borra si una ventana de un
  *   dia ya resumido lo cubre). Las ventanas de un tenant son contiguas aunque cambie su zona horaria.
  *
- * Retencion del crudo (DECISION NUEVA DE DISEÑO, PENDIENTE DE APROBACION DEL HUMANO): `MetricEvent` era append-only (`app` solo SELECT e INSERT)
+ * Retencion del crudo (decision D23, aprobada por el humano el 2026-11-14): `MetricEvent` era append-only (`app` solo SELECT e INSERT)
  * y su retencion era "DROP de la particion", pero el worker no tiene credencial de DDL (decision del humano en M6-02),
  * asi que no puede borrar una particion. Esta migracion le da a `app` `DELETE` sobre `MetricEvent` (y sus particiones;
  * las nuevas lo heredan por `metricPartitionStatements`). RLS sigue acotando el `DELETE` al tenant del contexto, y
