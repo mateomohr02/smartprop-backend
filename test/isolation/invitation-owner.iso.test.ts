@@ -56,4 +56,60 @@ describe("Invitation · el rol owner solo lo invita el script", () => {
       expect(await countRows(c, "Invitation", `"role" = 'owner'`)).toBe(1);
     });
   });
+
+  it("migracion 049: un UPDATE de role a owner desde el contexto de tenant, superadmin o system falla (42501)", async () => {
+    const q = insert("agent", "agent-update@example.com");
+    await migrator.query(q.text, q.values);
+    for (const ctx of [
+      { tenantId: seed.a.id },
+      { role: "superadmin" as const },
+      { role: "system" as const },
+    ]) {
+      await inContext(appClient, ctx, async (c) => {
+        await expectSqlState(
+          c.query(
+            `UPDATE "Invitation" SET "role" = 'owner' WHERE "emailNorm" = 'agent-update@example.com'`,
+          ),
+          "42501",
+        );
+      });
+    }
+    const found = await migrator.query(
+      `SELECT "role" FROM "Invitation" WHERE "emailNorm" = 'agent-update@example.com'`,
+    );
+    expect(found.rows).toEqual([{ role: "agent" }]);
+  });
+
+  it("migracion 049: el upsert ON CONFLICT DO UPDATE tampoco lleva el role a owner (42501)", async () => {
+    const q = insert("agent", "agent-upsert@example.com");
+    await migrator.query(q.text, q.values);
+    await inContext(appClient, { tenantId: seed.a.id }, async (c) => {
+      await expectSqlState(
+        c.query(
+          `INSERT INTO "Invitation" ("tenantId","emailNorm","role","tokenHash","expiresAt","name")
+           VALUES ($1,'agent-upsert@example.com','agent',$2, now() + interval '7 days','Invitado')
+           ON CONFLICT ("tokenHash") DO UPDATE SET "role" = 'owner'`,
+          [seed.a.id, "tok-agent-upsert@example.com"],
+        ),
+        "42501",
+      );
+    });
+    const found = await migrator.query(
+      `SELECT "role" FROM "Invitation" WHERE "emailNorm" = 'agent-upsert@example.com'`,
+    );
+    expect(found.rows).toEqual([{ role: "agent" }]);
+  });
+
+  it("migracion 049: aceptar la invitacion del titular (no cambia role) sigue funcionando, y migrator puede cambiar el role", async () => {
+    await inContext(appClient, { tenantId: seed.a.id }, async (c) => {
+      const res = await c.query(
+        `UPDATE "Invitation" SET "acceptedAt" = now() WHERE "emailNorm" = 'titular-script@example.com'`,
+      );
+      expect(res.rowCount).toBe(1);
+    });
+    const res = await migrator.query(
+      `UPDATE "Invitation" SET "role" = 'owner' WHERE "emailNorm" = 'agent-update@example.com'`,
+    );
+    expect(res.rowCount).toBe(1);
+  });
 });

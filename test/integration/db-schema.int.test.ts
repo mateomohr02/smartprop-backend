@@ -513,7 +513,7 @@ describe("esquema base · migraciones, CHECKs y modelos (Postgres real)", () => 
           `inv-ok-${index}`,
         ]);
       }
-      // `owner`: lo invita solo el script `onboard` (migracion 035); la API del panel sigue sin poder.
+      // `owner`: lo invita solo el script `onboard` (migracion 047); la API del panel sigue sin poder.
       await client.query(invitation, [tenantA, "inv-owner@example.com", "owner", "inv-ok-owner"]);
       for (const role of ["superadmin"]) {
         await expectViolation(

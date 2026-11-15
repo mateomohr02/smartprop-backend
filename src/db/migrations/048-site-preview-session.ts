@@ -10,7 +10,7 @@ import type { Migration } from "../sql.js";
  * - `draft`: el `PublicSitePreviewDto` calculado al canjear (configuracion del sitio ya filtrada como la publica; sin datos
  *   personales).
  * - `expiresAt`: 900 s desde el canje, sin renovacion. Las vencidas se borran al crear otra sesion del tenant y, a diario,
- *   por el job de limpieza del worker.
+ *   por el cron `preview-sessions` del worker (una transaccion por tenant).
  *
  * Aislamiento: tabla de tenant (`tenantId NOT NULL`, PK que empieza por `tenantId`), RLS `ENABLE` + `FORCE` y
  * `tenant_isolation` (receta compartida) en esta migracion. El canje y la lectura corren en la transaccion de tenant de la

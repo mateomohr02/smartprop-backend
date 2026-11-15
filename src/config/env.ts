@@ -644,6 +644,8 @@ const WorkerEnvSchema = z
     WORKER_MEDIA_SWEEP_INTERVAL_MS: PositiveInt(86_400_000),
     /** Retencion de consultas comerciales (M10-02): cada cuanto corre la anonimizacion (idempotente). */
     WORKER_COMMERCIAL_RETENTION_INTERVAL_MS: PositiveInt(3_600_000),
+    /** Limpieza de sesiones de la vista previa del sitio vencidas (M9-02): cada cuanto corre (ms). */
+    WORKER_PREVIEW_SESSIONS_INTERVAL_MS: PositiveInt(86_400_000),
     MEDIA_ORPHAN_GRACE_HOURS: PositiveInt(24),
     /**
      * Horizonte de las particiones diarias de `MetricEvent` (M6-02): cada cuanto el worker, SOLO LEYENDO, mide los dias

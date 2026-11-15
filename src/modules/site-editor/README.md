@@ -21,7 +21,7 @@ El borrador no vive en la memoria de una instancia del sitio (en Vercel hay vari
 - **Id** de 256 bits de CSPRNG (43 caracteres base64url). En la base solo está su **SHA-256** (`sessionHash`); el id nunca se guarda ni se loguea ni va al `AuditLog`.
 - **Vida** 900 s desde el canje, sin renovación. Consultar no consume el `jti` ni extiende la sesión. En el instante exacto del vencimiento ya no existe.
 - **404 idéntico**: inexistente, vencida, de otro tenant o con formato inválido (incluido un intento de path traversal) responden el mismo cuerpo. El tenant sale **solo** de la firma HMAC del sitio.
-- **Tope** de 20 sesiones vivas por tenant (`PREVIEW_SESSIONS_MAX_PER_TENANT`). Al crear una sesión se borran las vencidas del tenant y, si hace falta, las más viejas (`previewSessionsToEvict`). No hay job de limpieza: las vencidas de un tenant sin actividad quedan (≤ 20 filas, sin datos personales, sin el id) hasta su próximo canje.
+- **Tope** de 20 sesiones vivas por tenant (`PREVIEW_SESSIONS_MAX_PER_TENANT`). Al crear una sesión se borran las vencidas del tenant y, si hace falta, las más viejas (`previewSessionsToEvict`). Además, el cron diario `preview-sessions` del worker (`sweep-preview-sessions.ts`) borra las vencidas y los `jti` vencidos de todos los tenants, una transacción por tenant.
 - **Cabeceras** `Cache-Control: private, no-store` y `X-Robots-Tag: noindex, nofollow`; la lectura tiene rate limit por IP (antes de la firma) y por tenant (después).
 - **Aislamiento**: tabla de tenant con RLS `ENABLE` + `FORCE`; ni superadmin ni `system` tienen política. Cubierto por la suite de aislamiento (`cases/admin-cases.ts`: sesión de B con la firma de A → mismo 404, nada de B en la respuesta).
 

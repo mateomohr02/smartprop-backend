@@ -20,6 +20,7 @@ import { createExportHandler } from "../../../src/worker/handlers/export.handler
 import { reconcilePayments } from "../../../src/worker/jobs/reconcile-payments.js";
 import { readZip } from "../../../test-utils/zip.js";
 import { sweepMediaOrphans } from "../../../src/worker/jobs/sweep-media-orphans.js";
+import { sweepPreviewSessions } from "../../../src/worker/jobs/sweep-preview-sessions.js";
 import { tenantColumnTables } from "../../../src/db/tenant-models.js";
 import type { JobContext, JobHandler } from "../../../src/shared/outbox/index.js";
 import { withTenantContext } from "../../../src/shared/tenancy/index.js";
@@ -829,5 +830,63 @@ export const CRON_CASES: Record<string, CronCase> = {
         ).toBe(false);
       }
     },
+  },
+};
+
+const PREVIEW_HASH = {
+  expired: "e".repeat(64),
+  alive: "f".repeat(64),
+};
+
+/** Cuantas sesiones de vista previa (vencidas o vivas, segun `which`) tiene el tenant. */
+async function previewSessions(
+  world: IsolationWorld,
+  tenantId: string,
+  which: "expired" | "alive",
+): Promise<number> {
+  const { rows } = await world.migrator.query<{ n: number }>(
+    `SELECT count(*)::int AS n FROM "SitePreviewSession" WHERE "tenantId" = $1 AND "sessionHash" = $2`,
+    [tenantId, PREVIEW_HASH[which]],
+  );
+  return rows[0]!.n;
+}
+
+CRON_CASES["preview-sessions"] = {
+  description:
+    "Limpieza de sesiones de la vista previa vencidas (M9-02): `system` solo lista tenants; cada uno se limpia en SU transaccion. Con A solo se borra la vencida de A; la de B queda hasta que le toque.",
+  async prepare(world) {
+    for (const tenant of [world.seed.a, world.seed.b]) {
+      for (const [which, expiresAt, createdAt] of [
+        ["expired", "2000-01-01T00:15:00Z", "2000-01-01T00:00:00Z"],
+        ["alive", "2999-01-01T00:15:00Z", "2999-01-01T00:00:00Z"],
+      ] as const) {
+        await world.migrator.query(
+          `INSERT INTO "SitePreviewSession" ("tenantId","sessionHash","draft","createdAt","expiresAt")
+           VALUES ($1,$2,'{"preview":true}'::jsonb,$3,$4) ON CONFLICT DO NOTHING`,
+          [tenant.id, PREVIEW_HASH[which], createdAt, expiresAt],
+        );
+      }
+    }
+  },
+  async run(world, clock, tenantIds) {
+    const summary = await sweepPreviewSessions({ sequelize: world.sequelize }, clock, {
+      tenantIds,
+    });
+    if (summary.tenantErrors > 0) throw new Error("preview-sessions fallo");
+  },
+  async verify(world) {
+    expect(await previewSessions(world, world.seed.a.id, "expired")).toBe(0);
+    expect(await previewSessions(world, world.seed.a.id, "alive")).toBe(1);
+    expect(await previewSessions(world, world.seed.b.id, "expired")).toBe(1);
+    expect(await previewSessions(world, world.seed.b.id, "alive")).toBe(1);
+  },
+  async verifyAll(world) {
+    for (const tenant of [world.seed.a, world.seed.b]) {
+      expect(
+        await previewSessions(world, tenant.id, "expired"),
+        "cada tenant se limpia en SU transaccion",
+      ).toBe(0);
+      expect(await previewSessions(world, tenant.id, "alive")).toBe(1);
+    }
   },
 };

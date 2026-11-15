@@ -25,7 +25,7 @@
  *   (el superadmin no fija `app.tenant_id`); la politica RLS correspondiente lo permite solo con `app.role`.
  * - `superadminRowUpdate`: el superadmin ACTUALIZA UNA fila por `id` (con o sin tenant) en las tablas de operacion del
  *   backoffice (B3: resolver un error, reintentar un envio fallido). Las columnas modificables y la transicion las
- *   acotan un trigger y la politica RLS (migracion 034); aca solo se exige el `id` en el `where`.
+ *   acotan un trigger y la politica RLS (migracion 046); aca solo se exige el `id` en el `where`.
  * - `superadminInsertTypes`: el superadmin INSERTA filas de un tenant solo de esos `type` (OutboxJob: `revalidate`).
  * - `superadminSelf`: el superadmin accede solo a SUS filas sin tenant (`column` = su `app.user_id`);
  *   `create` indica si puede insertarlas (RefreshToken si; User no).
@@ -88,7 +88,7 @@ export const MODEL_REGISTRY = {
   Listing: { scope: "tenant-column" },
   ListingTranslation: { scope: "tenant-column" },
   ListingStatusHistory: { scope: "tenant-column", appPrivileges: ["SELECT", "INSERT"] },
-  // Sitio publico (M4-02, migracion 017). Lectura del superadmin (D20). M9-02 (migracion 031): el superadmin tambien
+  // Sitio publico (M4-02, migracion 017). Lectura del superadmin (D20). M9-02 (migracion 043): el superadmin tambien
   // la escribe (editor, D1.7); el contexto de tenant solo la lee (politica `tenant_isolation_select`).
   TenantSite: {
     scope: "tenant-column",
@@ -96,7 +96,7 @@ export const MODEL_REGISTRY = {
     superadminWrite: { insert: true, update: true },
     appPrivileges: ["SELECT", "INSERT", "UPDATE"],
   },
-  // Backoffice (M9-02, migraciones 031 y 032). Sin datos personales. El superadmin lee y escribe solo lo indicado.
+  // Backoffice (M9-02, migraciones 043 y 044). Sin datos personales. El superadmin lee y escribe solo lo indicado.
   TenantSiteVersion: {
     scope: "tenant-column",
     superadminRead: true,
@@ -104,7 +104,7 @@ export const MODEL_REGISTRY = {
     appPrivileges: ["SELECT", "INSERT"],
   },
   SitePreviewUse: { scope: "tenant-column", appPrivileges: ["SELECT", "INSERT", "DELETE"] },
-  // Sesion de la vista previa (M9-02, migracion 036): solo el contexto de tenant de la firma del sitio; nadie fuera del tenant.
+  // Sesion de la vista previa (M9-02, migracion 048): solo el contexto de tenant de la firma del sitio; nadie fuera del tenant.
   SitePreviewSession: { scope: "tenant-column", appPrivileges: ["SELECT", "INSERT", "DELETE"] },
   OnboardingRun: {
     scope: "tenant-column",

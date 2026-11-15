@@ -200,7 +200,9 @@ export async function withAuditTenant<T>(
   try {
     return await runWithContext({ ...context, auditTenantId: tenantId }, fn);
   } finally {
-    await set(context.auditTenantId ?? "");
+    // Si `fn` fallo en la base la transaccion esta abortada (25P02) y este `set_config` tambien falla: no debe tapar el
+    // error original. La transaccion termina en rollback de todos modos y `app.audit_tenant_id` es local a ella.
+    await set(context.auditTenantId ?? "").catch(() => undefined);
   }
 }
 

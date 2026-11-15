@@ -26,6 +26,7 @@ import { runBillingLifecycle } from "./jobs/billing-lifecycle.js";
 import { reconcilePayments } from "./jobs/reconcile-payments.js";
 import { summarizeMetrics } from "./jobs/summarize-metrics.js";
 import { sweepMediaOrphans } from "./jobs/sweep-media-orphans.js";
+import { sweepPreviewSessions } from "./jobs/sweep-preview-sessions.js";
 import { cronTask, createScheduler, type ScheduledTask } from "./scheduler.js";
 
 /**
@@ -257,6 +258,20 @@ async function main(): Promise<void> {
       clock,
       async (now) => {
         await anonymizeCommercialInquiries({ sequelize, logger }, now);
+      },
+      { locker, logger },
+    ),
+  );
+  // M9-02: sesiones de la vista previa del sitio vencidas (una transaccion por tenant).
+  tasks.push(
+    cronTask(
+      "preview-sessions",
+      env.WORKER_PREVIEW_SESSIONS_INTERVAL_MS,
+      clock,
+      async (now) => {
+        const summary = await sweepPreviewSessions({ sequelize, errorLog, logger }, now);
+        if (summary.sessionsDeleted > 0 || summary.tenantErrors > 0)
+          logger.info(summary, "preview sessions sweep");
       },
       { locker, logger },
     ),
