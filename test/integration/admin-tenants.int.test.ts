@@ -693,9 +693,9 @@ describe("modulo admin · backoffice de inmobiliarias (B1)", () => {
       expect(detail.onboarding?.checklistDone).toBe(listChecklist.done);
       // Si deja de estar verificado, vuelve a pendiente aunque en la base hubiera quedado "done".
       await w.q(
-        `INSERT INTO "OnboardingChecklistItem" ("tenantId","item","status","completedAt") VALUES ($1,'email_domain_verified','done', now())
-         ON CONFLICT ("tenantId","item") DO UPDATE SET "status" = 'done'`,
-        [b],
+        `INSERT INTO "OnboardingChecklistItem" ("tenantId","item","status","completedAt","completedBy") VALUES ($1,'email_domain_verified','done', now(), $2)
+         ON CONFLICT ("tenantId","item") DO UPDATE SET "status" = 'done', "completedAt" = now()`,
+        [b, w.h.seed.superadminId],
       );
       await send("put", `${TENANTS}/${b}/email-domain-status`, { status: "unverified" });
       expect(await emailItem(b)).toMatchObject({ status: "pending", completedAt: null });
