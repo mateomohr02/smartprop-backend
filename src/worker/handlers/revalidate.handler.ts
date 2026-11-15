@@ -1,4 +1,4 @@
-import { buildRevalidationTags } from "@smartprop/shared";
+import { buildRevalidationTags, buildSiteRevalidationTags } from "@smartprop/shared";
 import { Op, type Sequelize } from "sequelize";
 import { z } from "zod";
 import { ListingModel } from "../../db/models/listing.model.js";
@@ -8,6 +8,7 @@ import type { SiteRevalidator } from "../../integrations/revalidate/index.js";
 import type { Cipher } from "../../shared/crypto/aes-gcm.js";
 import { enqueue, type JobContext, type JobHandler } from "../../shared/outbox/index.js";
 import { withTenantContext } from "../../shared/tenancy/index.js";
+import { SITE_REVALIDATION_EVENTS } from "../../modules/site-editor/site-editor.revalidation.js";
 
 /**
  * HANDLER DE `revalidate` (L08). El job lleva solo IDs (`propertyId`, `listingId` opcional, `event`); todo lo
@@ -33,6 +34,13 @@ const RevalidatePayload = z.strictObject({
   listingId: z.uuid().optional(),
   event: z.string(),
 });
+
+/**
+ * `revalidate` de SITIO (L07, M9-02): publicar o revertir la configuracion, o cambiar las features del tenant. Lo encola el
+ * backoffice (superadmin) con solo la etiqueta del evento; el tenant es la columna `tenantId` del job. Invalida los tags
+ * `tenant:<id>:site|sitemap|locations|listings` (`buildSiteRevalidationTags`).
+ */
+const SitePayload = z.strictObject({ event: z.enum(SITE_REVALIDATION_EVENTS) });
 
 export interface RevalidateLogger {
   info(obj: Record<string, unknown>, msg: string): void;
@@ -64,14 +72,18 @@ export { buildRevalidationTags };
 export function createRevalidateHandler(deps: RevalidateHandlerDeps): JobHandler {
   const { sequelize, revalidator, cipher, logger } = deps;
 
-  async function raiseAlert(job: JobContext, tenantId: string, propertyId: string): Promise<void> {
+  async function raiseAlert(
+    job: JobContext,
+    tenantId: string,
+    propertyId: string | undefined,
+  ): Promise<void> {
     try {
       await withTenantContext(sequelize, tenantId, () =>
         enqueue(
           {
             type: "admin_alert",
             idempotencyKey: `revalidation-failed:${job.id}`,
-            payload: { propertyId, event: "revalidation.failed" },
+            payload: { ...(propertyId ? { propertyId } : {}), event: "revalidation.failed" },
           },
           job.clock,
         ),
@@ -82,9 +94,44 @@ export function createRevalidateHandler(deps: RevalidateHandlerDeps): JobHandler
     }
   }
 
+  /** `revalidate` del sitio entero: sin inmueble que leer; mismo dominio, secreto, reintentos y aviso final. */
+  async function runSiteRevalidation(job: JobContext, tenantId: string): Promise<void> {
+    const { domain, secretEnc } = await withTenantContext(sequelize, tenantId, async () => {
+      const tenant = await TenantModel.findOne({
+        where: { id: tenantId },
+        attributes: ["id", "domain", "revalidateSecretEnc"],
+      });
+      return { domain: tenant?.domain ?? null, secretEnc: tenant?.revalidateSecretEnc ?? null };
+    });
+    if (!domain) {
+      logger.info(
+        { jobId: job.id, type: job.type },
+        "revalidate omitido: el tenant no tiene dominio",
+      );
+      return;
+    }
+    try {
+      if (!secretEnc) throw new RevalidateJobError("el tenant no tiene REVALIDATE_SECRET");
+      await revalidator.revalidate({
+        host: domain,
+        secret: cipher.decrypt(secretEnc, tenantId),
+        tags: buildSiteRevalidationTags(tenantId),
+        idempotencyKey: job.idempotencyKey,
+        signal: job.signal,
+      });
+    } catch (error) {
+      if (job.attempt >= deps.maxAttempts) await raiseAlert(job, tenantId, undefined);
+      throw error;
+    }
+  }
+
   return async (job) => {
     const tenantId = job.tenantId;
     if (tenantId === null) throw new RevalidateJobError("revalidate exige un job de tenant");
+    if (SitePayload.safeParse(job.payload).success) {
+      await runSiteRevalidation(job, tenantId);
+      return;
+    }
     const parsed = RevalidatePayload.safeParse(job.payload);
     if (!parsed.success) throw new RevalidateJobError("payload de revalidate invalido");
     const { propertyId, listingId } = parsed.data;

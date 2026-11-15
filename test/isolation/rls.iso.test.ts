@@ -9,8 +9,22 @@ import { seedTwoTenants, type SeedResult } from "../../test-utils/seed.js";
 
 /** Tablas de datos personales de terceros (todavia no existen: D20 les prohibe politicas de superadmin). */
 const PII_TABLES = ["Contact", "Lead", "LeadActivity", "Visit", "Consent"];
-/** Unicas tablas donde D20 da acceso a superadmin (lectura; escritura solo en Tenant; TenantSite solo lectura hasta M9). */
-const SUPERADMIN_TABLES = ["AuditLog", "ErrorLog", "OutboxJob", "Tenant", "TenantSite"];
+/**
+ * Unicas tablas donde D20 da acceso a superadmin. Lectura de todas; escritura solo en `Tenant` y, desde M9-02, en la
+ * configuracion del sitio y el onboarding (el backoffice las necesita): `TenantSite`, `TenantSiteVersion`,
+ * `OnboardingRun`, `OnboardingChecklistItem`. `Deployment` solo se lee (lo escribe el script de platform).
+ */
+const SUPERADMIN_TABLES = [
+  "AuditLog",
+  "Deployment",
+  "ErrorLog",
+  "OnboardingChecklistItem",
+  "OnboardingRun",
+  "OutboxJob",
+  "Tenant",
+  "TenantSite",
+  "TenantSiteVersion",
+];
 /** Catalogos globales de D9 (migracion 013): el superadmin los administra; son datos compartidos, no personales. */
 const CATALOG_ADMIN_TABLES = [
   "Amenity",
@@ -201,6 +215,7 @@ describe("aislamiento · roles, RLS y privilegios (Postgres real, rol app)", () 
           "AuditLog",
           "Consent",
           "Contact",
+          "Deployment",
           "ErrorLog",
           "Invitation",
           "Lead",
@@ -212,6 +227,8 @@ describe("aislamiento · roles, RLS y privilegios (Postgres real, rol app)", () 
           "MetricRejection",
           "MetricSummary",
           "MetricSummaryDay",
+          "OnboardingChecklistItem",
+          "OnboardingRun",
           "OutboxJob",
           "PasswordResetToken",
           "Property",
@@ -221,8 +238,10 @@ describe("aislamiento · roles, RLS y privilegios (Postgres real, rol app)", () 
           "RefreshToken",
           "SearchEvent",
           "SearchSummary",
+          "SitePreviewUse",
           "Tenant",
           "TenantSite",
+          "TenantSiteVersion",
           "User",
           "Visit",
         ].sort(),
@@ -467,13 +486,25 @@ describe("aislamiento · roles, RLS y privilegios (Postgres real, rol app)", () 
           ...CATALOG_ADMIN_TABLES.map((table) => `${table}:ALL`), // superadmin_write / superadmin_all (D9)
           "AuditLog:INSERT", // superadmin_audit_insert
           "AuditLog:SELECT",
+          "Deployment:SELECT", // M9-02: solo lectura (lo escribe el script de platform)
           "ErrorLog:SELECT",
+          // M9-02 (D20, backoffice): el onboarding se lee y se escribe lo minimo.
+          "OnboardingChecklistItem:INSERT",
+          "OnboardingChecklistItem:SELECT",
+          "OnboardingChecklistItem:UPDATE",
+          "OnboardingRun:SELECT",
+          "OnboardingRun:UPDATE",
+          "OutboxJob:INSERT", // superadmin_revalidate_insert: solo `revalidate` de un tenant (M9-02)
           "OutboxJob:SELECT",
           "RefreshToken:INSERT",
           "RefreshToken:SELECT",
           "RefreshToken:UPDATE",
           "Tenant:ALL",
-          "TenantSite:SELECT", // superadmin_read (D20: la config del sitio; la escritura llega con el editor de M9)
+          "TenantSite:INSERT", // M9-02: el editor del sitio (D1.7)
+          "TenantSite:SELECT",
+          "TenantSite:UPDATE",
+          "TenantSiteVersion:INSERT", // historial inmutable: sin UPDATE ni DELETE
+          "TenantSiteVersion:SELECT",
           "User:SELECT",
           "User:UPDATE",
         ].sort(),

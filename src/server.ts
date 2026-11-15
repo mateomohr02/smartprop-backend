@@ -11,6 +11,7 @@ import {
   warmUpPasswordHashing,
 } from "./shared/crypto/index.js";
 import { createMediaStorage } from "./integrations/cloudinary/index.js";
+import { derivePreviewKey } from "./modules/site-editor/site-preview.token.js";
 import { createTurnstileVerifier } from "./integrations/turnstile/index.js";
 import { createRejectionRecorder } from "./modules/metrics/metrics.rejections.js";
 import { createErrorLogService } from "./shared/errorlog/index.js";
@@ -149,6 +150,8 @@ function main(): void {
         },
         // TODO(M8): sin `Subscription`/`TenantFeature` el sitio se sirve sin features (falla cerrado).
       },
+      // Vista previa del sitio (M9-02): clave derivada (HKDF, etiqueta propia) del secreto vigente del JWT.
+      sitePreview: { key: derivePreviewKey(secrets.jwtAccessSecrets[0]!) },
       metrics: {
         rejections: rejectionRecorder,
         // Conexion aparte (la del rate limit): la sal se escribe fuera de la transaccion del request.

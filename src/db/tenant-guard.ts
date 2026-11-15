@@ -69,6 +69,15 @@ function whereIsBoundTo(where: unknown, column: string, expected: string): boole
   );
 }
 
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** El `where` restringe `tenantId` por igualdad exacta a un UUID (el tenant objetivo del superadmin). */
+function whereNamesTenant(where: unknown): boolean {
+  const found: unknown[] = [];
+  collectConstraints(where, "tenantId", found);
+  return found.length > 0 && found.every((value) => typeof value === "string" && UUID.test(value));
+}
+
 function fail(model: AnyModel, message: string): never {
   throw new TenantGuardError(`[${model.tableName}] ${message}`);
 }
@@ -108,6 +117,8 @@ function authorizeWhere(
     // El superadmin no tiene tenant: lee las tablas de infraestructura que D20 le da y accede solo a
     // SUS filas (User, RefreshToken) identificadas por su userId. Nada mas.
     if (mode === "read" && entry.superadminRead) return;
+    // Backoffice: escribe filas de UN tenant (M9-02); el where debe nombrar el tenant objetivo.
+    if (mode === "update" && entry.superadminWrite?.update && whereNamesTenant(where)) return;
     const self = entry.superadminSelf;
     if (
       self &&
@@ -190,7 +201,15 @@ function authorizeRow(
     ) {
       return;
     }
-    if (isOwnRow && self.create) return;
+    if (isOwnRow && self?.create) return;
+    // Backoffice (M9-02): filas de UN tenant en las tablas que D20 le abre al superadmin para escribir.
+    if (!isNull && typeof rowTenant === "string" && UUID.test(rowTenant)) {
+      if (entry.superadminWrite?.insert) return;
+      if (entry.superadminInsertTypes?.includes(String(readField(row, "type")))) return;
+    }
+  }
+  if (mode === "update" && !isNull && typeof rowTenant === "string" && UUID.test(rowTenant)) {
+    if (entry.superadminWrite?.update) return;
   }
   if (mode === "update" && isOwnRow) return;
   fail(model, "el superadmin sin tenant no puede escribir esta tabla (D20)");

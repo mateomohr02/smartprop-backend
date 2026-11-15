@@ -7,6 +7,14 @@ import type { Sequelize } from "sequelize";
 import type { Env } from "./config/env.js";
 import { registerAuthRoutes, type AuthModuleDeps } from "./modules/auth/auth.routes.js";
 import { observeClientIp, type AuthObservability } from "./modules/auth/observability.js";
+import { registerAdminRoutes } from "./modules/admin/admin.routes.js";
+import type { AdminConfig } from "./modules/admin/admin.config.js";
+import {
+  createSqlAdminBillingSource,
+  type AdminBillingSource,
+} from "./db/repositories/admin-billing.repository.js";
+import { registerSiteEditorRoutes } from "./modules/site-editor/site-editor.routes.js";
+import { derivePreviewKey } from "./modules/site-editor/site-preview.token.js";
 import { registerCatalogAdminRoutes } from "./modules/catalog/catalog-admin.routes.js";
 import type { CatalogReferenceRegistry } from "./modules/catalog/catalog-references.js";
 import type { CatalogConfig } from "./modules/catalog/catalog.config.js";
@@ -109,6 +117,13 @@ export interface SecurityDeps {
    * `server.ts` siempre lo pasa.
    */
   leads?: { turnstile: TurnstileVerifier; config?: Partial<LeadsConfig> };
+  /**
+   * Backoffice de inmobiliarias y editor del sitio (M9-02): `/admin/tenants/**` y `POST /public/site/preview`. `billing`
+   * es el puerto a planes y features (por defecto, el adaptador SQL sobre las tablas de M8); `previewKey` firma el token
+   * de la vista previa (por defecto se deriva de `rateLimitSalt`; `server.ts` pasa una derivada del secreto del JWT).
+   */
+  admin?: { billing?: AdminBillingSource; config?: Partial<AdminConfig> };
+  sitePreview?: { key: Buffer };
   /** Vida de las invitaciones (dias). */
   invitationTtlDays?: number;
   /**
@@ -200,6 +215,21 @@ export function registerModuleRoutes(
     clock: deps.clock,
     ...(security.catalog ? { config: security.catalog } : {}),
     ...(security.catalogReferences ? { references: security.catalogReferences } : {}),
+  });
+  const adminBilling = security.admin?.billing ?? createSqlAdminBillingSource(security.sequelize);
+  registerAdminRoutes(registry, {
+    sequelize: security.sequelize,
+    clock: deps.clock,
+    billing: adminBilling,
+    config: security.admin?.config,
+  });
+  registerSiteEditorRoutes(registry, {
+    sequelize: security.sequelize,
+    clock: deps.clock,
+    previewKey: security.sitePreview?.key ?? derivePreviewKey(security.rateLimitSalt),
+    billing: adminBilling,
+    features: security.publicSite?.features,
+    config: security.admin?.config,
   });
   if (security.media) {
     registerMediaRoutes(registry, {

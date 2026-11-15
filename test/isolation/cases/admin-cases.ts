@@ -1,0 +1,228 @@
+import type { IsolationWorld } from "../../../test-utils/isolation-world.js";
+import { defaultSiteConfig } from "../../../src/db/seeds/data/default-site-config.js";
+import type { AdminCase, PublicCase } from "../engine/cases.js";
+
+/**
+ * Casos de aislamiento del backoffice de inmobiliarias y del editor del sitio (M9-02; SEC-01, SEC-02, SEC-11, SEC-15, D20).
+ * Toda ruta `/admin/**` la usa solo el superadmin (los tokens de un tenant dan 403: lo comprueba el motor). El motor
+ * tambien exige que ninguna respuesta del superadmin contenga datos de usuarios (emails, nombres, hashes, tokens) y que
+ * el estado de los tenants A y B solo cambie en las tablas que la ruta declara en `mayChange`. Lo que cada tenant ve del
+ * otro (que B no cambia cuando se opera sobre A) se prueba ademas en `admin-tenants.int.test.ts` y `site-editor.int.test.ts`.
+ */
+
+/** Cambia columnas protegidas de `Tenant` como el backoffice (rol superadmin, solo para sembrar). */
+async function setTenantAsSuperadmin(
+  world: IsolationWorld,
+  tenantId: string,
+  sql: string,
+  params: unknown[] = [],
+): Promise<void> {
+  await world.migrator.query("BEGIN");
+  try {
+    await world.migrator.query(`SELECT set_config('app.role', 'superadmin', true)`);
+    await world.migrator.query(sql, [tenantId, ...params]);
+    await world.migrator.query("COMMIT");
+  } catch (error) {
+    await world.migrator.query("ROLLBACK");
+    throw error;
+  }
+}
+
+const idOfA = (world: IsolationWorld) => ({ id: world.seed.a.id });
+
+/** A tiene un borrador distinto de lo publicado (publicar tiene algo que publicar). */
+async function dirtyDraft(world: IsolationWorld): Promise<void> {
+  await world.migrator.query(
+    `UPDATE "TenantSite" SET "draftConfig" = jsonb_set("draftConfig", '{brand,name}', '"Borrador de aislamiento"'),
+       "draftUpdatedAt" = now() WHERE "tenantId" = $1`,
+    [world.seed.a.id],
+  );
+}
+
+/** A con la version 2 vigente (hay una version anterior a la que volver) y sin cambios sin publicar. */
+async function twoVersions(world: IsolationWorld): Promise<void> {
+  const tenantId = world.seed.a.id;
+  await world.migrator.query(
+    `INSERT INTO "TenantSiteVersion" ("tenantId","version","status","config","publishedAt")
+     SELECT "tenantId", 2, 'published', "publishedConfig", now() FROM "TenantSite" WHERE "tenantId" = $1
+     ON CONFLICT DO NOTHING`,
+    [tenantId],
+  );
+  await world.migrator.query(
+    `UPDATE "TenantSite" SET "publishedVersion" = 2, "draftConfig" = "publishedConfig" WHERE "tenantId" = $1`,
+    [tenantId],
+  );
+}
+
+const SITE_TABLES = ["TenantSite", "TenantSiteVersion", "OutboxJob"] as const;
+
+export const ADMIN_CASES: Record<string, AdminCase> = {
+  "GET /api/v1/admin/tenants": {
+    kind: "admin",
+    query: { pageSize: "100" },
+    expectMarkers: (world) => [world.seed.a.slug, world.seed.b.slug],
+  },
+  "POST /api/v1/admin/tenants": {
+    kind: "admin",
+    body: {
+      slug: "iso-nueva-inmo",
+      timezone: "America/Argentina/Cordoba",
+      domain: "iso-nueva.example.com",
+    },
+    ownStatus: [201],
+    expectMarkers: () => ["pnpm onboard iso-nueva-inmo"],
+  },
+  "GET /api/v1/admin/tenants/:id": {
+    kind: "admin",
+    params: idOfA,
+    expectMarkers: (world) => [world.seed.a.slug],
+  },
+  "PUT /api/v1/admin/tenants/:id": {
+    kind: "admin",
+    params: idOfA,
+    body: { wave: 0 },
+    mayChange: ["Tenant"],
+    expectMarkers: (world) => [world.seed.a.slug],
+  },
+  "POST /api/v1/admin/tenants/:id/status": {
+    kind: "admin",
+    params: idOfA,
+    body: { to: "blocked", note: "Prueba de aislamiento del cambio de estado" },
+    mayChange: ["Tenant"],
+    expectMarkers: () => ["admin_action"],
+  },
+  "GET /api/v1/admin/tenants/:id/health": {
+    kind: "admin",
+    params: idOfA,
+    expectMarkers: () => ["level"],
+  },
+  "GET /api/v1/admin/tenants/:id/features": {
+    kind: "admin",
+    params: idOfA,
+    expectMarkers: () => ["effective"],
+  },
+  "PUT /api/v1/admin/tenants/:id/features": {
+    kind: "admin",
+    params: idOfA,
+    body: { features: [] },
+    // 503 mientras las tablas de planes (M8) no existan en la base; 200 con ellas.
+    ownStatus: [200, 503],
+    mayChange: ["OutboxJob", "TenantFeature"],
+  },
+  "PUT /api/v1/admin/tenants/:id/email-sender": {
+    kind: "admin",
+    params: idOfA,
+    body: { fromAddress: "contacto@inmo-a.example.com", fromName: "Inmobiliaria A" },
+    mayChange: ["Tenant"],
+    expectMarkers: () => ["domainStatus"],
+  },
+  "PUT /api/v1/admin/tenants/:id/email-domain-status": {
+    kind: "admin",
+    params: idOfA,
+    body: { status: "unverified" },
+    mayChange: ["Tenant"],
+    expectMarkers: () => ["domainStatus"],
+  },
+  "GET /api/v1/admin/tenants/:id/onboarding": {
+    kind: "admin",
+    params: idOfA,
+    expectMarkers: () => ["steps"],
+  },
+  "POST /api/v1/admin/tenants/:id/onboarding/retry": {
+    kind: "admin",
+    params: idOfA,
+    body: {},
+    mayChange: ["OnboardingRun"],
+    expectMarkers: () => ["steps"],
+  },
+  "GET /api/v1/admin/tenants/:id/checklist": {
+    kind: "admin",
+    params: idOfA,
+    expectMarkers: () => ["dns_access"],
+  },
+  "PUT /api/v1/admin/tenants/:id/checklist/:item": {
+    kind: "admin",
+    params: (world) => ({ id: world.seed.a.id, item: "email_dkim" }),
+    body: { status: "done" },
+    mayChange: ["OnboardingChecklistItem"],
+    expectMarkers: () => ["email_dkim"],
+  },
+  "GET /api/v1/admin/deployments": {
+    kind: "admin",
+    expectMarkers: (world) => [world.seed.a.slug, world.seed.b.slug, "abc1234"],
+  },
+  "GET /api/v1/admin/tenants/:id/deployment": {
+    kind: "admin",
+    params: idOfA,
+    expectMarkers: () => ["abc1234"],
+  },
+  "GET /api/v1/admin/tenants/:id/site/draft": {
+    kind: "admin",
+    params: idOfA,
+    expectMarkers: () => ["Inmobiliaria A de prueba"],
+  },
+  "PATCH /api/v1/admin/tenants/:id/site/draft": {
+    kind: "admin",
+    params: idOfA,
+    body: { config: defaultSiteConfig({ brandName: "Borrador del caso de aislamiento" }) },
+    mayChange: ["TenantSite"],
+    expectMarkers: () => ["Borrador del caso de aislamiento"],
+  },
+  "POST /api/v1/admin/tenants/:id/site/publish": {
+    kind: "admin",
+    params: async (world) => {
+      await dirtyDraft(world);
+      return idOfA(world);
+    },
+    body: {},
+    mayChange: SITE_TABLES,
+    expectMarkers: () => ["site:"],
+  },
+  "POST /api/v1/admin/tenants/:id/site/rollback/:version": {
+    kind: "admin",
+    params: async (world) => {
+      await twoVersions(world);
+      return { id: world.seed.a.id, version: "1" };
+    },
+    body: {},
+    mayChange: SITE_TABLES,
+    expectMarkers: () => ["rolled_back"],
+  },
+  "GET /api/v1/admin/tenants/:id/site/versions": {
+    kind: "admin",
+    params: idOfA,
+    expectMarkers: () => ["isCurrent"],
+  },
+  "GET /api/v1/admin/tenants/:id/site/versions/:version": {
+    kind: "admin",
+    params: (world) => ({ id: world.seed.a.id, version: "1" }),
+    expectMarkers: () => ["Inmobiliaria A de prueba"],
+  },
+  "POST /api/v1/admin/tenants/:id/site/preview": {
+    kind: "admin",
+    params: async (world) => {
+      await setTenantAsSuperadmin(
+        world,
+        world.seed.a.id,
+        `UPDATE "Tenant" SET "siteUrl" = 'https://inmo-a-site.example.com' WHERE "id" = $1`,
+      );
+      return idOfA(world);
+    },
+    body: {},
+    expectMarkers: () => ["expiresAt"],
+  },
+};
+
+/**
+ * `POST /public/site/preview`: el sitio canjea el token de la vista previa. SEC-02 lo prueba el motor (sin firma, firma de A
+ * declarando B, clave inventada, firma vencida: 401). La llamada de control va firmada pero con un cuerpo que no es un token
+ * (422, o sea PASO la firma); que un token de A no sirve en el sitio de B, que no se canjea dos veces y que vence se prueba
+ * en `site-editor.int.test.ts`.
+ */
+export const ADMIN_PUBLIC_CASES: Record<string, PublicCase> = {
+  "POST /api/v1/public/site/preview": {
+    kind: "public",
+    body: { token: "no-es-un-token" },
+    ownStatus: [422],
+  },
+};
