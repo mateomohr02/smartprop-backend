@@ -44,7 +44,7 @@ describe("repositorios del rol system para el cobro (M8-03, D24)", () => {
 
     it("tambien ubica el cambio de plan pendiente (el mismo tipo de id)", async () => {
       await h.migrator.query(
-        `UPDATE "Subscription" SET "pendingPlanId" = $2, "pendingProviderSubscriptionId" = 'mp-pend-b' WHERE "id" = $1`,
+        `UPDATE "Subscription" SET "pendingPlanId" = $2, "pendingProviderSubscriptionId" = 'mp-pend-b', "pendingPriceSnapshot" = 100 WHERE "id" = $1`,
         [h.seed.b.subscriptionId, h.seed.plans.premium],
       );
       expect(await lookup().findByProviderSubscriptionId("mp-pend-b")).toEqual({
@@ -55,7 +55,7 @@ describe("repositorios del rol system para el cobro (M8-03, D24)", () => {
 
     it("si un id identifica a mas de una suscripcion lo informa como ambiguo (no elige una)", async () => {
       await h.migrator.query(
-        `UPDATE "Subscription" SET "pendingPlanId" = $2, "pendingProviderSubscriptionId" = $3 WHERE "id" = $1`,
+        `UPDATE "Subscription" SET "pendingPlanId" = $2, "pendingProviderSubscriptionId" = $3, "pendingPriceSnapshot" = 100 WHERE "id" = $1`,
         [h.seed.b.subscriptionId, h.seed.plans.premium, h.seed.a.providerSubscriptionId],
       );
       expect(await lookup().findByProviderSubscriptionId(h.seed.a.providerSubscriptionId)).toBe(

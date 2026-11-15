@@ -44,6 +44,8 @@ export interface BillingModuleDeps {
 
 /** Cobran y cambian de plan solo el dueño y el admin (D10); el agente no ve facturacion. */
 const BILLING_ROLES: readonly UserRole[] = ["owner", "admin"];
+/** Un `ts` de la firma a mas de 5 minutos del reloj del servidor se rechaza (401), aunque el HMAC sea valido. */
+export const WEBHOOK_TS_TOLERANCE_SECONDS = 300;
 const MINUTE_MS = 60_000;
 const HOUR_MS = 3_600_000;
 
@@ -53,13 +55,18 @@ const HOUR_MS = 3_600_000;
  * respuesta es siempre la misma 401 (no revela cual de las condiciones fallo). `data.id` sale de la URL (lo que firma
  * Mercado Pago), no del cuerpo.
  */
-export function createWebhookVerifier(secrets: readonly string[]): RequestHandler {
+export function createWebhookVerifier(
+  secrets: readonly string[],
+  clock: Clock,
+  toleranceSeconds = WEBHOOK_TS_TOLERANCE_SECONDS,
+): RequestHandler {
   return (req, _res, next) => {
     const dataId = req.query["data.id"];
     const valid = verifyMercadoPagoSignature({
       secrets,
       header: req.get("x-signature"),
       requestId: req.get("x-request-id"),
+      freshness: { now: clock.now(), toleranceSeconds },
       dataId: typeof dataId === "string" ? dataId : null,
     });
     next(valid ? undefined : unauthorized());
@@ -172,7 +179,7 @@ export function registerBillingRoutes(registry: RouteRegistry, deps: BillingModu
       method: "post",
       path: "/api/v1/webhooks/mercadopago",
       surface: "webhook",
-      verify: createWebhookVerifier(deps.webhookSecrets),
+      verify: createWebhookVerifier(deps.webhookSecrets, clock),
       rateLimit: {
         scope: BILLING_SCOPES.webhookIp,
         limit: config.webhookIpPerMinute,

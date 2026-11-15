@@ -5,6 +5,7 @@ import {
   MercadoPagoUnavailableError,
 } from "../../integrations/mercadopago/index.js";
 import { CodedError } from "../../shared/http/errors.js";
+import { FakeClock } from "../../shared/clock/index.js";
 import type { RateLimiter } from "../../shared/ratelimit/index.js";
 import type { ApplyResult, PaymentsService } from "./billing.payments.service.js";
 import { createWebhookVerifier } from "./billing.routes.js";
@@ -158,7 +159,7 @@ describe("verificador de la firma (middleware de la ruta)", () => {
     headers: Record<string, string>,
   ) => {
     const next = vi.fn();
-    createWebhookVerifier(secrets)(
+    createWebhookVerifier(secrets, new FakeClock("2026-11-11T12:00:00Z"))(
       { query, get: (name: string) => headers[name.toLowerCase()] } as never,
       {} as never,
       next,

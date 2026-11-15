@@ -5,6 +5,7 @@ import {
   lifecycleEventForPayment,
   paymentApplyIdempotencyKey,
   parseMercadoPagoExternalReference,
+  toDayKey,
   type DayKey,
   type ProviderPayment,
 } from "@smartprop/shared";
@@ -168,12 +169,25 @@ export function createPaymentsService(deps: PaymentsServiceDeps) {
       isPending && sub.pendingPlanId
         ? await PlanModel.findOne({ where: { id: sub.pendingPlanId }, transaction })
         : null;
-    if (isPending && !pendingPlan) {
-      return { ...none, outcome: "anomaly", anomaly: "pending_plan_missing" };
-    }
-    const expectedAmount = isPending ? pendingPlan!.priceAmount : sub.priceSnapshot;
+    // El monto esperado es el que FIJO el checkout (`pendingPriceSnapshot`) o el vigente de la suscripcion: nunca el
+    // `Plan.priceAmount` de hoy (un cambio de lista entre el checkout y el cobro no habilita ni rechaza un pago).
+    const pendingMissing = isPending && (!pendingPlan || sub.pendingPriceSnapshot === null);
+    const expectedAmount = isPending ? sub.pendingPriceSnapshot : sub.priceSnapshot;
 
-    const key = paymentApplyIdempotencyKey(payment.providerPaymentId, payment.status);
+    // Un aprobado con anomalia se REGISTRA pero queda "retenido": su clave de idempotencia NO es la de `approved`, asi un
+    // reintento o la conciliacion lo reevaluan cuando la causa se resuelve (revision manual, recontratacion).
+    const held: BillingAnomaly | null =
+      payment.status !== "approved"
+        ? null
+        : pendingMissing
+          ? "pending_plan_missing"
+          : tenant.status === "canceled" || tenant.status === "purged"
+            ? "inactive_tenant"
+            : payment.amount !== expectedAmount
+              ? "amount_mismatch"
+              : null;
+    const finalKey = paymentApplyIdempotencyKey(payment.providerPaymentId, payment.status);
+    const key = held ? `${finalKey}:held` : finalKey;
     const where = { tenantId, provider: PROVIDER, providerPaymentId: payment.providerPaymentId };
     let row = await PaymentModel.findOne({ where, transaction });
     let isNewState = false;
@@ -215,14 +229,10 @@ export function createPaymentsService(deps: PaymentsServiceDeps) {
       // Registrado, sin cambio de estados (SEC-03, D24).
       return { ...none, outcome: isNewState ? "applied" : "duplicate", coveredThrough };
     }
+    // Con anomalia: SIEMPRE se informa (tambien al reentregarlo) y nunca cuenta como un pago con efectos.
+    if (held) return { ...none, outcome: "anomaly", anomaly: held, coveredThrough };
     if (!isNewState) {
       return { ...none, outcome: "duplicate", approved: true, coveredThrough };
-    }
-    if (tenant.status === "canceled" || tenant.status === "purged") {
-      return { ...none, outcome: "anomaly", anomaly: "inactive_tenant", coveredThrough };
-    }
-    if (payment.amount !== expectedAmount) {
-      return { ...none, outcome: "anomaly", anomaly: "amount_mismatch", coveredThrough };
     }
     if (nextPaymentDay === null) {
       // El llamador ya lo exige antes de abrir la transaccion; defensa por si cambia.
@@ -234,15 +244,22 @@ export function createPaymentsService(deps: PaymentsServiceDeps) {
     const cancelProviderIds: string[] = [];
     if (isPending && pendingPlan) {
       const previous = sub.providerSubscriptionId;
-      Object.assign(sub, subscriptionFieldsFor(pendingPlan));
+      Object.assign(sub, subscriptionFieldsFor(pendingPlan), {
+        // El precio que rige es el que fijo el checkout.
+        priceSnapshot: sub.pendingPriceSnapshot!,
+      });
       sub.providerSubscriptionId = sub.pendingProviderSubscriptionId;
       sub.pendingPlanId = null;
       sub.pendingProviderSubscriptionId = null;
+      sub.pendingPriceSnapshot = null;
       if (previous && previous !== sub.providerSubscriptionId) cancelProviderIds.push(previous);
     }
     sub.status = "active";
-    // El ultimo dia cubierto es el anterior al proximo cobro; nunca retrocede (un pago viejo visto tarde no acorta el periodo).
-    const end = addDays(nextPaymentDay, -1);
+    // El periodo cubierto se acota con la fecha del PROPIO pago: nunca pasa de un ciclo desde el dia en que se pago, aunque
+    // el proximo cobro que informa Mercado Pago ya sea posterior (un pago viejo recuperado tarde no cubre el ciclo actual).
+    // Tambien nunca pasa del dia anterior al proximo cobro, y nunca retrocede.
+    const paidDay = toDayKey(paidAt(payment), tenant.timezone);
+    const end = minDay(addDays(nextPaymentDay, -1), monthlyCycleEnd(paidDay));
     sub.currentPeriodEnd =
       sub.currentPeriodEnd !== null && sub.currentPeriodEnd > end ? sub.currentPeriodEnd : end;
     await sub.save({ transaction });
@@ -339,6 +356,19 @@ export function createPaymentsService(deps: PaymentsServiceDeps) {
       };
     },
   };
+}
+
+const minDay = (a: DayKey, b: DayKey): DayKey => (a < b ? a : b);
+
+/**
+ * Ultimo dia de un ciclo MENSUAL que arranca en `day`: el mismo dia del mes siguiente menos uno (el dia 31 se ajusta al
+ * ultimo del mes siguiente). `2026-11-11` -> `2026-12-10`.
+ */
+export function monthlyCycleEnd(day: DayKey): DayKey {
+  const [y, m, d] = day.split("-").map(Number) as [number, number, number];
+  const lastOfNext = new Date(Date.UTC(y, m + 1, 0)).getUTCDate();
+  const next = new Date(Date.UTC(y, m, Math.min(d, lastOfNext)));
+  return addDays(next.toISOString().slice(0, 10), -1);
 }
 
 function paidAt(payment: ProviderPayment): Date {

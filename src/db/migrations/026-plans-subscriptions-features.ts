@@ -94,6 +94,7 @@ export const migration: Migration = {
         "providerSubscriptionId" text,
         "pendingPlanId" uuid REFERENCES "Plan" ("id"),
         "pendingProviderSubscriptionId" text,
+        "pendingPriceSnapshot" integer,
         "createdAt" timestamptz NOT NULL DEFAULT now(),
         "updatedAt" timestamptz NOT NULL DEFAULT now(),
         CONSTRAINT "Subscription_id_tenantId_key" UNIQUE ("id", "tenantId"),
@@ -112,7 +113,12 @@ export const migration: Migration = {
           CHECK ("pendingProviderSubscriptionId" IS NULL OR "pendingProviderSubscriptionId" ~ '${pgRegex(PROVIDER_ID_REGEX)}'),
         -- El cambio pendiente es un par: plan y suscripcion del proveedor que lo cobra.
         CONSTRAINT "Subscription_pending_pair_check"
-          CHECK (("pendingPlanId" IS NULL) = ("pendingProviderSubscriptionId" IS NULL))
+          CHECK (("pendingPlanId" IS NULL) = ("pendingProviderSubscriptionId" IS NULL)),
+        -- El precio del cambio pendiente lo FIJA el checkout (no el Plan.priceAmount vigente al cobrar): el monto que se
+        -- espera en el primer pago es este.
+        CONSTRAINT "Subscription_pendingPriceSnapshot_check"
+          CHECK (("pendingPlanId" IS NULL) = ("pendingPriceSnapshot" IS NULL)
+                 AND ("pendingPriceSnapshot" IS NULL OR "pendingPriceSnapshot" BETWEEN 0 AND ${String(MAX_BILLING_AMOUNT)}))
       );
       -- El id del proveedor identifica la suscripcion de punta a punta (webhook, conciliacion): unico y parcial.
       CREATE UNIQUE INDEX "Subscription_provider_key"

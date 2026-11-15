@@ -1,12 +1,11 @@
-import {
-  PLAN_FEATURES,
-  PLAN_NAMES,
-  PLAN_SELLABLE_AT_LAUNCH,
-  PLAN_SLUGS,
-  PlanSchema,
-} from "@smartprop/shared";
+import { PLAN_FEATURES, PLAN_NAMES, PLAN_SLUGS, PlanSchema } from "@smartprop/shared";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { seedPlans, TEST_PLAN_PRICES } from "../../src/db/seeds/seed-plans.js";
+import {
+  SeedPlansError,
+  assertSeedPlansAllowed,
+  seedPlans,
+  TEST_PLAN_PRICES,
+} from "../../src/db/seeds/seed-plans.js";
 import { connectSequelize } from "../../test-utils/migrations.js";
 import { startPostgres, type TestPostgres } from "../../test-utils/postgres.js";
 import type { Sequelize } from "sequelize";
@@ -44,15 +43,13 @@ describe("seed de planes (M8-02, D24)", () => {
     for (const plan of plans) {
       expect(plan.name).toBe(PLAN_NAMES[plan.slug]);
       expect(plan.features).toEqual([...PLAN_FEATURES[plan.slug]]);
-      expect(plan.isSellable).toBe(PLAN_SELLABLE_AT_LAUNCH[plan.slug]);
+      // Precios de PRUEBA: ninguno se vende hasta que el alumno cargue los reales (D24).
+      expect(plan.isSellable).toBe(false);
       expect(plan.currency).toBe("ARS");
       expect(plan.billingCycle).toBe("monthly");
       expect(Number.isInteger(plan.priceAmount)).toBe(true);
     }
-    expect(plans.filter((plan) => plan.isSellable).map((plan) => plan.slug)).toEqual([
-      "base",
-      "premium",
-    ]);
+    expect(plans.filter((plan) => plan.isSellable)).toEqual([]);
     // Cada plan incluye al anterior (D5).
     for (let i = 1; i < plans.length; i += 1) {
       for (const key of plans[i - 1]!.features) expect(plans[i]!.features).toContain(key);
@@ -69,7 +66,7 @@ describe("seed de planes (M8-02, D24)", () => {
   it("es idempotente y NO pisa un precio real cargado a mano; si D5 cambia las features, las actualiza", async () => {
     await migrator.query(`UPDATE "Plan" SET "priceAmount" = 987654 WHERE "slug" = 'premium'`);
     await migrator.query(
-      `UPDATE "Plan" SET "features" = '[]'::jsonb, "isSellable" = false WHERE "slug" = 'base'`,
+      `UPDATE "Plan" SET "features" = '[]'::jsonb, "isSellable" = true WHERE "slug" = 'base'`,
     );
     const result = await seedPlans(migrator);
     expect(result.created).toEqual([]);
@@ -77,6 +74,7 @@ describe("seed de planes (M8-02, D24)", () => {
     const byPlan = Object.fromEntries((await rows()).map((plan) => [plan.slug, plan]));
     expect(byPlan.premium?.priceAmount).toBe(987_654);
     expect(byPlan.base?.features).toEqual([...PLAN_FEATURES.base]);
+    // Lo que el alumno marco vendible al cargar el precio real NO se pisa.
     expect(byPlan.base?.isSellable).toBe(true);
     // Una tercera corrida no cambia nada.
     await seedPlans(migrator);
@@ -98,6 +96,18 @@ describe("seed de planes (M8-02, D24)", () => {
       await expect(migrator.query(sql), sql).rejects.toMatchObject({
         parent: { code: "23514" },
       });
+    }
+  });
+
+  it("con NODE_ENV=production el seed se niega (precios de prueba) salvo --allow-production", () => {
+    expect(() => assertSeedPlansAllowed({ nodeEnv: "production", allowProduction: false })).toThrow(
+      SeedPlansError,
+    );
+    expect(() =>
+      assertSeedPlansAllowed({ nodeEnv: "production", allowProduction: true }),
+    ).not.toThrow();
+    for (const nodeEnv of ["development", "test", undefined]) {
+      expect(() => assertSeedPlansAllowed({ nodeEnv, allowProduction: false })).not.toThrow();
     }
   });
 });

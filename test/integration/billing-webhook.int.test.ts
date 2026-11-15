@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { reconcilePayments } from "../../src/worker/jobs/reconcile-payments.js";
 import { signMercadoPagoWebhook } from "../../src/integrations/mercadopago/index.js";
 import { startBillingWorld, type BillingWorld } from "../../test-utils/billing-world.js";
 import { diffSnapshots, snapshotTenant } from "../../test-utils/isolation-world.js";
@@ -273,7 +274,13 @@ describe("webhook de Mercado Pago (M8-03, SEC-03, FUN-10)", () => {
 
     it("un tenant `active` renueva: el periodo se corre y sigue `active`", async () => {
       await w.seedProviderSubscription("a", "2026-12-20");
-      await w.deliver(await w.paymentFor("a"));
+      // Renovacion el dia siguiente al fin del periodo pagado (2026-11-20): cubre un ciclo mas.
+      await w.deliver(
+        await w.paymentFor("a", {
+          createdAt: "2026-11-21T12:00:00.000Z",
+          approvedAt: "2026-11-21T12:00:05.000Z",
+        }),
+      );
       expect(await w.tenantStatus("a")).toBe("active");
       expect((await w.subscription("a")).currentPeriodEnd).toBe("2026-12-19");
     });
@@ -562,6 +569,143 @@ describe("webhook de Mercado Pago (M8-03, SEC-03, FUN-10)", () => {
         ),
       ]);
       expect(text).not.toMatch(/mp-pay-|mp-sub-|@example\.com|tarjeta|card/i);
+    });
+  });
+
+  describe("revision de seguridad de M8-03: ts, monto fijado, retenidos y periodo acotado", () => {
+    const signNow = () => Math.floor(w.h.clock.now().getTime() / 1000);
+
+    it("rechaza con 401 un `ts` fuera de +-5 minutos (pasado o futuro) aunque el HMAC sea valido; acepta segundos y milisegundos dentro de la ventana", async () => {
+      await overdueA("past_due");
+      const before = await snapshots();
+      const payment = await w.paymentFor("a");
+      w.provider.setPayment(payment);
+      const id = payment.providerPaymentId;
+      for (const offset of [-301, 301, -3600, 86_400]) {
+        const res = await w.webhook(id, { ts: String(signNow() + offset) });
+        expect(res.status, String(offset)).toBe(401);
+      }
+      expect(w.provider.calls).toEqual([]);
+      await expectUnchanged(before);
+      expect((await w.webhook(id, { ts: String(signNow() - 299) })).status).toBe(200);
+      // Mercado Pago manda el ts en milisegundos.
+      expect((await w.webhook(id, { ts: String(w.h.clock.now().getTime() + 1000) })).status).toBe(
+        200,
+      );
+    });
+
+    it("el monto esperado de un alta o cambio de plan es el FIJADO en el checkout, no el Plan.priceAmount vigente al cobrar", async () => {
+      await w.post("ownerB", "/api/v1/billing/checkout", { planSlug: "premium" }).expect(201);
+      const [pend] = await w.q<{ pendingPriceSnapshot: number }>(
+        `SELECT "pendingPriceSnapshot" FROM "Subscription" WHERE "tenantId" = $1`,
+        [w.tenantId.b],
+      );
+      expect(pend!.pendingPriceSnapshot).toBe(222_200);
+      // La lista de precios cambia despues del checkout.
+      await w.q(`UPDATE "Plan" SET "priceAmount" = 999000 WHERE "slug" = 'premium'`);
+      w.provider.setSubscription({
+        ...w.provider.subscription("fake-preapproval-1")!,
+        status: "authorized",
+        nextPaymentDay: "2026-12-11",
+      });
+      // Un pago al precio NUEVO de lista no coincide con el que se fijo: anomalia, sin efectos.
+      const wrong = await w.paymentFor("b", {
+        providerSubscriptionId: "fake-preapproval-1",
+        amount: 999_000,
+      });
+      expect(outcome(await w.deliver(wrong))).toBe("anomaly");
+      expect((await w.subscription("b")).planId).toBe(w.h.seed.plans.base);
+      // El pago al precio fijado se acepta y ese es el precio que rige.
+      const right = await w.paymentFor("b", {
+        providerSubscriptionId: "fake-preapproval-1",
+        amount: 222_200,
+      });
+      expect(outcome(await w.deliver(right))).toBe("applied");
+      expect(await w.subscription("b")).toMatchObject({
+        planId: w.h.seed.plans.premium,
+        priceSnapshot: 222_200,
+        pendingPriceSnapshot: null,
+      });
+    });
+
+    it("un aprobado con anomalia queda RETENIDO (no fija la clave de approved) y se reevalua al reentregarlo cuando la causa se resuelve", async () => {
+      await overdueA("canceled");
+      const payment = await w.paymentFor("a");
+      expect(outcome(await w.deliver(payment))).toBe("anomaly");
+      const keyOf = async () =>
+        (
+          await w.q<{ appliedKey: string; status: string }>(
+            `SELECT "appliedKey","status" FROM "Payment" WHERE "providerPaymentId" = $1`,
+            [payment.providerPaymentId],
+          )
+        )[0]!;
+      expect(await keyOf()).toEqual({
+        status: "approved",
+        appliedKey: `mp:payment:${payment.providerPaymentId}:approved:held`,
+      });
+      // Reentregado mientras la causa sigue: vuelve a informar la anomalia, sin efectos.
+      expect(outcome(await w.deliver(payment))).toBe("anomaly");
+      expect(await w.tenantStatus("a")).toBe("canceled");
+      // Revision manual (recontratacion): el tenant vuelve a mora y el reintento lo aplica.
+      await w.setTenantStatus("a", "past_due");
+      expect(outcome(await w.deliver(payment))).toBe("applied");
+      expect(await w.tenantStatus("a")).toBe("active");
+      expect((await w.subscription("a")).currentPeriodEnd).toBe("2026-12-09");
+      expect((await keyOf()).appliedKey).toBe(`mp:payment:${payment.providerPaymentId}:approved`);
+    });
+
+    it("la conciliacion tambien reevalua un pago retenido tras la revision manual", async () => {
+      // (la conciliacion no recorre tenants purgados: la causa se prueba con `canceled`)
+      await overdueA("canceled");
+      const payment = await w.paymentFor("a");
+      w.provider.setPayment(payment);
+      const run = () =>
+        reconcilePayments({ sequelize: w.h.sequelize, provider: w.provider }, w.h.clock, {});
+      expect((await run()).unmatched).toBeGreaterThanOrEqual(1);
+      expect(await w.tenantStatus("a")).toBe("canceled");
+      await w.setTenantStatus("a", "past_due");
+      expect((await run()).repaired).toBe(1);
+      expect(await w.tenantStatus("a")).toBe("active");
+    });
+
+    it("un monto distinto tambien queda retenido", async () => {
+      await overdueA("past_due");
+      const payment = await w.paymentFor("a", { amount: 5 });
+      await w.deliver(payment);
+      const [row] = await w.q<{ appliedKey: string }>(
+        `SELECT "appliedKey" FROM "Payment" WHERE "providerPaymentId" = $1`,
+        [payment.providerPaymentId],
+      );
+      expect(row!.appliedKey.endsWith(":held")).toBe(true);
+    });
+
+    it("el periodo se acota con la fecha del propio pago: un pago viejo recuperado tarde no cubre el ciclo actual", async () => {
+      await w.setPeriodEnd("a", "2026-12-20");
+      // Mercado Pago ya informa el cobro de enero, pero este pago es de octubre y nunca se registro.
+      await w.seedProviderSubscription("a", "2027-01-21");
+      const old = await w.paymentFor("a", {
+        createdAt: "2026-10-21T12:00:00.000Z",
+        approvedAt: "2026-10-21T12:00:05.000Z",
+      });
+      expect(outcome(await w.deliver(old))).toBe("applied");
+      expect((await w.subscription("a")).currentPeriodEnd).toBe("2026-12-20");
+    });
+
+    it("el periodo no pasa de un ciclo desde el dia del pago aunque el proximo cobro informado sea posterior", async () => {
+      await w.setTenantStatus("a", "past_due");
+      await w.setPeriodEnd("a", "2026-11-10");
+      await w.seedProviderSubscription("a", "2027-01-10");
+      await w.deliver(await w.paymentFor("a"));
+      // Pagado el 2026-11-11: cubre hasta 2026-12-10, no hasta 2027-01-09.
+      expect((await w.subscription("a")).currentPeriodEnd).toBe("2026-12-10");
+    });
+
+    it("un pago tardio no cubre mas que el proximo cobro informado", async () => {
+      await w.setTenantStatus("a", "past_due");
+      await w.setPeriodEnd("a", "2026-11-04");
+      await w.seedProviderSubscription("a", "2026-12-05");
+      await w.deliver(await w.paymentFor("a"));
+      expect((await w.subscription("a")).currentPeriodEnd).toBe("2026-12-04");
     });
   });
 });

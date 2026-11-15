@@ -1,10 +1,4 @@
-import {
-  PLAN_FEATURES,
-  PLAN_NAMES,
-  PLAN_SELLABLE_AT_LAUNCH,
-  PLAN_SLUGS,
-  type PlanSlug,
-} from "@smartprop/shared";
+import { PLAN_FEATURES, PLAN_NAMES, PLAN_SLUGS, type PlanSlug } from "@smartprop/shared";
 import type { Sequelize } from "sequelize";
 
 /**
@@ -19,6 +13,28 @@ export const TEST_PLAN_PRICES: Readonly<Record<PlanSlug, number>> = {
   full: 444_400,
 };
 
+export class SeedPlansError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "SeedPlansError";
+  }
+}
+
+/**
+ * El seed carga precios de PRUEBA: con `NODE_ENV=production` se niega (un plan con precio falso no se puede vender en
+ * produccion), salvo un flag explicito de quien lo corre.
+ */
+export function assertSeedPlansAllowed(options: {
+  nodeEnv: string | undefined;
+  allowProduction: boolean;
+}): void {
+  if (options.nodeEnv === "production" && !options.allowProduction) {
+    throw new SeedPlansError(
+      "db:seed:plans no corre con NODE_ENV=production (carga precios de PRUEBA); cargue los planes reales a mano o agregue --allow-production",
+    );
+  }
+}
+
 export interface SeedPlansResult {
   /** Planes creados por primera vez (con precio de PRUEBA). */
   created: PlanSlug[];
@@ -30,7 +46,8 @@ export interface SeedPlansResult {
  * Carga (idempotente) los 4 planes de D5: nombre, features (`PLAN_FEATURES`, la tabla cerrada de D5, acumulativa) y
  * si se venden al lanzamiento (Base y Premium; Pro y Full "Proximamente").
  *
- * - Un plan nuevo nace con su precio de PRUEBA (`TEST_PLAN_PRICES`).
+ * - Un plan nuevo nace con su precio de PRUEBA (`TEST_PLAN_PRICES`) y `isSellable = false`: no se vende hasta que el alumno
+ *   cargue el precio real y lo marque vendible (D24; al lanzamiento Base y Premium, D5).
  * - Un plan que ya existe conserva su precio: volver a correr el seed NUNCA pisa un precio real cargado a mano. Si D5
  *   cambia las features de un plan, se actualizan aca, pero los `featuresSnapshot` ya contratados NO cambian (solo un
  *   cambio de plan los regraba).
@@ -42,10 +59,9 @@ export async function seedPlans(sequelize: Sequelize): Promise<SeedPlansResult> 
     for (const slug of PLAN_SLUGS) {
       const [rows] = (await sequelize.query(
         `INSERT INTO "Plan" ("slug", "name", "features", "priceAmount", "currency", "billingCycle", "isSellable")
-         VALUES ($1, $2, $3::jsonb, $4, 'ARS', 'monthly', $5)
+         VALUES ($1, $2, $3::jsonb, $4, 'ARS', 'monthly', false)
          ON CONFLICT ("slug") DO UPDATE
-           SET "name" = EXCLUDED."name", "features" = EXCLUDED."features",
-               "isSellable" = EXCLUDED."isSellable", "updatedAt" = now()
+           SET "name" = EXCLUDED."name", "features" = EXCLUDED."features", "updatedAt" = now()
          RETURNING (xmax = 0) AS inserted`,
         {
           bind: [
@@ -53,7 +69,6 @@ export async function seedPlans(sequelize: Sequelize): Promise<SeedPlansResult> 
             PLAN_NAMES[slug],
             JSON.stringify([...PLAN_FEATURES[slug]]),
             TEST_PLAN_PRICES[slug],
-            PLAN_SELLABLE_AT_LAUNCH[slug],
           ],
           transaction,
         },

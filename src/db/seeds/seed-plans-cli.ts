@@ -1,6 +1,7 @@
 import { EnvError, loadMigratorEnv } from "../../config/env.js";
 import { createSequelize } from "../sequelize.js";
-import { seedPlans } from "./seed-plans.js";
+import { parseArgs } from "node:util";
+import { SeedPlansError, assertSeedPlansAllowed, seedPlans } from "./seed-plans.js";
 
 /**
  * CLI del catalogo de planes (M8-02, D24). Uso: `pnpm --filter @smartprop/api run db:seed:plans`.
@@ -8,6 +9,13 @@ import { seedPlans } from "./seed-plans.js";
  * antes de activar clientes; volver a correr el seed no los pisa. Usa MIGRATOR_DATABASE_URL (rol `migrator`).
  */
 async function main(): Promise<void> {
+  const { values } = parseArgs({
+    options: { "allow-production": { type: "boolean", default: false } },
+  });
+  assertSeedPlansAllowed({
+    nodeEnv: process.env.NODE_ENV,
+    allowProduction: values["allow-production"] === true,
+  });
   const env = loadMigratorEnv();
   const sequelize = createSequelize(env.MIGRATOR_DATABASE_URL, { poolMax: 2 });
   try {
@@ -24,7 +32,7 @@ async function main(): Promise<void> {
 }
 
 main().catch((error: unknown) => {
-  if (error instanceof EnvError) console.error(error.message);
+  if (error instanceof EnvError || error instanceof SeedPlansError) console.error(error.message);
   else console.error("Fallo el seed de planes:", error instanceof Error ? error.message : error);
   process.exit(1);
 });

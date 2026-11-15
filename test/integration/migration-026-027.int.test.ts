@@ -91,6 +91,23 @@ describe("migraciones 026 y 027 · planes, suscripciones, features y pagos (Post
     // El cambio pendiente es un par: no puede haber uno sin el otro.
     await expectSqlState(insertSubscription({ pendingPlanId: `'${plan}'` }), "23514");
     await expectSqlState(insertSubscription({ pendingProviderSubscriptionId: "'mp-1'" }), "23514");
+    // El precio del cambio pendiente lo fija el checkout: no puede faltar ni sobrar, ni ser negativo.
+    await expectSqlState(
+      insertSubscription({
+        pendingPlanId: `'${plan}'`,
+        pendingProviderSubscriptionId: "'mp-2'",
+      }),
+      "23514",
+    );
+    await expectSqlState(insertSubscription({ pendingPriceSnapshot: "100" }), "23514");
+    await expectSqlState(
+      insertSubscription({
+        pendingPlanId: `'${plan}'`,
+        pendingProviderSubscriptionId: "'mp-3'",
+        pendingPriceSnapshot: "-1",
+      }),
+      "23514",
+    );
   });
 
   it("una suscripcion por tenant y un id del proveedor unico (en las dos columnas)", async () => {
@@ -110,6 +127,7 @@ describe("migraciones 026 y 027 · planes, suscripciones, features y pagos (Post
       tenantId: `'${other}'`,
       pendingPlanId: `'${plan}'`,
       pendingProviderSubscriptionId: "'mp-pend-1'",
+      pendingPriceSnapshot: "100",
     });
     const third = (
       await migrator.query<{ id: string }>(
@@ -121,6 +139,7 @@ describe("migraciones 026 y 027 · planes, suscripciones, features y pagos (Post
         tenantId: `'${third}'`,
         pendingPlanId: `'${plan}'`,
         pendingProviderSubscriptionId: "'mp-pend-1'",
+        pendingPriceSnapshot: "100",
       }),
       "23505",
     );

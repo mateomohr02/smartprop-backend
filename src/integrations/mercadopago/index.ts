@@ -19,6 +19,7 @@ export {
 } from "./mercadopago-client.js";
 export {
   computeMercadoPagoSignature,
+  isFreshSignatureTimestamp,
   signMercadoPagoWebhook,
   verifyMercadoPagoSignature,
   type VerifyMercadoPagoSignatureInput,

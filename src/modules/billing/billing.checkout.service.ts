@@ -163,6 +163,7 @@ export function createCheckoutService(deps: CheckoutServiceDeps) {
             providerSubscriptionId: null,
             pendingPlanId: plan.id,
             pendingProviderSubscriptionId: created.providerSubscriptionId,
+            pendingPriceSnapshot: plan.priceAmount,
           },
           { transaction },
         );
@@ -176,6 +177,8 @@ export function createCheckoutService(deps: CheckoutServiceDeps) {
         }
         sub.pendingPlanId = plan.id;
         sub.pendingProviderSubscriptionId = created.providerSubscriptionId;
+        // El precio de ESTE cambio queda fijado ahora: es el monto que se espera en su primer pago.
+        sub.pendingPriceSnapshot = plan.priceAmount;
         await sub.save({ transaction });
       }
 

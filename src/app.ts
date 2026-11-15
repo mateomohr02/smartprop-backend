@@ -372,6 +372,13 @@ export function createApp({
       "createApp: siteKeyLookup y registerRoutes son solo de pruebas y no se admiten en produccion",
     );
   }
+  // M8-02: las fuentes de features inyectadas (compuerta y sitio) reemplazan a `Subscription` + `TenantFeature`: una permisiva
+  // en produccion regalaria funcionalidades de pago. No hay uso legitimo: se rechaza al arrancar.
+  if (env.NODE_ENV === "production" && (security?.featureGate || security?.publicSite?.features)) {
+    throw new Error(
+      "createApp: featureGate y publicSite.features son solo de pruebas y no se admiten en produccion",
+    );
+  }
   const app = express();
   app.disable("x-powered-by");
   // Numero EXACTO de saltos de proxy (nunca `true`): de ahi sale `req.ip`, la clave del rate limit.

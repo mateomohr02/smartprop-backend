@@ -60,7 +60,7 @@ describe("aislamiento · planes, suscripciones, features y pagos (M8-02, D24)", 
 
     it("tambien ubica la suscripcion por su cambio de plan pendiente, y solo esa", async () => {
       await migrator.query(
-        `UPDATE "Subscription" SET "pendingPlanId" = $2, "pendingProviderSubscriptionId" = 'mp-pendiente-a'
+        `UPDATE "Subscription" SET "pendingPlanId" = $2, "pendingProviderSubscriptionId" = 'mp-pendiente-a', "pendingPriceSnapshot" = 100
           WHERE "id" = $1`,
         [seed.a.subscriptionId, seed.plans.pro],
       );
@@ -70,7 +70,7 @@ describe("aislamiento · planes, suscripciones, features y pagos (M8-02, D24)", 
         });
       } finally {
         await migrator.query(
-          `UPDATE "Subscription" SET "pendingPlanId" = NULL, "pendingProviderSubscriptionId" = NULL
+          `UPDATE "Subscription" SET "pendingPlanId" = NULL, "pendingProviderSubscriptionId" = NULL, "pendingPriceSnapshot" = NULL
             WHERE "id" = $1`,
           [seed.a.subscriptionId],
         );

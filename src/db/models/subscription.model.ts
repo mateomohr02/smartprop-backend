@@ -36,6 +36,8 @@ export class SubscriptionModel extends Model<
   declare providerSubscriptionId: CreationOptional<string | null>;
   declare pendingPlanId: CreationOptional<string | null>;
   declare pendingProviderSubscriptionId: CreationOptional<string | null>;
+  /** Precio fijado por el checkout para el cambio pendiente: el monto que se espera en su primer pago. */
+  declare pendingPriceSnapshot: CreationOptional<number | null>;
   declare createdAt: CreationOptional<Date>;
   declare updatedAt: CreationOptional<Date>;
 
@@ -55,6 +57,7 @@ export class SubscriptionModel extends Model<
         providerSubscriptionId: { type: DataTypes.TEXT, allowNull: true },
         pendingPlanId: { type: DataTypes.UUID, allowNull: true },
         pendingProviderSubscriptionId: { type: DataTypes.TEXT, allowNull: true },
+        pendingPriceSnapshot: { type: DataTypes.INTEGER, allowNull: true },
         createdAt: DataTypes.DATE,
         updatedAt: DataTypes.DATE,
       },

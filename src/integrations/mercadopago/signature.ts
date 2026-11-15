@@ -31,6 +31,23 @@ export interface VerifyMercadoPagoSignatureInput {
   dataId: string | null | undefined;
   /** Header `x-request-id`. */
   requestId: string | null | undefined;
+  /**
+   * Frescura del `ts` firmado (SEC-03, anti-repeticion): fuera de `now +- toleranceSeconds` la firma se rechaza aunque el
+   * HMAC sea valido. `ts` puede venir en segundos o en milisegundos (Mercado Pago manda milisegundos).
+   */
+  freshness?: { now: Date; toleranceSeconds: number };
+}
+
+/** `true` si el `ts` de la firma esta dentro de la tolerancia respecto de `now` (segundos o milisegundos desde epoch). */
+export function isFreshSignatureTimestamp(
+  ts: string,
+  now: Date,
+  toleranceSeconds: number,
+): boolean {
+  const value = Number(ts);
+  if (!Number.isFinite(value)) return false;
+  const ms = ts.length >= 13 ? value : value * 1000;
+  return Math.abs(now.getTime() - ms) <= toleranceSeconds * 1000;
 }
 
 /**
@@ -46,6 +63,12 @@ export function verifyMercadoPagoSignature(input: VerifyMercadoPagoSignatureInpu
     ts: parsed.ts,
   });
   if (manifest === null) return false;
+  if (
+    input.freshness &&
+    !isFreshSignatureTimestamp(parsed.ts, input.freshness.now, input.freshness.toleranceSeconds)
+  ) {
+    return false;
+  }
   const received = Buffer.from(parsed.v1, "hex");
   let valid = false;
   // Se recorren TODOS los secretos sin cortar antes: el tiempo no revela cual coincidio.
