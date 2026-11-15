@@ -101,6 +101,11 @@ export interface AdminWorld {
     path: string,
     options?: { tenant?: "a" | "b"; signWith?: "a" | "b" | "none"; declare?: string },
   ): request.Test;
+  /** Pedido DELETE del SITIO (firma HMAC de ese tenant), por ejemplo revocar una sesion de vista previa. */
+  siteDelete(
+    path: string,
+    options?: { tenant?: "a" | "b"; signWith?: "a" | "b" | "none"; declare?: string },
+  ): request.Test;
   sitePost(
     path: string,
     body: unknown,
@@ -178,6 +183,30 @@ export async function startAdminWorld(): Promise<AdminWorld> {
           SITE_HEADERS.signature,
           signSiteRequest(key, {
             method: "GET",
+            url: path,
+            timestamp,
+            nonce,
+            tenantId: declared,
+            body: "",
+          }),
+        );
+    },
+    siteDelete(path, options = {}) {
+      const tenant = options.tenant ?? "a";
+      const signWith = options.signWith ?? tenant;
+      const declared = options.declare ?? h.seed[tenant].id;
+      const key = signWith === "none" ? randomBytes(24).toString("hex") : siteKeys[signWith];
+      const timestamp = Math.floor(h.clock.now().getTime() / 1000);
+      const nonce = randomBytes(16).toString("hex");
+      return request(app)
+        .delete(path)
+        .set(SITE_HEADERS.tenantId, declared)
+        .set(SITE_HEADERS.timestamp, String(timestamp))
+        .set(SITE_HEADERS.nonce, nonce)
+        .set(
+          SITE_HEADERS.signature,
+          signSiteRequest(key, {
+            method: "DELETE",
             url: path,
             timestamp,
             nonce,

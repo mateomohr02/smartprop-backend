@@ -266,5 +266,21 @@ export function registerSiteEditorRoutes(
         res.setHeader("X-Robots-Tag", PREVIEW_ROBOTS_TAG);
         sendResponse(res, 200, dto);
       }),
+    })
+    .defineRoute({
+      method: "delete",
+      path: "/api/v1/public/site/preview/:sessionId",
+      surface: "public",
+      rateLimit: {
+        scope: "public-site:preview-session-revoke:ip",
+        limit: deps.exchangePerMinute ?? DEFAULT_EXCHANGE_PER_MINUTE,
+        windowMs: MINUTE_MS,
+      },
+      handler: catchAsync(async (req, res) => {
+        // "Salir" de la vista previa. Un id inexistente, ya revocado o de otro tenant responde el MISMO 404; el id no se loguea.
+        await sessions.revoke(String(req.params.sessionId));
+        res.setHeader("Cache-Control", PREVIEW_CACHE_CONTROL);
+        res.status(204).end();
+      }),
     });
 }

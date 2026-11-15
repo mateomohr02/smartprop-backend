@@ -635,6 +635,49 @@ describe("modulo site-editor · borrador, publicacion, rollback y vista previa (
       ).toEqual(expiresBefore);
     });
 
+    it("DELETE /public/site/preview/:sessionId revoca la sesion (204): despues el GET da 404, y repetirlo da el mismo 404", async () => {
+      await saveDraft(a, "Sesion a revocar");
+      const session = await newSession();
+      const other = await newSession();
+      const first = await w.siteDelete(`${SESSION}/${session.sessionId}`);
+      expect(first.status, JSON.stringify(first.body)).toBe(204);
+      expect(first.headers["cache-control"]).toBe(PREVIEW_CACHE_CONTROL);
+      expect((await w.siteGet(`${SESSION}/${session.sessionId}`)).status).toBe(404);
+      // Idempotente: el estado final es el mismo y la respuesta es la del recurso inexistente.
+      const again = await w.siteDelete(`${SESSION}/${session.sessionId}`);
+      const missing = await w.siteDelete(`${SESSION}/${"x".repeat(43)}`);
+      expect(again.status).toBe(404);
+      expect(again.body).toEqual(missing.body);
+      // Solo se borro esa sesion: la otra del mismo tenant sigue viva, y no queda su hash.
+      expect((await w.siteGet(`${SESSION}/${other.sessionId}`)).status).toBe(200);
+      expect(
+        await w.q(`SELECT 1 FROM "SitePreviewSession" WHERE "sessionHash" = $1`, [
+          sha(session.sessionId),
+        ]),
+      ).toHaveLength(0);
+    });
+
+    it("DELETE con la sesion de otro tenant, formato invalido o sin firma: mismo 404 / 401, y la sesion ajena sigue viva", async () => {
+      const session = await newSession();
+      const missing = await w.siteDelete(`${SESSION}/${"x".repeat(43)}`);
+      const otherTenant = await w.siteDelete(`${SESSION}/${session.sessionId}`, { tenant: "b" });
+      const badFormat = await w.siteDelete(`${SESSION}/corto`);
+      for (const res of [otherTenant, badFormat]) {
+        expect(res.status).toBe(404);
+        expect(res.body).toEqual(missing.body);
+      }
+      expect(
+        (await w.siteDelete(`${SESSION}/${session.sessionId}`, { signWith: "none" })).status,
+      ).toBe(401);
+      expect((await w.siteDelete(`${SESSION}/${session.sessionId}`, { declare: b })).status).toBe(
+        401,
+      );
+      expect((await w.siteGet(`${SESSION}/${session.sessionId}`)).status).toBe(200);
+      expect(JSON.stringify(await w.q(`SELECT * FROM "AuditLog"`))).not.toContain(
+        session.sessionId,
+      );
+    });
+
     it("la sesion vence a los 900 s (en el instante exacto ya no existe): 404", async () => {
       const session = await newSession();
       w.h.clock.advance(PREVIEW_SESSION_TTL_SECONDS * 1000 - 1);

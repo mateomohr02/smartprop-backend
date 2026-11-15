@@ -640,7 +640,7 @@ describe("middlewares de L01 con Postgres real, rol app y RLS", () => {
       // (`GET /session` y `GET /users/lookup`, M5-05) + 31 del backoffice y del editor del sitio (M9-02: 16 de
       // inmobiliarias, 6 de errores y envios fallidos, 8 del editor y del canje de la vista previa, 1 de lectura de su
       // sesion).
-      expect(routes).toHaveLength(78);
+      expect(routes).toHaveLength(79);
       // Cada ruta de panel con :param tiene su recurso declarado.
       for (const route of routes.filter((r) => r.surface === "panel" && r.path.includes(":"))) {
         expect(route.resources.length).toBeGreaterThan(0);

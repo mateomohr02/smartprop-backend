@@ -16,7 +16,12 @@ import { CodedError, notFound } from "../../shared/http/errors.js";
 import type { SessionLocals } from "../../shared/http/locals.js";
 import { requireContext } from "../../shared/tenancy/index.js";
 import { auditAdmin } from "./admin.audit.js";
-import { parseOnboardingSteps, toChecklistRow, toOnboardingRunDto } from "./admin.mapper.js";
+import {
+  parseOnboardingSteps,
+  toChecklistRow,
+  toOnboardingRunDto,
+  withDerivedEmailItem,
+} from "./admin.mapper.js";
 
 export interface AdminOnboardingServiceDeps {
   clock: Clock;
@@ -33,17 +38,18 @@ export function createAdminOnboardingService({ clock }: AdminOnboardingServiceDe
   }
 
   async function checklist(tenantId: string): Promise<OnboardingChecklistDto> {
+    const tenant = await TenantModel.findOne({ where: { id: tenantId } });
+    if (!tenant) throw notFound();
     const rows = await OnboardingChecklistItemModel.findAll({ where: { tenantId } });
-    return buildChecklistDto(rows.map(toChecklistRow));
+    return buildChecklistDto(withDerivedEmailItem(rows.map(toChecklistRow), tenant));
   }
 
   return {
-    /** Corrida de `onboard` con el progreso por paso. 404 si el script todavia no corrio para el tenant. */
-    async run(tenantId: string): Promise<OnboardingRunDto> {
+    /** Corrida de `onboard` con el progreso por paso; `null` si el script todavia no corrio (200, no 404: el tenant existe). */
+    async run(tenantId: string): Promise<OnboardingRunDto | null> {
       await assertTenant(tenantId);
       const run = await OnboardingRunModel.findOne({ where: { tenantId } });
-      if (!run) throw notFound();
-      return toOnboardingRunDto(run);
+      return run ? toOnboardingRunDto(run) : null;
     },
 
     /**
@@ -92,6 +98,14 @@ export function createAdminOnboardingService({ clock }: AdminOnboardingServiceDe
       input: UpdateChecklistItem,
     ): Promise<OnboardingChecklistDto> {
       await assertTenant(tenantId);
+      if (item === "email_domain_verified" && input.status === "done") {
+        // Se deriva de `Tenant.emailDomainStatus`: se verifica el dominio (PUT email-domain-status), no se tilda a mano.
+        throw new CodedError(
+          "Este item se completa solo al verificar el dominio de email",
+          409,
+          "CONFLICT",
+        );
+      }
       const { transaction } = requireContext();
       const now = clock.now();
       const resolved = input.status !== "pending";
