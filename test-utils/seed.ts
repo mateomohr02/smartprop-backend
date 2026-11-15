@@ -317,8 +317,8 @@ async function seedTenant(
     [tenantId],
   );
   await client.query(
-    `INSERT INTO "Deployment" ("tenantId","version","branch","wave","status","finishedAt")
-     VALUES ($1,'abc1234','release',1,'succeeded', now())`,
+    `INSERT INTO "Deployment" ("tenantId","version","wave","status","finishedAt")
+     VALUES ($1,'abc1234',1,'succeeded', now())`,
     [tenantId],
   );
   await client.query(

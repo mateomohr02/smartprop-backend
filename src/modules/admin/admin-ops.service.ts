@@ -181,22 +181,24 @@ export function createAdminOpsService({ repository, clock }: AdminOpsServiceDeps
       id: string,
       input: RetryOutboxJob,
     ): Promise<OutboxRetryResultDto> {
-      const { transaction } = requireContext();
-      // Sin `payload` en la consulta: el superadmin no lee los datos del envio.
+      // Sin `payload` en la consulta: el superadmin no lee los datos del envio. Sin `FOR UPDATE`: la politica de UPDATE
+      // solo alcanza los `failed` (bloquear un pending o done no daria la fila); la guarda es el UPDATE condicional.
       const job = await OutboxJobModel.findOne({
         where: { id },
         attributes: ["id", "status", "attempts", "type"],
-        lock: transaction.LOCK.UPDATE,
-        transaction,
       });
       if (!job) throw notFound();
       const check = checkOutboxRetry(job.status);
       if (!check.ok) throw new CodedError("Solo se reintenta un envio fallido", 409, check.code);
       const now = clock.now();
-      await OutboxJobModel.update(
+      const [changed] = await OutboxJobModel.update(
         { status: check.next, attempts: 0, nextRunAt: now },
-        { where: { id } },
+        { where: { id, status: "failed" } },
       );
+      // Otro reintento (o el worker) lo movio entre la lectura y el UPDATE.
+      if (changed === 0) {
+        throw new CodedError("Solo se reintenta un envio fallido", 409, "INVALID_TRANSITION");
+      }
       await auditAdmin(actor, {
         action: ADMIN_AUDIT_ACTIONS.outboxRetry,
         entity: "OutboxJob",

@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { IsolationWorld } from "../../../test-utils/isolation-world.js";
 import { defaultSiteConfig } from "../../../src/db/seeds/data/default-site-config.js";
 import type { AdminCase, PublicCase } from "../engine/cases.js";
@@ -52,6 +53,26 @@ async function twoVersions(world: IsolationWorld): Promise<void> {
     `UPDATE "TenantSite" SET "publishedVersion" = 2, "draftConfig" = "publishedConfig" WHERE "tenantId" = $1`,
     [tenantId],
   );
+}
+
+/** Un error de A con el estado dado (como `migrator`; el trigger de B3 solo restringe al rol superadmin). */
+async function errorOfA(world: IsolationWorld, status: "open" | "resolved"): Promise<string> {
+  const { rows } = await world.migrator.query<{ id: string }>(
+    `INSERT INTO "ErrorLog" ("fingerprint","source","errorType","message","tenantId","status")
+     VALUES ($1,'api','IsoError','Fallo de aislamiento',$2,$3) RETURNING "id"`,
+    [`iso-fp-${randomUUID()}`, world.seed.a.id, status],
+  );
+  return rows[0]!.id;
+}
+
+/** Un envio fallido de A (sin payload sensible: la lista no lo devuelve). */
+async function failedJobOfA(world: IsolationWorld): Promise<string> {
+  const { rows } = await world.migrator.query<{ id: string }>(
+    `INSERT INTO "OutboxJob" ("tenantId","type","idempotencyKey","status","attempts","lastError")
+     VALUES ($1,'email',$2,'failed',3,'SMTP caido') RETURNING "id"`,
+    [world.seed.a.id, `iso-failed:${randomUUID()}`],
+  );
+  return rows[0]!.id;
 }
 
 const SITE_TABLES = ["TenantSite", "TenantSiteVersion", "OutboxJob"] as const;
@@ -146,6 +167,50 @@ export const ADMIN_CASES: Record<string, AdminCase> = {
     body: { status: "done" },
     mayChange: ["OnboardingChecklistItem"],
     expectMarkers: () => ["email_dkim"],
+  },
+  "GET /api/v1/admin/errors": {
+    kind: "admin",
+    params: async (world) => {
+      await errorOfA(world, "open");
+      return {};
+    },
+    query: { pageSize: "100" },
+    expectMarkers: () => ["IsoError"],
+  },
+  "GET /api/v1/admin/errors/:id": {
+    kind: "admin",
+    params: async (world) => ({ id: await errorOfA(world, "open") }),
+    expectMarkers: () => ["IsoError", "lastStatusChange"],
+  },
+  "POST /api/v1/admin/errors/:id/resolve": {
+    kind: "admin",
+    params: async (world) => ({ id: await errorOfA(world, "open") }),
+    body: { note: "Resuelto en la prueba de aislamiento" },
+    mayChange: ["ErrorLog"],
+    expectMarkers: () => ["resolved"],
+  },
+  "POST /api/v1/admin/errors/:id/reopen": {
+    kind: "admin",
+    params: async (world) => ({ id: await errorOfA(world, "resolved") }),
+    body: { note: "Reabierto en la prueba de aislamiento" },
+    mayChange: ["ErrorLog"],
+    expectMarkers: () => ["open"],
+  },
+  "GET /api/v1/admin/outbox": {
+    kind: "admin",
+    params: async (world) => {
+      await failedJobOfA(world);
+      return {};
+    },
+    query: { pageSize: "100" },
+    expectMarkers: () => ["SMTP caido"],
+  },
+  "POST /api/v1/admin/outbox/:id/retry": {
+    kind: "admin",
+    params: async (world) => ({ id: await failedJobOfA(world) }),
+    body: { note: "Reintento de la prueba de aislamiento" },
+    mayChange: ["OutboxJob"],
+    expectMarkers: () => ["pending"],
   },
   "GET /api/v1/admin/deployments": {
     kind: "admin",

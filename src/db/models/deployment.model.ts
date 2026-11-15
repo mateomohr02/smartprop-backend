@@ -1,4 +1,4 @@
-import type { DeploymentStatus, ReleaseBranch } from "@smartprop/shared";
+import type { DeploymentStatus } from "@smartprop/shared";
 import {
   type CreationOptional,
   DataTypes,
@@ -19,7 +19,6 @@ export class DeploymentModel extends Model<
   declare id: CreationOptional<string>;
   declare tenantId: string;
   declare version: string;
-  declare branch: ReleaseBranch;
   declare wave: number;
   declare status: DeploymentStatus;
   declare startedAt: CreationOptional<Date>;
@@ -35,7 +34,6 @@ export class DeploymentModel extends Model<
         id: { type: DataTypes.UUID, primaryKey: true, defaultValue: DataTypes.UUIDV4 },
         tenantId: { type: DataTypes.UUID, allowNull: false },
         version: { type: DataTypes.TEXT, allowNull: false },
-        branch: { type: DataTypes.TEXT, allowNull: false },
         wave: { type: DataTypes.INTEGER, allowNull: false },
         status: { type: DataTypes.TEXT, allowNull: false, defaultValue: "pending" },
         startedAt: DataTypes.DATE,

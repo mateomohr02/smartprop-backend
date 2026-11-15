@@ -2,7 +2,6 @@ import {
   CHECKLIST_ITEM_STATUSES,
   DEPLOYMENT_STATUSES,
   ONBOARDING_CHECKLIST_ITEMS,
-  RELEASE_BRANCHES,
 } from "@smartprop/shared";
 import { ROLE_EXPR, tenantIsolationCondition } from "../rls.js";
 import { type Migration, sqlList } from "../sql.js";
@@ -71,7 +70,7 @@ export const migration: Migration = {
         "id" uuid PRIMARY KEY DEFAULT gen_random_uuid(),
         "tenantId" uuid NOT NULL REFERENCES "Tenant" ("id"),
         "version" text NOT NULL,
-        "branch" text NOT NULL,
+        -- La rama NO se guarda: sale de la tanda (0 piloto = main; 1 resto = release).
         "wave" integer NOT NULL,
         "status" text NOT NULL DEFAULT 'pending',
         "startedAt" timestamptz NOT NULL DEFAULT now(),
@@ -84,10 +83,7 @@ export const migration: Migration = {
         CONSTRAINT "Deployment_tenantId_version_key" UNIQUE ("tenantId", "version"),
         CONSTRAINT "Deployment_version_check" CHECK ("version" ~ '^[0-9a-f]{7,40}$'),
         CONSTRAINT "Deployment_rolledBackTo_check" CHECK ("rolledBackTo" IS NULL OR "rolledBackTo" ~ '^[0-9a-f]{7,40}$'),
-        CONSTRAINT "Deployment_branch_check" CHECK ("branch" IN (${sqlList(RELEASE_BRANCHES)})),
         CONSTRAINT "Deployment_wave_check" CHECK ("wave" IN ${WAVES}),
-        -- La rama sale de la tanda: 0 (piloto) = main; 1 (resto) = release.
-        CONSTRAINT "Deployment_branch_wave_check" CHECK (("wave" = 0) = ("branch" = 'main')),
         CONSTRAINT "Deployment_status_check" CHECK ("status" IN (${sqlList(DEPLOYMENT_STATUSES)})),
         CONSTRAINT "Deployment_smoke_check" CHECK ("smoke" IS NULL OR jsonb_typeof("smoke") = 'object'),
         -- Un despliegue terminado tiene fecha de fin; uno en curso no.

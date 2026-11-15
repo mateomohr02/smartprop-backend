@@ -230,7 +230,7 @@ export function createAdminTenantService({ tenants, billing, clock }: AdminTenan
         ? {
             version: deployment.version,
             status: deployment.status,
-            branch: deployment.branch,
+            branch: releaseBranchForWave(deployment.wave),
             finishedAt: deployment.finishedAt ? deployment.finishedAt.toISOString() : null,
           }
         : null,

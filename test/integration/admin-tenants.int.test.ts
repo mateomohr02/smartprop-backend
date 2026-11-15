@@ -241,8 +241,8 @@ describe("modulo admin · backoffice de inmobiliarias (B1)", () => {
       });
       expect(warn.signals).toEqual(expect.arrayContaining(["open_errors", "failed_jobs"]));
       await w.q(
-        `INSERT INTO "Deployment" ("tenantId","version","branch","wave","status","finishedAt","startedAt")
-         VALUES ($1,'def5678','release',1,'failed', now(), now() + interval '1 hour')`,
+        `INSERT INTO "Deployment" ("tenantId","version","wave","status","finishedAt","startedAt")
+         VALUES ($1,'def5678',1,'failed', now(), now() + interval '1 hour')`,
         [a],
       );
       const critical = HealthEnvelope.parse((await get(`${TENANTS}/${a}/health`)).body).data;
@@ -707,8 +707,8 @@ describe("modulo admin · backoffice de inmobiliarias (B1)", () => {
   describe("despliegues (L10): solo lectura", () => {
     it("lista con filtros y contrato; ultimo despliegue por tenant (o null)", async () => {
       await w.q(
-        `INSERT INTO "Deployment" ("tenantId","version","branch","wave","status","finishedAt","startedAt","rolledBackTo")
-         VALUES ($1,'bbbbbbb','release',1,'rolled_back', now(), now() + interval '1 hour','abc1234')`,
+        `INSERT INTO "Deployment" ("tenantId","version","wave","status","finishedAt","startedAt","rolledBackTo")
+         VALUES ($1,'bbbbbbb',1,'rolled_back', now(), now() + interval '1 hour','abc1234')`,
         [a],
       );
       const all = DeploymentListResponseSchema.parse(

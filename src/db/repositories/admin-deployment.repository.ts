@@ -21,7 +21,10 @@ export interface DeploymentRow {
   rolledBackTo: string | null;
 }
 
-const COLUMNS = `d."id", d."tenantId", t."slug" AS "tenantSlug", d."version", d."branch", d."wave", d."status",
+/** La rama sale de la tanda (`releaseBranchForWave`): 0 = main, 1 = release. */
+const BRANCH_SQL = `(CASE WHEN d."wave" = 0 THEN 'main' ELSE 'release' END)`;
+
+const COLUMNS = `d."id", d."tenantId", t."slug" AS "tenantSlug", d."version", ${BRANCH_SQL} AS "branch", d."wave", d."status",
   d."startedAt", d."finishedAt", d."smoke", d."rolledBackTo"`;
 
 export function createAdminDeploymentRepository(sequelize: Sequelize) {
@@ -43,7 +46,7 @@ export function createAdminDeploymentRepository(sequelize: Sequelize) {
       };
       if (filter.version !== undefined) where.push(`d."version" = ${param(filter.version)}`);
       if (filter.status !== undefined) where.push(`d."status" = ${param(filter.status)}`);
-      if (filter.branch !== undefined) where.push(`d."branch" = ${param(filter.branch)}`);
+      if (filter.branch !== undefined) where.push(`${BRANCH_SQL} = ${param(filter.branch)}`);
       if (filter.tenantId !== undefined) where.push(`d."tenantId" = ${param(filter.tenantId)}`);
       const clause = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
       const from = `FROM "Deployment" d JOIN "Tenant" t ON t."id" = d."tenantId"`;
