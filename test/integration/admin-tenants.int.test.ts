@@ -8,6 +8,7 @@ import {
   ONBOARDING_CHECKLIST_ITEMS,
   ONBOARDING_STEPS,
   OnboardingChecklistResponseSchema,
+  OnboardingRunNullableResponseSchema,
   OnboardingRunResponseSchema,
   SMOKE_PROFILES,
   TenantHealthDtoSchema,
@@ -15,6 +16,7 @@ import {
   buildSmokeResult,
   initialOnboardingSteps,
 } from "@smartprop/shared";
+import { randomUUID } from "node:crypto";
 import request from "supertest";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { startAdminWorld, type AdminWorld } from "../../test-utils/admin-world.js";
@@ -654,6 +656,51 @@ describe("modulo admin · backoffice de inmobiliarias (B1)", () => {
       expect(await auditOf("admin.onboarding.checklist_update")).toHaveLength(3);
     });
 
+    it("email_domain_verified se deriva del estado del dominio de email: no se tilda a mano y sigue al tenant", async () => {
+      const emailItem = async (id: string) =>
+        OnboardingChecklistResponseSchema.parse(
+          (await get(`${TENANTS}/${id}/checklist`)).body,
+        ).data.items.find((i) => i.item === "email_domain_verified")!;
+      await w.q(
+        `UPDATE "Tenant" SET "emailFromAddress" = 'contacto@inmo-b.example.com', "emailDomainStatus" = 'unverified' WHERE "id" = $1`,
+        [b],
+      );
+      expect(await emailItem(b)).toMatchObject({ status: "pending", completedAt: null });
+      // Tildarlo a mano no vale (409); "no aplica" con nota si, mientras el dominio no este verificado.
+      expect(
+        (await send("put", `${TENANTS}/${b}/checklist/email_domain_verified`, { status: "done" }))
+          .status,
+      ).toBe(409);
+      expect(await emailItem(b)).toMatchObject({ status: "pending" });
+      const na = await send("put", `${TENANTS}/${b}/checklist/email_domain_verified`, {
+        status: "not_applicable",
+        note: "El cliente usa el correo de Smart Business",
+      });
+      expect(na.status).toBe(200);
+      expect(await emailItem(b)).toMatchObject({ status: "not_applicable" });
+      await send("put", `${TENANTS}/${b}/checklist/email_domain_verified`, { status: "pending" });
+      // Al verificar el dominio el item pasa a hecho solo, en la checklist y en el detalle.
+      expect(
+        (await send("put", `${TENANTS}/${b}/email-domain-status`, { status: "verified" })).status,
+      ).toBe(200);
+      expect(await emailItem(b)).toMatchObject({ status: "done", completedBy: null });
+      const detail = AdminTenantDetailResponseSchema.parse(
+        (await get(`${TENANTS}/${b}`)).body,
+      ).data;
+      const listChecklist = OnboardingChecklistResponseSchema.parse(
+        (await get(`${TENANTS}/${b}/checklist`)).body,
+      ).data;
+      expect(detail.onboarding?.checklistDone).toBe(listChecklist.done);
+      // Si deja de estar verificado, vuelve a pendiente aunque en la base hubiera quedado "done".
+      await w.q(
+        `INSERT INTO "OnboardingChecklistItem" ("tenantId","item","status","completedAt") VALUES ($1,'email_domain_verified','done', now())
+         ON CONFLICT ("tenantId","item") DO UPDATE SET "status" = 'done'`,
+        [b],
+      );
+      await send("put", `${TENANTS}/${b}/email-domain-status`, { status: "unverified" });
+      expect(await emailItem(b)).toMatchObject({ status: "pending", completedAt: null });
+    });
+
     it("muestra la corrida y deja los pasos fallidos listos para reintentar (FUN-12, parte API)", async () => {
       const failedAt = "2026-11-11T11:00:00.000Z";
       const steps = initialOnboardingSteps();
@@ -717,9 +764,13 @@ describe("modulo admin · backoffice de inmobiliarias (B1)", () => {
       expect(await auditOf("admin.onboarding.retry")).toHaveLength(2);
     });
 
-    it("una corrida terminada no se reintenta (409) y un tenant sin corrida responde 404", async () => {
+    it("una corrida terminada no se reintenta (409); un tenant sin corrida responde 200 con data null y uno inexistente 404", async () => {
       await w.q(`DELETE FROM "OnboardingRun" WHERE "tenantId" = $1`, [b]);
-      expect((await get(`${TENANTS}/${b}/onboarding`)).status).toBe(404);
+      const none = await get(`${TENANTS}/${b}/onboarding`);
+      expect(none.status).toBe(200);
+      expect(OnboardingRunNullableResponseSchema.parse(none.body).data).toBeNull();
+      expect((await get(`${TENANTS}/${randomUUID()}/onboarding`)).status).toBe(404);
+      expect((await send("post", `${TENANTS}/${b}/onboarding/retry`, {})).status).toBe(404);
       const id = await createTenant();
       await completeOnboarding(id);
       expect((await send("post", `${TENANTS}/${id}/onboarding/retry`, {})).status).toBe(409);

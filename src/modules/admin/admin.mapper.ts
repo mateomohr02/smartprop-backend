@@ -69,6 +69,43 @@ export interface ChecklistRowLike {
   completedBy: string | null;
 }
 
+/**
+ * `email_domain_verified` NO se marca a mano cuando el dominio ya esta verificado: se DERIVA de `Tenant.emailDomainStatus`
+ * (una sola fuente de verdad). `verified` -> `done` (fecha: la ultima actualizacion del tenant, sin quien); `unverified` ->
+ * lo guardado, salvo `done` (que ya no vale: el dominio dejo de estar verificado) que vuelve a `pending`. `not_applicable`
+ * con su nota se respeta mientras el dominio no este verificado (la activacion lo admite).
+ */
+export function withDerivedEmailItem(
+  rows: readonly ChecklistRowLike[],
+  tenant: { emailDomainStatus: string; updatedAt: Date },
+): ChecklistRowLike[] {
+  const others = rows.filter((row) => row.item !== "email_domain_verified");
+  const stored = rows.find((row) => row.item === "email_domain_verified");
+  if (tenant.emailDomainStatus === "verified") {
+    return [
+      ...others,
+      {
+        item: "email_domain_verified",
+        status: "done",
+        note: null,
+        completedAt: tenant.updatedAt.toISOString(),
+        completedBy: null,
+      },
+    ];
+  }
+  if (stored && stored.status === "not_applicable") return [...others, stored];
+  return [
+    ...others,
+    {
+      item: "email_domain_verified",
+      status: "pending",
+      note: null,
+      completedAt: null,
+      completedBy: null,
+    },
+  ];
+}
+
 export function toChecklistRow(row: OnboardingChecklistItemModel): ChecklistRowLike {
   return {
     item: row.item,

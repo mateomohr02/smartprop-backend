@@ -343,3 +343,15 @@ ADMIN_PUBLIC_CASES["GET /api/v1/public/site/preview/:sessionId"] = {
   expectOwnMarkers: () => ["Marca de sesion A"],
   forbidMarkers: () => ["Marca de sesion B", SESSION_B],
 };
+
+/**
+ * `DELETE /public/site/preview/:sessionId` ("Salir" de la vista previa): con la firma de A, la sesion de B responde el MISMO
+ * 404 que un id inexistente y NO se borra (el motor compara la foto de B); la sesion propia se revoca (204). SEC-02 como el GET.
+ */
+ADMIN_PUBLIC_CASES["DELETE /api/v1/public/site/preview/:sessionId"] = {
+  kind: "public",
+  prepare: seedPreviewSessions,
+  params: () => ({ sessionId: { own: SESSION_A, foreign: SESSION_B } }),
+  ownStatus: [204],
+  forbidMarkers: () => ["Marca de sesion B", SESSION_B],
+};

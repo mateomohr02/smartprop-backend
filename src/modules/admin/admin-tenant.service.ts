@@ -52,7 +52,12 @@ import type { SessionLocals } from "../../shared/http/locals.js";
 import { requireContext } from "../../shared/tenancy/index.js";
 import { enqueueSiteRevalidation } from "../site-editor/site-editor.revalidation.js";
 import { auditAdmin } from "./admin.audit.js";
-import { parseOnboardingSteps, parseSmoke, toChecklistRow } from "./admin.mapper.js";
+import {
+  parseOnboardingSteps,
+  parseSmoke,
+  toChecklistRow,
+  withDerivedEmailItem,
+} from "./admin.mapper.js";
 
 export interface AdminTenantServiceDeps {
   sequelize: Sequelize;
@@ -141,9 +146,9 @@ export function createAdminTenantService({
     }
   }
 
-  async function checklistRows(tenantId: string) {
-    const rows = await OnboardingChecklistItemModel.findAll({ where: { tenantId } });
-    return rows.map(toChecklistRow);
+  async function checklistRows(tenant: TenantModel) {
+    const rows = await OnboardingChecklistItemModel.findAll({ where: { tenantId: tenant.id } });
+    return withDerivedEmailItem(rows.map(toChecklistRow), tenant);
   }
 
   async function health(tenant: TenantModel): Promise<TenantHealthDto> {
@@ -196,7 +201,7 @@ export function createAdminTenantService({
       ],
     });
     const run = await OnboardingRunModel.findOne({ where: { tenantId: id } });
-    const checklist = buildChecklistDto(await checklistRows(id));
+    const checklist = buildChecklistDto(await checklistRows(tenant));
     const subscription = await billing.findSubscription(id);
     const wave = waveOf(tenant.wave);
     const draft = site?.draftConfig ?? null;
@@ -463,7 +468,7 @@ export function createAdminTenantService({
         activation = checkTenantActivation({
           domain: tenant.domain,
           onboardingSteps: run ? parseOnboardingSteps(run.steps) : initialOnboardingSteps(),
-          checklist: await checklistRows(id),
+          checklist: await checklistRows(tenant),
           emailDomainStatus: tenant.emailDomainStatus,
           smoke: run ? parseSmoke(run.smoke) : null,
         });

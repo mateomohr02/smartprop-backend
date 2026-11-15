@@ -68,6 +68,19 @@ export function createPreviewSessions({
       return { sessionId, expiresAt };
     },
 
+    /**
+     * Revoca la sesion ("Salir" de la vista previa): la borra. Inexistente, ya revocada, vencida-y-barrida y de otro tenant
+     * dan el MISMO 404 (el tenant sale de la firma; el `where` lo incluye). Repetirlo deja el mismo estado.
+     */
+    async revoke(sessionId: string): Promise<void> {
+      const tenantId = requireTenantId();
+      if (!PreviewSessionIdSchema.safeParse(sessionId).success) throw notFound();
+      const deleted = await SitePreviewSessionModel.destroy({
+        where: { tenantId, sessionHash: hashPreviewSessionId(sessionId) },
+      });
+      if (deleted === 0) throw notFound();
+    },
+
     /** El borrador de la sesion, o 404 identico si no existe, venció o es de otro tenant. */
     async read(sessionId: string): Promise<PublicSitePreviewDto> {
       const tenantId = requireTenantId();

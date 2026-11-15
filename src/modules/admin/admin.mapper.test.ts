@@ -1,6 +1,12 @@
 import { DeploymentDtoSchema, ONBOARDING_STEPS } from "@smartprop/shared";
 import { describe, expect, it } from "vitest";
-import { parseOnboardingSteps, parseSmoke, toDeploymentDto } from "./admin.mapper.js";
+import {
+  parseOnboardingSteps,
+  parseSmoke,
+  toDeploymentDto,
+  withDerivedEmailItem,
+  type ChecklistRowLike,
+} from "./admin.mapper.js";
 
 describe("mapeos del backoffice", () => {
   it("pasos de onboarding corruptos o fuera de orden se muestran como sin avanzar (no rompen la lista)", () => {
@@ -39,6 +45,55 @@ describe("mapeos del backoffice", () => {
     expect(DeploymentDtoSchema.parse(dto)).toMatchObject({
       smoke: null,
       finishedAt: "2026-11-11T12:05:00.000Z",
+    });
+  });
+
+  describe("withDerivedEmailItem", () => {
+    const updatedAt = new Date("2026-11-11T12:00:00Z");
+    const row = (
+      item: ChecklistRowLike["item"],
+      status: ChecklistRowLike["status"],
+    ): ChecklistRowLike => ({
+      item,
+      status,
+      note: status === "not_applicable" ? "no aplica aca" : null,
+      completedAt: status === "pending" ? null : "2026-11-01T00:00:00.000Z",
+      completedBy: status === "pending" ? null : "b1b1b1b1-b1b1-4b1b-8b1b-b1b1b1b1b1b1",
+    });
+    const email = (rows: ChecklistRowLike[]) =>
+      rows.find((r) => r.item === "email_domain_verified");
+
+    it("verificado -> done con la fecha del tenant, sin quien, aunque lo guardado diga otra cosa; no toca los otros items", () => {
+      const out = withDerivedEmailItem(
+        [row("dns_access", "done"), row("email_domain_verified", "pending")],
+        { emailDomainStatus: "verified", updatedAt },
+      );
+      expect(email(out)).toEqual({
+        item: "email_domain_verified",
+        status: "done",
+        note: null,
+        completedAt: "2026-11-11T12:00:00.000Z",
+        completedBy: null,
+      });
+      expect(out.filter((r) => r.item === "dns_access")).toHaveLength(1);
+      expect(out.filter((r) => r.item === "email_domain_verified")).toHaveLength(1);
+    });
+
+    it("sin verificar -> pending (aunque estuviera done guardado o no hubiera fila); no aplica se respeta", () => {
+      const tenant = { emailDomainStatus: "unverified", updatedAt };
+      expect(
+        email(withDerivedEmailItem([row("email_domain_verified", "done")], tenant))?.status,
+      ).toBe("pending");
+      expect(email(withDerivedEmailItem([], tenant))).toMatchObject({
+        status: "pending",
+        completedAt: null,
+      });
+      expect(
+        email(withDerivedEmailItem([row("email_domain_verified", "not_applicable")], tenant)),
+      ).toMatchObject({
+        status: "not_applicable",
+        note: "no aplica aca",
+      });
     });
   });
 });
