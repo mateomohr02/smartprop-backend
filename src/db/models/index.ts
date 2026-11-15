@@ -25,6 +25,9 @@ import { OutboxJobModel } from "./outbox-job.model.js";
 import { PasswordResetTokenModel } from "./password-reset-token.model.js";
 import { PaymentModel } from "./payment.model.js";
 import { PlanModel } from "./plan.model.js";
+import { PostListingModel } from "./post-listing.model.js";
+import { PostModel } from "./post.model.js";
+import { PostTranslationModel } from "./post-translation.model.js";
 import { PropertyAmenityModel } from "./property-amenity.model.js";
 import { PropertyMediaModel } from "./property-media.model.js";
 import { PropertyModel } from "./property.model.js";
@@ -68,6 +71,9 @@ export {
   PasswordResetTokenModel,
   PaymentModel,
   PlanModel,
+  PostListingModel,
+  PostModel,
+  PostTranslationModel,
   PropertyAmenityModel,
   PropertyMediaModel,
   PropertyModel,
@@ -127,6 +133,10 @@ export function initModels(sequelize: Sequelize) {
     SubscriptionModel,
     TenantFeatureModel,
     PaymentModel,
+    // Blog (M7-02): notas, traducciones y menciones; modelos de tenant con guard y RLS.
+    PostModel,
+    PostTranslationModel,
+    PostListingModel,
     // Sal diaria del visitante (global, sin RLS): ver tenant-models.ts.
     DailySaltModel,
     // Catalogos globales (D9): sin tenantId, con RLS propia (ver tenant-models.ts y la migracion 013).

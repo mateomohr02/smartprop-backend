@@ -96,6 +96,11 @@ export const MODEL_REGISTRY = {
   // Catalogo de planes (M8-02, migracion 026): global SIN RLS, solo lectura para `app`. Excepcion justificada del catalogo
   // de aislamiento (ver catalog.iso.test): sin tenantId ni datos personales; precios y features del catalogo comercial.
   Plan: { scope: "global", appPrivileges: ["SELECT"] },
+  // Blog (M7-02, migracion 024). Sin acceso de superadmin ni de system: D20 no les da contenido del blog. Sin DELETE de
+  // notas ni traducciones (se archivan); la lista de menciones se reemplaza borrando e insertando (sin UPDATE).
+  Post: { scope: "tenant-column", appPrivileges: ["SELECT", "INSERT", "UPDATE"] },
+  PostTranslation: { scope: "tenant-column", appPrivileges: ["SELECT", "INSERT", "UPDATE"] },
+  PostListing: { scope: "tenant-column", appPrivileges: ["SELECT", "INSERT", "DELETE"] },
   // Sal diaria del hash del visitante (M6-02, migracion 021): global SIN RLS ni tenantId, solo la sal aleatoria
   // de cada dia (sin datos personales). Excepcion justificada del catalogo de aislamiento (ver catalog.iso.test).
   DailySalt: { scope: "global", appPrivileges: ["SELECT", "INSERT", "DELETE"] },

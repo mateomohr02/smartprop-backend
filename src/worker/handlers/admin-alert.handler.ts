@@ -20,7 +20,8 @@ import { buildAdminAlertEmail, type AdminAlertEmailInput } from "./email-content
  * Los avisos viajan como `admin_alert`; se distinguen por la forma del payload y deben coincidir con el tenant del job
  * (el tenant sale de la columna `tenantId`, nunca del payload):
  * - alta de un barrio (M2-04):    `{ neighborhoodId, event: "neighborhood.pending_review" }`, job del tenant creador.
- * - revalidacion agotada (M3-05):  `{ propertyId, event: "revalidation.failed" }`, job del tenant del inmueble.
+ * - revalidacion agotada (M3-05):  `{ propertyId, event: "revalidation.failed" }`, job del tenant del inmueble; para una
+ *   nota del blog (M7-02): `{ postId, event: "revalidation.failed" }`.
  * - email agotado (M5-03):         `{ leadId, template, event: "email.delivery_failed" }`, job del tenant del lead.
  * - 2FA bloqueado (M1-10, D21.1):  `{ template: "superadmin_2fa_locked", userId, kind }`, job global (`tenantId` NULO).
  * Cualquier otra forma, una clave que sugiera datos personales o un tenant que no corresponde se rechaza: el job falla
@@ -34,11 +35,14 @@ const NeighborhoodPendingAlert = z.strictObject({
   event: z.literal("neighborhood.pending_review"),
 });
 
-/** M3-05 (L08): la revalidacion del sitio agoto sus reintentos. Job del tenant del inmueble; solo su id. */
-const RevalidationFailedAlert = z.strictObject({
-  propertyId: z.uuid(),
-  event: z.literal("revalidation.failed"),
-});
+/**
+ * M3-05 (L08): la revalidacion del sitio agoto sus reintentos. Job del tenant del inmueble (`propertyId`) o, desde M7-02, de
+ * la nota del blog (`postId`); solo su id.
+ */
+const RevalidationFailedAlert = z.union([
+  z.strictObject({ propertyId: z.uuid(), event: z.literal("revalidation.failed") }),
+  z.strictObject({ postId: z.uuid(), event: z.literal("revalidation.failed") }),
+]);
 
 /** M5-03 (L03): un email de lead agoto sus reintentos. Job del tenant del lead; solo ids y la etiqueta de plantilla. */
 const EmailDeliveryFailedAlert = z.strictObject({
@@ -104,7 +108,13 @@ export function describeAdminAlert(
         "revalidation.failed exige un job de tenant (tenantId no nulo)",
       );
     }
-    return { alert: "revalidation.failed", ids: { propertyId: revalidation.data.propertyId } };
+    return {
+      alert: "revalidation.failed",
+      ids:
+        "postId" in revalidation.data
+          ? { postId: revalidation.data.postId }
+          : { propertyId: revalidation.data.propertyId },
+    };
   }
   const emailFailed = EmailDeliveryFailedAlert.safeParse(payload);
   if (emailFailed.success) {

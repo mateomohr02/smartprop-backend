@@ -1,4 +1,8 @@
-import { buildRevalidationTags } from "@smartprop/shared";
+import {
+  PostRevalidatePayloadSchema,
+  buildRevalidationTags,
+  postRevalidateTags,
+} from "@smartprop/shared";
 import { Op, type Sequelize } from "sequelize";
 import { z } from "zod";
 import { ListingModel } from "../../db/models/listing.model.js";
@@ -34,6 +38,31 @@ const RevalidatePayload = z.strictObject({
   event: z.string(),
 });
 
+/**
+ * M7-02: el mismo tipo de job `revalidate` tambien lo encola el blog, con `{ postId, event }` (solo ids y la etiqueta del
+ * evento, estricto). Los distingue la clave `postId`: un payload con `propertyId` y `postId` juntos no es ninguno de los dos.
+ * Tags de una nota (`postRevalidateTags`): `tenant:<id>:posts`, `tenant:<id>:sitemap` y `post:<id>`. El detalle de una nota
+ * lleva ademas `tenant:<id>:listings`, que ya invalida cada cambio de una publicacion.
+ */
+type RevalidateTarget =
+  | { kind: "property"; propertyId: string; listingId: string | undefined }
+  | { kind: "post"; postId: string; payload: z.infer<typeof PostRevalidatePayloadSchema> };
+
+function parseTarget(payload: Readonly<Record<string, unknown>>): RevalidateTarget {
+  if ("postId" in payload) {
+    const post = PostRevalidatePayloadSchema.safeParse(payload);
+    if (!post.success) throw new RevalidateJobError("payload de revalidate invalido");
+    return { kind: "post", postId: post.data.postId, payload: post.data };
+  }
+  const property = RevalidatePayload.safeParse(payload);
+  if (!property.success) throw new RevalidateJobError("payload de revalidate invalido");
+  return {
+    kind: "property",
+    propertyId: property.data.propertyId,
+    listingId: property.data.listingId,
+  };
+}
+
 export interface RevalidateLogger {
   info(obj: Record<string, unknown>, msg: string): void;
   warn(obj: Record<string, unknown>, msg: string): void;
@@ -64,14 +93,23 @@ export { buildRevalidationTags };
 export function createRevalidateHandler(deps: RevalidateHandlerDeps): JobHandler {
   const { sequelize, revalidator, cipher, logger } = deps;
 
-  async function raiseAlert(job: JobContext, tenantId: string, propertyId: string): Promise<void> {
+  async function raiseAlert(
+    job: JobContext,
+    tenantId: string,
+    target: RevalidateTarget,
+  ): Promise<void> {
     try {
       await withTenantContext(sequelize, tenantId, () =>
         enqueue(
           {
             type: "admin_alert",
             idempotencyKey: `revalidation-failed:${job.id}`,
-            payload: { propertyId, event: "revalidation.failed" },
+            payload: {
+              ...(target.kind === "post"
+                ? { postId: target.postId }
+                : { propertyId: target.propertyId }),
+              event: "revalidation.failed",
+            },
           },
           job.clock,
         ),
@@ -85,9 +123,7 @@ export function createRevalidateHandler(deps: RevalidateHandlerDeps): JobHandler
   return async (job) => {
     const tenantId = job.tenantId;
     if (tenantId === null) throw new RevalidateJobError("revalidate exige un job de tenant");
-    const parsed = RevalidatePayload.safeParse(job.payload);
-    if (!parsed.success) throw new RevalidateJobError("payload de revalidate invalido");
-    const { propertyId, listingId } = parsed.data;
+    const target = parseTarget(job.payload);
     const startedAt = job.clock.now();
 
     const { domain, secretEnc, listingIds } = await withTenantContext(
@@ -99,11 +135,15 @@ export function createRevalidateHandler(deps: RevalidateHandlerDeps): JobHandler
           attributes: ["id", "domain", "revalidateSecretEnc"],
           transaction,
         });
-        const listings = await ListingModel.findAll({
-          where: { tenantId, propertyId },
-          attributes: ["id"],
-          transaction,
-        });
+        // Una nota no necesita leer publicaciones: sus tags salen solo de su id.
+        const listings =
+          target.kind === "property"
+            ? await ListingModel.findAll({
+                where: { tenantId, propertyId: target.propertyId },
+                attributes: ["id"],
+                transaction,
+              })
+            : [];
         return {
           domain: tenant?.domain ?? null,
           secretEnc: tenant?.revalidateSecretEnc ?? null,
@@ -125,12 +165,18 @@ export function createRevalidateHandler(deps: RevalidateHandlerDeps): JobHandler
       await revalidator.revalidate({
         host: domain,
         secret,
-        tags: buildRevalidationTags(tenantId, listingId ? [...listingIds, listingId] : listingIds),
+        tags:
+          target.kind === "post"
+            ? postRevalidateTags(tenantId, target.payload)
+            : buildRevalidationTags(
+                tenantId,
+                target.listingId ? [...listingIds, target.listingId] : listingIds,
+              ),
         idempotencyKey: job.idempotencyKey,
         signal: job.signal,
       });
     } catch (error) {
-      if (job.attempt >= deps.maxAttempts) await raiseAlert(job, tenantId, propertyId);
+      if (job.attempt >= deps.maxAttempts) await raiseAlert(job, tenantId, target);
       throw error;
     }
 
@@ -145,7 +191,9 @@ export function createRevalidateHandler(deps: RevalidateHandlerDeps): JobHandler
             id: { [Op.ne]: job.id },
             // Encolados antes de empezar (su `nextRunAt` sale del reloj al encolar) y ya vencidos.
             nextRunAt: { [Op.lt]: startedAt },
-            "payload.propertyId": propertyId,
+            ...(target.kind === "post"
+              ? { "payload.postId": target.postId }
+              : { "payload.propertyId": target.propertyId }),
           },
           transaction,
         },

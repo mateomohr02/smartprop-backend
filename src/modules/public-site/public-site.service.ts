@@ -6,6 +6,7 @@ import {
   SitemapDtoSchema,
   TenantSiteSchema,
   effectiveLocales,
+  hasFeature,
   publicTranslations,
   resolvePublicListingAccess,
   toPublicSiteDto,
@@ -31,9 +32,11 @@ import type {
   PublicListingFilter,
   PublicListingRepository,
 } from "../../db/repositories/public-listing.repository.js";
+import type { PublicPostRepository } from "../../db/repositories/public-post.repository.js";
 import type { TenantSiteRepository } from "../../db/repositories/tenant-site.repository.js";
 import { notFound } from "../../shared/http/errors.js";
 import { requireContext, requireTenantId } from "../../shared/tenancy/index.js";
+import { buildSitemapPosts } from "../blog/blog.public.service.js";
 import { assignPublicLocalitySlugs } from "./locality-slugs.js";
 import { toCardDto, toDetailDto, toMapPointDto, type MapperContext } from "./public-site.mapper.js";
 import type { SiteFeatureSource } from "./public-site.config.js";
@@ -44,6 +47,8 @@ export interface PublicSiteServiceDeps {
   features: SiteFeatureSource;
   /** Secreto de la grilla de la ubicacion aproximada (`PUBLIC_LOCATION_SECRET`). */
   locationKey: Buffer | string;
+  /** Notas del blog para el sitemap (M7-02). Sin esto el sitemap no lleva `posts`. */
+  posts?: PublicPostRepository;
 }
 
 /**
@@ -405,11 +410,17 @@ export function createPublicSiteService(deps: PublicSiteServiceDeps) {
               },
             ];
       });
+      // Notas del blog (M7-02): solo con la feature `blog` activa (D1.2); sin ella la clave no se manda.
+      const posts =
+        deps.posts && hasFeature(site.features, "blog")
+          ? await buildSitemapPosts(await deps.posts.sitemapRows(), site.locales)
+          : undefined;
       return checked("sitemap", () =>
         SitemapDtoSchema.parse({
           locales: site.locales,
           siteUpdatedAt: site.publishedAt.toISOString(),
           listings: entries,
+          ...(posts ? { posts } : {}),
         }),
       );
     },

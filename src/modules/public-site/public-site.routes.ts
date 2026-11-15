@@ -11,6 +11,7 @@ import {
 import type { Response } from "express";
 import type { Sequelize } from "sequelize";
 import { createPublicListingRepository } from "../../db/repositories/public-listing.repository.js";
+import { createPublicPostRepository } from "../../db/repositories/public-post.repository.js";
 import { createTenantSiteRepository } from "../../db/repositories/tenant-site.repository.js";
 import { CodedError, notFound } from "../../shared/http/errors.js";
 import type { RouteRegistry, RouteRateLimit } from "../../shared/http/route-registry.js";
@@ -74,6 +75,7 @@ export function registerPublicSiteRoutes(
     listings: createPublicListingRepository(deps.sequelize),
     features: deps.features ?? denyAllSiteFeatures,
     locationKey: deps.locationKey,
+    posts: createPublicPostRepository(deps.sequelize),
   });
   const rateLimit: RouteRateLimit = {
     scope: PUBLIC_SITE_IP_SCOPE,

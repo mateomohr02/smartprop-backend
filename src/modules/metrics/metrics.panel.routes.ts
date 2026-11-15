@@ -50,7 +50,7 @@ const MINUTE_MS = 60_000;
  * zona horaria del tenant y el reloj inyectado (el dia de "hoy" depende de la zona). Mandar `preset` y `from`/`to` a la
  * vez es un 422: no hay un rango "ganador" implicito.
  */
-function rangeQuery(schema: z.ZodType, clock: Clock): RequestHandler {
+export function rangeQuery(schema: z.ZodType, clock: Clock): RequestHandler {
   return catchAsync(async (req, res, next) => {
     const raw: Record<string, unknown> = { ...req.query };
     if (raw.preset !== undefined) {
