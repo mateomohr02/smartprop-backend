@@ -26,7 +26,7 @@ const GLOBAL_TABLES: Record<string, string> = {
   Amenity: "catalogo global (filtros coherentes); lo administra el superadmin",
   RoomType: "catalogo global (filtros coherentes); lo administra el superadmin",
   CommercialInquiry:
-    "consultas comerciales dirigidas a SmartProp desde smartbusiness.ar (M10-02): NO son datos de ningun tenant (sin tenantId) y llevan datos personales (anonimizados a los 90 dias); RLS por ROL (042): solo `system` inserta, lee y anonimiza y solo el superadmin gestiona; un tenant lee 0 filas",
+    "consultas comerciales dirigidas a SmartProp desde smartbusiness.ar (M10-02): NO son datos de ningun tenant (sin tenantId) y llevan datos personales (anonimizados a los 90 dias); RLS por ROL (050): solo `system` inserta, lee y anonimiza y solo el superadmin gestiona; un tenant lee 0 filas",
 };
 const READ_ALL_TABLES = Object.keys(GLOBAL_TABLES).filter(
   (table) => table !== "Neighborhood" && table !== "CommercialInquiry",

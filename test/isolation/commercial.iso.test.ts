@@ -8,7 +8,7 @@ import { seedInquiry } from "./cases/commercial-cases.js";
 import { readProductionSources } from "./engine/source-scan.js";
 
 /**
- * CONTACTO COMERCIAL (M10-02), aislamiento de la tabla GLOBAL `CommercialInquiry`: sin tenant, con RLS por ROL (migracion 042;
+ * CONTACTO COMERCIAL (M10-02), aislamiento de la tabla GLOBAL `CommercialInquiry`: sin tenant, con RLS por ROL (migracion 050;
  * excepcion registrada en `catalog.iso.test.ts`): un contexto de tenant lee 0 filas. Defensa en profundidad que se prueba aca:
  * RLS por rol, privilegios minimos del rol `app`, trigger por `app.role` (quien escribe que) y que NINGUN codigo de tenant la use.
  * Las rutas generadas (`routes.iso.test.ts`) y el cron (`jobs.iso.test.ts`) las cubren `commercial-cases.ts` y `job-cases.ts`.
@@ -20,10 +20,10 @@ afterAll(async () => {
 });
 
 describe("CommercialInquiry · registro y privilegios", () => {
-  it("esta registrada como tabla global sin tenantId ni RLS (excepcion justificada) y sin permisos de DELETE ni TRUNCATE", async () => {
+  it("esta registrada como tabla global sin tenantId y con RLS por rol (excepcion justificada) y sin permisos de DELETE ni TRUNCATE", async () => {
     const entry = (MODEL_REGISTRY as Record<string, ModelRegistration>).CommercialInquiry;
     expect(entry?.scope).toBe("global");
-    // RLS por ROL (migracion 042): excepcion registrada en el catalogo como tabla global con RLS (`catalog.iso.test.ts`).
+    // RLS por ROL (migracion 050): excepcion registrada en el catalogo como tabla global con RLS (`catalog.iso.test.ts`).
     expect(entry?.globalRls).toBe("commercial");
     const { rows: columns } = await world.migrator.query<{ column_name: string }>(
       `SELECT column_name FROM information_schema.columns WHERE table_name = 'CommercialInquiry'`,

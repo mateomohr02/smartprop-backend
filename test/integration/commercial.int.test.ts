@@ -246,8 +246,9 @@ describe("modulo commercial (M10-02)", () => {
       expect(limited.status).toBe(429);
       expect((limited.body as { code?: string }).code).toBe("RATE_LIMITED");
       expect(limited.headers["retry-after"]).toBeDefined();
-      // El tope global cuenta tambien a un bot (va antes del honeypot) y no se evade con otra IP.
-      expect((await send(6, { website: "x" })).status).toBe(429);
+      // El tope va al FINAL de la cadena: un bot (honeypot) sigue recibiendo el 200 simulado y un payload invalido el 422.
+      expect((await send(6, { website: "x" })).status).toBe(200);
+      expect((await send(6, { message: "x" })).status).toBe(422);
       expect(await capped.q(`SELECT 1 FROM "CommercialInquiry"`)).toHaveLength(4);
       // Otra hora: vuelven a entrar hasta el tope del dia.
       capped.h.clock.advance(2 * 3_600_000);
@@ -260,6 +261,24 @@ describe("modulo commercial (M10-02)", () => {
       // Pasado el dia, se reinicia.
       capped.h.clock.advance(26 * 3_600_000);
       expect((await send(10)).status).toBe(201);
+    });
+
+    it("honeypot lleno, Turnstile invalido y payload invalido NO consumen el tope global; las consultas validas si", async () => {
+      // Mucho mas trafico basura que el tope (4 por hora), cada uno con otra IP y otro email.
+      for (let n = 1; n <= 12; n += 1) {
+        expect((await send(n, { website: "https://spam.example" })).status, "honeypot").toBe(200);
+        expect(
+          (await send(n, { turnstileToken: FAKE_TURNSTILE_TOKENS.invalid })).status,
+          "turnstile",
+        ).toBe(200);
+        expect((await send(n, { email: "no-es-un-email" })).status, "payload").toBe(422);
+      }
+      expect(await capped.q(`SELECT 1 FROM "CommercialInquiry"`)).toHaveLength(0);
+      // El tope esta intacto: entran las 4 validas y la quinta es 429 (fail-closed).
+      for (let n = 1; n <= 4; n += 1)
+        expect((await send(n)).status, `valida ${String(n)}`).toBe(201);
+      expect((await send(5)).status).toBe(429);
+      expect(await capped.q(`SELECT 1 FROM "CommercialInquiry"`)).toHaveLength(4);
     });
 
     it("un pedido sin la IP firmada no consume el tope global (se rechaza antes con 401)", async () => {

@@ -9,7 +9,7 @@
  * - `global`: tabla sin `tenantId` (el guard no aplica). Sin `globalRls` no lleva RLS (`LoginRateLimit`,
  *   solo hashes). Con `globalRls` es un catalogo global de D9 (migracion 013): SI lleva RLS con FORCE:
  *   - `read-all`: SELECT para todos los roles; escritura solo del superadmin.
- *   - `commercial`: `CommercialInquiry` (M10-02, migracion 042): SELECT/UPDATE solo `system` y `superadmin`, INSERT solo `system`; un
+ *   - `commercial`: `CommercialInquiry` (M10-02, migracion 050): SELECT/UPDATE solo `system` y `superadmin`, INSERT solo `system`; un
  *     contexto de tenant lee 0 filas.
  *   - `neighborhood`: `Neighborhood`; aprobados para todos, pendientes solo para su creador y el
  *     superadmin (D9, ampliacion del 2026-11-12); el tenant solo inserta como `pending_review`.
@@ -171,7 +171,7 @@ export const MODEL_REGISTRY = {
   // Sal diaria del hash del visitante (M6-02, migracion 021): global SIN RLS ni tenantId, solo la sal aleatoria
   // de cada dia (sin datos personales). Excepcion justificada del catalogo de aislamiento (ver catalog.iso.test).
   DailySalt: { scope: "global", appPrivileges: ["SELECT", "INSERT", "DELETE"] },
-  // Consultas comerciales a SmartProp (M10-02, migracion 040): GLOBAL sin tenant ni RLS con RLS por ROL (migracion 042): un contexto de tenant lee 0 filas; solo `system` y `superadmin`.
+  // Consultas comerciales a SmartProp (M10-02, migracion 040): GLOBAL sin tenant, con RLS por ROL (migracion 050): un contexto de tenant lee 0 filas; solo `system` y `superadmin`.
   // El rol `app` tiene SELECT e INSERT y UPDATE solo de columnas; el trigger `commercial_inquiry_guard` acota quien escribe segun `app.role`.
   CommercialInquiry: {
     scope: "global",
