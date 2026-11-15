@@ -53,8 +53,9 @@ describe("DDL de las particiones diarias de MetricEvent", () => {
     expect(policy).toContain("ENABLE ROW LEVEL SECURITY");
     expect(policy).toContain("FORCE ROW LEVEL SECURITY");
     expect(policy).toContain("tenant_isolation");
-    expect(grant).toBe(`GRANT SELECT, INSERT ON "MetricEvent_20261231" TO app`);
-    expect(grant).not.toMatch(/UPDATE|DELETE/);
+    // M6-03: DELETE solo para la retencion del crudo (bajo RLS, por tenant); UPDATE sigue sin concederse.
+    expect(grant).toBe(`GRANT SELECT, INSERT, DELETE ON "MetricEvent_20261231" TO app`);
+    expect(grant).not.toMatch(/UPDATE/);
   });
 
   it("dias consecutivos, incluidos ambos extremos y el cambio de mes", () => {
@@ -71,7 +72,7 @@ describe("DDL de las particiones diarias de MetricEvent", () => {
   it("el DDL de varios dias es una sola cadena con una sentencia por punto y coma", () => {
     const ddl = metricPartitionsDdl(["2026-11-14", "2026-11-15"]);
     expect(ddl.match(/CREATE TABLE/g)).toHaveLength(2);
-    expect(ddl.match(/GRANT SELECT, INSERT/g)).toHaveLength(2);
+    expect(ddl.match(/GRANT SELECT, INSERT, DELETE/g)).toHaveLength(2);
   });
 });
 

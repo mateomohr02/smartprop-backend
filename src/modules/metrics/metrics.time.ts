@@ -1,0 +1,110 @@
+import { addDays, toDayKey, utcDayKey, type DayKey } from "@smartprop/shared";
+
+/**
+ * Tiempo del resumen de metricas (L06, D18, RN-10). Funciones PURAS: el reloj lo da el llamador (`Clock`).
+ *
+ * El dia de metricas es un dia del calendario de `Tenant.timezone`. Su ventana en UTC es `[inicio, fin)`, con el
+ * inicio en la medianoche local. Las ventanas de un tenant son CONTIGUAS: la del dia D empieza donde termino la del
+ * dia anterior ya resumido (no donde cae la medianoche de la zona vigente). Asi, si el tenant cambia de zona
+ * horaria, ningun evento queda sin resumir ni se cuenta dos veces: la medianoche "nueva" solo manda hacia
+ * adelante (fin de la ventana).
+ */
+
+/** El cron nocturno corre a las 03:00 hora local de cada tenant (L06). */
+export const SUMMARY_HOUR_LOCAL = 3;
+
+const HOUR_MS = 3_600_000;
+
+/** Desfase de la zona respecto de UTC (ms) en un instante: `hora local - hora UTC`. */
+function offsetMs(instantMs: number, timeZone: string): number {
+  const seconds = Math.floor(instantMs / 1000) * 1000;
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone,
+    hourCycle: "h23",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  }).formatToParts(new Date(seconds));
+  const get = (type: string): number => Number(parts.find((p) => p.type === type)?.value);
+  const asUtc = Date.UTC(
+    get("year"),
+    get("month") - 1,
+    get("day"),
+    get("hour"),
+    get("minute"),
+    get("second"),
+  );
+  return asUtc - seconds;
+}
+
+/**
+ * Instante UTC de la medianoche local (00:00) de `day` en `timeZone`. Dos pasadas para resolver el desfase
+ * con el horario de verano; si la medianoche no existe (salto de reloj a las 00:00) devuelve el primer instante
+ * valido de ese dia.
+ */
+export function zonedDayStart(day: DayKey, timeZone: string): Date {
+  const [year, month, dayOfMonth] = day.split("-").map(Number) as [number, number, number];
+  const naive = Date.UTC(year, month - 1, dayOfMonth);
+  const first = naive - offsetMs(naive, timeZone);
+  const second = naive - offsetMs(first, timeZone);
+  // Iguales salvo en un salto de reloj que se come la medianoche: ahi `second` cae una hora antes, en el dia anterior;
+  // el dia empieza en el primer instante valido, el mayor de los dos.
+  return new Date(Math.max(first, second));
+}
+
+export interface SummaryWindow {
+  day: DayKey;
+  timezone: string;
+  /** Inclusive. */
+  windowStart: Date;
+  /** Exclusivo. */
+  windowEnd: Date;
+}
+
+/**
+ * Ventana del dia `day`. `previousEnd` es el fin de la ventana del dia anterior ya resumido: si existe, la nueva
+ * ventana empieza ahi (contigua). El fin nunca queda antes del inicio (un cambio de zona hacia el este puede
+ * dejar una ventana vacia, nunca negativa).
+ */
+export function summaryWindow(
+  day: DayKey,
+  timeZone: string,
+  previousEnd: Date | null,
+): SummaryWindow {
+  const start = previousEnd ?? zonedDayStart(day, timeZone);
+  const naturalEnd = zonedDayStart(addDays(day, 1), timeZone);
+  return {
+    day,
+    timezone: timeZone,
+    windowStart: start,
+    windowEnd: naturalEnd.getTime() < start.getTime() ? start : naturalEnd,
+  };
+}
+
+/**
+ * Ultimo dia del tenant que ya debe estar resumido: el dia D esta vencido cuando pasaron las 03:00 locales de
+ * D+1. Corrido 3 h hacia atras, "hoy" sigue siendo el dia anterior hasta esa hora.
+ */
+export function lastDueDay(now: Date, timeZone: string): DayKey {
+  return addDays(toDayKey(new Date(now.getTime() - SUMMARY_HOUR_LOCAL * HOUR_MS), timeZone), -1);
+}
+
+/** Dias vencidos y pendientes, de `after + 1` a `dueThrough` (ambos incluidos), a lo sumo `max`. */
+export function pendingDays(after: DayKey, dueThrough: DayKey, max: number): DayKey[] {
+  const days: DayKey[] = [];
+  for (let day = addDays(after, 1); day <= dueThrough && days.length < max; day = addDays(day, 1)) {
+    days.push(day);
+  }
+  return days;
+}
+
+/** Dias de retencion del crudo (D3, modelo-datos 4.4): el crudo con mas de 30 dias (dia UTC) se borra si tiene resumen. */
+export const RAW_RETENTION_DAYS = 30;
+
+/** Primer dia UTC que se CONSERVA: el crudo de dias anteriores y con resumen se puede borrar. */
+export function rawRetentionCutoffDay(now: Date): DayKey {
+  return addDays(utcDayKey(now), -RAW_RETENTION_DAYS);
+}

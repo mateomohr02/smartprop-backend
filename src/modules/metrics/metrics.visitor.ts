@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { addDays, type DayKey } from "@smartprop/shared";
+import type { DayKey } from "@smartprop/shared";
 import type { DailySaltRepository } from "../../db/repositories/daily-salt.repository.js";
 
 /**
@@ -9,8 +9,8 @@ import type { DailySaltRepository } from "../../db/repositories/daily-salt.repos
  *
  * La sal es ALEATORIA (32 bytes), una por dia UTC, guardada en `DailySalt` para que todas las replicas usen la
  * misma. Se crea con `INSERT ... ON CONFLICT DO NOTHING` y se cachea en memoria; al estrenar un dia nuevo se
- * borran las de mas de 48 h (queda hoy y ayer). Pasado eso la sal no existe en ningun lado: el hash de ese dia
- * ya no se puede reconstruir desde una IP. Los unicos son POR DIA (decision de D3).
+ * descartan las anteriores (D3: la sal se descarta a las 24 h; queda SOLO la de hoy). Pasado eso la sal no existe en
+ * ningun lado: el hash de ese dia ya no se puede reconstruir desde una IP. Los unicos son POR DIA (decision de D3).
  */
 export interface DailySaltProvider {
   /** Sal del dia UTC `day`. */
@@ -38,14 +38,17 @@ export class DbDailySaltProvider implements DailySaltProvider {
     return pending;
   }
 
-  /** Al ver un dia mas nuevo que cualquiera conocido: borra las sales de antes de ayer (y las saca del cache). */
+  /**
+   * Al ver un dia mas nuevo que cualquiera conocido: descarta las sales de los dias anteriores (D3: a las 24 h; queda
+   * SOLO la de hoy) y las saca del cache. El corte lo acota el `now()` de la base (ver `deleteExpired`). Ademas, el job
+   * nocturno del worker repite el borrado, asi no depende de que haya trafico.
+   */
   private afterCreate(day: DayKey): void {
     if (this.newestDay !== null && day <= this.newestDay) return;
     this.newestDay = day;
-    const keepFrom = addDays(day, -1);
-    for (const known of this.cache.keys()) if (known < keepFrom) this.cache.delete(known);
+    for (const known of this.cache.keys()) if (known < day) this.cache.delete(known);
     // Mejor esfuerzo: la limpieza se reintenta cuando llegue el dia siguiente y nunca frena la ingesta.
-    this.repository.deleteBefore(keepFrom).catch(() => undefined);
+    this.repository.deleteExpired(day).catch(() => undefined);
   }
 }
 

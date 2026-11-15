@@ -13,8 +13,14 @@ export interface DailySaltRepository {
    * `SELECT`: con varias replicas gana una sola sal por dia y todas leen la misma.
    */
   getOrCreate(day: DayKey, candidate: string): Promise<string>;
-  /** Borra las sales de los dias ANTERIORES a `keepFrom` (queda `keepFrom` y lo posterior). Devuelve cuantas. */
-  deleteBefore(keepFrom: DayKey): Promise<number>;
+  /**
+   * Descarta las sales vencidas (D3: la sal se descarta a las 24 h): conserva SOLO la de hoy y borra las anteriores.
+   * "Hoy" es el MENOR entre `appToday` (el dia UTC segun el reloj de quien llama) y el dia UTC de `now()` de la BASE:
+   * el reloj de una replica (o un valor mal calculado) no puede adelantar el borrado de la sal vigente, y una replica
+   * atrasada no deja viva una sal de mas de un dia. Devuelve cuantas borro. Es global (sin tenant): la usan la
+   * ingesta y el job nocturno.
+   */
+  deleteExpired(appToday: DayKey): Promise<number>;
 }
 
 export function createDailySaltRepository(sequelize: Sequelize): DailySaltRepository {
@@ -33,10 +39,11 @@ export function createDailySaltRepository(sequelize: Sequelize): DailySaltReposi
       return salt;
     },
 
-    async deleteBefore(keepFrom) {
+    async deleteExpired(appToday) {
       const rows = await sequelize.query<{ day: string }>(
-        `DELETE FROM "DailySalt" WHERE "day" < $1::date RETURNING "day"::text AS "day"`,
-        { bind: [keepFrom], type: QueryTypes.SELECT },
+        `DELETE FROM "DailySalt"
+         WHERE "day" < LEAST($1::date, (now() AT TIME ZONE 'UTC')::date) RETURNING "day"::text AS "day"`,
+        { bind: [appToday], type: QueryTypes.SELECT },
       );
       return rows.length;
     },

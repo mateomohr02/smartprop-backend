@@ -48,7 +48,7 @@ reasignación, una fila de `AuditLog` (solo ids).
 
 - `Lead.landingPageType` y `Lead.visitorDayHash` quedan nulos hasta M6: el hash diario necesita la sal diaria de la ingesta y el
   primer `page_view` del día. La atribución guardada es la clasificación de las señales que manda el formulario (`attribution`).
-- El honeypot y los rechazos de bot no se cuentan en `MetricRejection` (M6).
+- El honeypot, Turnstile inválido y los límites de velocidad (429) se cuentan en `MetricRejection` (M6-03; ver el README de `metrics`).
 - Anonimización a pedido y a los 24 meses (D6, RN-08): fuera de M5; necesitará `UPDATE` sobre `Contact`/`LeadActivity` (otra migración).
 
 ## Criterios de aceptación para M5-03 (handler de email)

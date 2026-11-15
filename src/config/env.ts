@@ -512,6 +512,11 @@ const WorkerEnvSchema = z
      * las crea `db:ensure-partitions` con el rol de migraciones en cada despliegue; el worker no tiene credencial de DDL.
      */
     WORKER_METRICS_HORIZON_CHECK_INTERVAL_MS: PositiveInt(86_400_000),
+    /**
+     * Cada cuanto el cron `metrics-summary` (L06, M6-03) busca dias vencidos por resumir (pasadas las 03:00 locales de cada
+     * inmobiliaria) y crudo con resumen para borrar. Es idempotente: una pasada sin dias vencidos no cambia nada.
+     */
+    WORKER_METRICS_SUMMARY_INTERVAL_MS: PositiveInt(900_000),
     /** Cuenta de Cloudinary (las mismas variables de la API). Sin ellas el barrido de huerfanos no se programa. */
     CLOUDINARY_CLOUD_NAME: z.string().min(1).optional(),
     CLOUDINARY_API_KEY: z.string().min(1).optional(),

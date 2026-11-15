@@ -8,7 +8,12 @@ import type { RequestHandler, Response } from "express";
 import type { TurnstileVerifier } from "../../integrations/turnstile/index.js";
 import { validationError } from "../../shared/http/errors.js";
 import { sendResponse } from "../../shared/http/sendResponse.js";
-import { rateLimit, rateLimitIp, type RateLimiter } from "../../shared/ratelimit/index.js";
+import {
+  rateLimit,
+  rateLimitIp,
+  RateLimitedError,
+  type RateLimiter,
+} from "../../shared/ratelimit/index.js";
 import { catchAsync } from "../../shared/utils/catchAsync.js";
 import { canonicalEmailKey, canonicalPhoneKey } from "./leads.canonical.js";
 import {
@@ -24,6 +29,33 @@ import {
  */
 
 const HOUR_MS = 3_600_000;
+
+/**
+ * Cuenta un rechazo del formulario en `MetricRejection` (M6-03). Solo tenant y motivo: nada del visitante. Nunca espera ni
+ * falla (mejor esfuerzo): el sitio no se entera. Lo implementa el modulo `metrics` (acumulador con descarga periodica).
+ */
+export interface LeadRejectionSink {
+  record(tenantId: string, reason: "lead_honeypot" | "lead_turnstile" | "lead_rate_limited"): void;
+}
+
+/**
+ * Envuelve un limite de velocidad: si responde 429 (`RateLimitedError`), cuenta el rechazo y deja pasar el error igual.
+ * Un fallo del almacen de contadores (5xx) NO es un rechazo y no se cuenta.
+ */
+function countRateLimited(
+  handler: RequestHandler,
+  sink: LeadRejectionSink | undefined,
+): RequestHandler {
+  if (!sink) return handler;
+  return (req, res, next) => {
+    handler(req, res, (error?: unknown) => {
+      if (error instanceof RateLimitedError && res.locals.site) {
+        sink.record(res.locals.site.tenantId, "lead_rate_limited");
+      }
+      next(error);
+    });
+  };
+}
 
 /** Respuesta de exito del formulario. IDENTICA para una consulta guardada y una simulada: el bot no distingue por el cuerpo. */
 export const RECEIVED_MESSAGE = "Consulta recibida.";
@@ -50,15 +82,16 @@ export function requireSignedClientIp(): RequestHandler {
 
 /**
  * Honeypot (campo oculto `website`): un humano lo deja vacio. Si trae algo, 200 simulado: no se guarda nada y
- * el bot no aprende que fue detectado. (Contar el rechazo en `MetricRejection` llega con M6.)
+ * el bot no aprende que fue detectado. El rechazo se cuenta en `MetricRejection` (M6-03).
  */
-export function honeypotGuard(): RequestHandler {
+export function honeypotGuard(sink?: LeadRejectionSink): RequestHandler {
   return (req, res, next) => {
     const body: unknown = req.body;
     const signals = PublicLeadBotSignalsSchema.safeParse(
       typeof body === "object" && body !== null ? body : {},
     );
     if (signals.success && isHoneypotTripped(signals.data.website)) {
+      if (res.locals.site) sink?.record(res.locals.site.tenantId, "lead_honeypot");
       sendReceived(res, 200);
       return;
     }
@@ -71,22 +104,29 @@ export function honeypotGuard(): RequestHandler {
  * ya la verifico `validateSiteSignature`: solo se usa en memoria para derivar el hash del contador (IPv6 por /64).
  * La IP es obligatoria (`requireSignedClientIp`). 429 con `Retry-After`.
  */
-export function visitorRateLimit(limiter: RateLimiter, config: LeadsConfig): RequestHandler {
-  return rateLimit({
-    limiter,
-    limit: config.visitorIpPerHour,
-    windowMs: HOUR_MS,
-    keys: (req) => {
-      const site = req.res?.locals.site;
-      const ip = rateLimitIp(site?.clientIp);
-      return [
-        {
-          scope: LEADS_SCOPES.visitorIp,
-          value: site && ip ? `${site.tenantId}|${ip}` : undefined,
-        },
-      ];
-    },
-  });
+export function visitorRateLimit(
+  limiter: RateLimiter,
+  config: LeadsConfig,
+  sink?: LeadRejectionSink,
+): RequestHandler {
+  return countRateLimited(
+    rateLimit({
+      limiter,
+      limit: config.visitorIpPerHour,
+      windowMs: HOUR_MS,
+      keys: (req) => {
+        const site = req.res?.locals.site;
+        const ip = rateLimitIp(site?.clientIp);
+        return [
+          {
+            scope: LEADS_SCOPES.visitorIp,
+            value: site && ip ? `${site.tenantId}|${ip}` : undefined,
+          },
+        ];
+      },
+    }),
+    sink,
+  );
 }
 
 /**
@@ -95,7 +135,10 @@ export function visitorRateLimit(limiter: RateLimiter, config: LeadsConfig): Req
  * WhatsApp y telefono (D15 punto 8); no se deja pasar a nadie sin verificar. La respuesta 503 se escribe directo
  * (no pasa por `ErrorLog`): una caida de Cloudflare no es una falla de la API.
  */
-export function turnstileGuard(verifier: TurnstileVerifier): RequestHandler {
+export function turnstileGuard(
+  verifier: TurnstileVerifier,
+  sink?: LeadRejectionSink,
+): RequestHandler {
   return catchAsync(async (req, res, next) => {
     const body: unknown = req.body;
     const raw =
@@ -110,6 +153,7 @@ export function turnstileGuard(verifier: TurnstileVerifier): RequestHandler {
       return;
     }
     if (outcome === "invalid") {
+      if (res.locals.site) sink?.record(res.locals.site.tenantId, "lead_turnstile");
       sendReceived(res, 200);
       return;
     }
@@ -124,7 +168,11 @@ export function turnstileGuard(verifier: TurnstileVerifier): RequestHandler {
  * Rate limit por contacto (email y telefono, cada uno por separado) y tenant, DESPUES de validar: corta el
  * correo masivo a un tercero (la confirmacion sale hacia el email que escribio el visitante). 429 con `Retry-After`.
  */
-export function contactRateLimits(limiter: RateLimiter, config: LeadsConfig): RequestHandler[] {
+export function contactRateLimits(
+  limiter: RateLimiter,
+  config: LeadsConfig,
+  sink?: LeadRejectionSink,
+): RequestHandler[] {
   const key = (field: "email" | "phone", scope: string) => (req: Parameters<RequestHandler>[0]) => {
     const tenantId = req.res?.locals.site?.tenantId;
     const body = req.body as Partial<PublicLeadRequest>;
@@ -143,11 +191,14 @@ export function contactRateLimits(limiter: RateLimiter, config: LeadsConfig): Re
       ["phone", LEADS_SCOPES.contactPhone],
     ] as const
   ).map(([field, scope]) =>
-    rateLimit({
-      limiter,
-      limit: config.contactPerHour,
-      windowMs: HOUR_MS,
-      keys: key(field, scope),
-    }),
+    countRateLimited(
+      rateLimit({
+        limiter,
+        limit: config.contactPerHour,
+        windowMs: HOUR_MS,
+        keys: key(field, scope),
+      }),
+      sink,
+    ),
   );
 }

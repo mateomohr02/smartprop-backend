@@ -1,5 +1,6 @@
 import request from "supertest";
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
+import { expectSqlState, inContext } from "../../test-utils/db-context.js";
 import {
   diffSnapshots,
   snapshotTenant,
@@ -131,5 +132,89 @@ describe("aislamiento · ingesta de metricas (M6-02)", () => {
       `SELECT "tenantId", "count" FROM "MetricRejection" WHERE "reason" = 'duplicate'`,
     );
     expect(dup.rows).toEqual([{ tenantId: tenantId("a"), count: 1 }]);
+  });
+});
+
+describe("aislamiento · resumen y panel de metricas (M6-03)", () => {
+  const SUMMARY_TABLES = [
+    "MetricEvent",
+    "MetricSummary",
+    "SearchSummary",
+    "MetricSummaryDay",
+    "SearchEvent",
+    "MetricRejection",
+  ] as const;
+
+  const APP_CAN_DELETE: ReadonlySet<string> = new Set([
+    "MetricEvent",
+    "SearchEvent",
+    "MetricRejection",
+  ]);
+
+  it("D20: ni superadmin ni system leen, insertan ni borran metricas, resumenes o marcadores (aunque fijen un tenant)", async () => {
+    for (const role of ["superadmin", "system"] as const) {
+      for (const table of SUMMARY_TABLES) {
+        await inContext(world.appClient, { role }, async (c) => {
+          expect((await c.query(`SELECT 1 FROM "${table}"`)).rowCount, `${role} lee ${table}`).toBe(
+            0,
+          );
+        });
+        // El rol de tenant plano es el unico que ve filas: con `app.role` y un tenant fijado a la vez tampoco.
+        await inContext(world.appClient, { role, tenantId: world.seed.a.id }, async (c) => {
+          expect(
+            (await c.query(`SELECT 1 FROM "${table}"`)).rowCount,
+            `${role} con tenant lee ${table}`,
+          ).toBe(0);
+          // Los resumenes y el marcador no se borran nunca (permanentes): `app` ni siquiera tiene DELETE.
+          if (APP_CAN_DELETE.has(table)) {
+            expect(
+              (await c.query(`DELETE FROM "${table}"`)).rowCount,
+              `${role} con tenant borra ${table}`,
+            ).toBe(0);
+          } else {
+            await expectSqlState(c.query(`DELETE FROM "${table}"`), "42501");
+          }
+        });
+      }
+      await inContext(world.appClient, { role }, async (c) => {
+        await expectSqlState(
+          c.query(
+            `INSERT INTO "MetricSummary" ("tenantId","day","eventType","count","uniqueVisitors","entries")
+             VALUES ($1, CURRENT_DATE, 'page_view', 1, 1, 0)`,
+            [world.seed.a.id],
+          ),
+          "42501",
+        );
+      });
+    }
+  });
+
+  it("SEC-10: sin app.tenant_id el rol app no ve resumenes ni marcadores, aunque tengan datos", async () => {
+    for (const table of ["MetricSummary", "SearchSummary", "MetricSummaryDay"] as const) {
+      const { rows } = await world.migrator.query<{ n: string }>(
+        `SELECT count(*) AS n FROM "${table}"`,
+      );
+      expect(Number(rows[0]!.n), `${table} sembrada`).toBeGreaterThan(0);
+      await inContext(world.appClient, null, async (c) => {
+        expect((await c.query(`SELECT 1 FROM "${table}"`)).rowCount, table).toBe(0);
+      });
+    }
+  });
+
+  it("la retencion (DELETE de MetricEvent) con el tenant A no toca los eventos de B", async () => {
+    const before = await snapshotTenant(world.migrator, tenantId("b"));
+    await inContext(world.appClient, { tenantId: tenantId("a") }, async (c) => {
+      expect((await c.query(`DELETE FROM "MetricEvent"`)).rowCount).toBeGreaterThan(0);
+      expect((await c.query(`DELETE FROM "SearchEvent"`)).rowCount).toBeGreaterThan(0);
+    });
+    expect(diffSnapshots(before, await snapshotTenant(world.migrator, tenantId("b")))).toEqual([]);
+  });
+
+  it("el superadmin no llega al panel de metricas del tenant (surface panel: 403 por rol)", async () => {
+    const res = await request(world.app)
+      .get("/api/v1/metrics/overview?from=2026-11-10&to=2026-11-12")
+      .set("Authorization", `Bearer ${world.superadminToken()}`);
+    expect([401, 403]).toContain(res.status);
+    expect(res.text).not.toContain(world.seed.a.metricCampaign);
   });
 });

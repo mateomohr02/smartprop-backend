@@ -297,7 +297,7 @@ describe("esquema de metricas y particiones (M6-02)", () => {
   });
 
   describe("MetricEvent: append-only, RLS y CHECKs", () => {
-    it("el rol app inserta y lee, pero no actualiza ni borra (ni vacia) los eventos", async () => {
+    it("el rol app inserta y lee, no actualiza ni vacia; borra solo lo de SU tenant (retencion, M6-03)", async () => {
       await inContext(app, { tenantId: seed.a.id }, async (c) => {
         const { sql, values } = insertEvent(seed.a.id);
         await c.query(sql, values);
@@ -306,9 +306,22 @@ describe("esquema de metricas y particiones (M6-02)", () => {
       await inContext(app, { tenantId: seed.a.id }, (c) =>
         expectSqlState(c.query(`UPDATE "MetricEvent" SET "locale" = 'pt'`), "42501"),
       );
-      await inContext(app, { tenantId: seed.a.id }, (c) =>
-        expectSqlState(c.query(`DELETE FROM "MetricEvent"`), "42501"),
-      );
+      // M6-03: `app` puede DELETE (la retencion del crudo con resumen, por tenant); RLS lo acota al tenant del contexto.
+      await inContext(app, { tenantId: seed.a.id }, async (c) => {
+        const { sql, values } = insertEvent(seed.a.id);
+        await c.query(sql, values);
+        const foreign = await c.query(`DELETE FROM "MetricEvent" WHERE "tenantId" = $1`, [
+          seed.b.id,
+        ]);
+        expect(foreign.rowCount, "A no borra eventos de B").toBe(0);
+        const own = await c.query(`DELETE FROM "MetricEvent" WHERE "tenantId" = $1`, [seed.a.id]);
+        expect(own.rowCount, "A si borra los suyos").toBeGreaterThan(0);
+      });
+      for (const role of ["system", "superadmin"] as const) {
+        await inContext(app, { role }, async (c) => {
+          expect((await c.query(`DELETE FROM "MetricEvent"`)).rowCount, role).toBe(0);
+        });
+      }
       await expectSqlState(app.query(`TRUNCATE "MetricEvent"`), "42501");
     });
 
@@ -476,15 +489,16 @@ describe("esquema de metricas y particiones (M6-02)", () => {
       expect(await repo().getOrCreate("2031-05-05", "c".repeat(64))).toBe(a);
     });
 
-    it("deleteBefore borra las anteriores a la fecha y la sal de un dia borrado NO es recuperable", async () => {
-      const original = await repo().getOrCreate("2031-06-01", "1".repeat(64));
-      await repo().getOrCreate("2031-06-02", "2".repeat(64));
-      await repo().getOrCreate("2031-06-03", "3".repeat(64));
-      expect(await repo().deleteBefore("2031-06-02")).toBeGreaterThanOrEqual(1);
+    it("deleteExpired conserva SOLO la sal de hoy y la de un dia borrado NO es recuperable", async () => {
+      const original = await repo().getOrCreate("2020-06-01", "1".repeat(64));
+      await repo().getOrCreate("2020-06-02", "2".repeat(64));
+      await repo().getOrCreate("2020-06-03", "3".repeat(64));
+      // "Hoy" para quien llama es 2020-06-03: se descartan 06-01 y 06-02 (D3: la sal vive 24 h).
+      expect(await repo().deleteExpired("2020-06-03")).toBeGreaterThanOrEqual(2);
       const { rows } = await migrator.query<{ day: string }>(
-        `SELECT "day"::text AS day FROM "DailySalt" WHERE "day" BETWEEN '2031-06-01' AND '2031-06-03' ORDER BY 1`,
+        `SELECT "day"::text AS day FROM "DailySalt" WHERE "day" BETWEEN '2020-06-01' AND '2020-06-03' ORDER BY 1`,
       );
-      expect(rows.map((r) => r.day)).toEqual(["2031-06-02", "2031-06-03"]);
+      expect(rows.map((r) => r.day)).toEqual(["2020-06-03"]);
       // Nada en la tabla (ni en ninguna otra) conserva la sal borrada.
       const { rows: leaked } = await migrator.query<{ n: string }>(
         `SELECT count(*) AS n FROM "DailySalt" WHERE "salt" = $1`,
@@ -492,7 +506,24 @@ describe("esquema de metricas y particiones (M6-02)", () => {
       );
       expect(Number(leaked[0]!.n)).toBe(0);
       // Pedirla otra vez crea una sal NUEVA: la de ese dia ya no se puede reconstruir.
-      expect(await repo().getOrCreate("2031-06-01", "9".repeat(64))).not.toBe(original);
+      expect(await repo().getOrCreate("2020-06-01", "9".repeat(64))).not.toBe(original);
+    });
+
+    it("el corte lo acota now() de la BASE: un reloj adelantado no borra la sal de hoy ni la de dias futuros", async () => {
+      const { rows: today } = await migrator.query<{ day: string }>(
+        `SELECT to_char((now() AT TIME ZONE 'UTC')::date, 'YYYY-MM-DD') AS day`,
+      );
+      const dbToday = today[0]!.day;
+      const kept = await repo().getOrCreate(dbToday, "4".repeat(64));
+      const future = await repo().getOrCreate("2031-08-01", "5".repeat(64));
+      // Un reloj de la API muy adelantado (2099) intenta "vencer" todo: solo cae lo anterior al hoy de la base.
+      await repo().deleteExpired("2099-01-01");
+      expect(await repo().getOrCreate(dbToday, "6".repeat(64))).toBe(kept);
+      expect(await repo().getOrCreate("2031-08-01", "7".repeat(64))).toBe(future);
+      const { rows } = await migrator.query<{ n: string }>(
+        `SELECT count(*) AS n FROM "DailySalt" WHERE "day" < (now() AT TIME ZONE 'UTC')::date`,
+      );
+      expect(Number(rows[0]!.n)).toBe(0);
     });
 
     it("el rol app puede leer, insertar y borrar, pero no actualizar; readonly no accede; CHECKs de la sal", async () => {

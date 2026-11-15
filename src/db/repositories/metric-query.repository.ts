@@ -1,0 +1,495 @@
+import {
+  type DayKey,
+  type LeadLostReason,
+  type LeadSource,
+  type ListingOperation,
+  type MetricDimension,
+  type PriceCurrency,
+  type SearchBedroomsBucket,
+} from "@smartprop/shared";
+import { QueryTypes, type Sequelize } from "sequelize";
+import { requireContext } from "../../shared/tenancy/index.js";
+
+/**
+ * Lecturas del panel de metricas (P1, P6; M6-03). Todo corre en la transaccion del contexto del request (`app.tenant_id`
+ * fijado: RLS filtra) y cada consulta filtra ADEMAS por `tenantId`. Las columnas por las que se agrupa salen de una lista
+ * cerrada (`DIMENSION_COLUMNS`), nunca de un dato del request; todo valor viaja como parametro `$n`. Solo agregados:
+ * nada de datos personales ni del hash diario del visitante.
+ */
+
+/** Dimension del resumen -> columna de `MetricSummary` (lista cerrada: es lo unico que se interpola en el SQL). */
+const DIMENSION_COLUMNS: Record<MetricDimension, string> = {
+  channel: "channel",
+  platform: "platform",
+  campaign: "campaign",
+  device: "device",
+  locale: "locale",
+  country: "country",
+  region: "region",
+  pageType: "pageType",
+  section: "section",
+};
+
+/** Dimension -> columna de `Lead` (los leads solo conocen estas cinco; el resto no se cruza con leads). */
+const LEAD_COLUMNS: Partial<Record<MetricDimension, string>> = {
+  channel: "channel",
+  platform: "platform",
+  campaign: "campaign",
+  pageType: "landingPageType",
+  locale: "locale",
+};
+
+/** Etiqueta con que se agrupan las campanias menos frecuentes (los parentesis no pasan la regex de campania: no choca). */
+export const OTHER_CAMPAIGNS = "(otros)";
+/** Campanias distintas que se muestran antes de agrupar el resto en "otros". */
+export const MAX_TRAFFIC_CAMPAIGNS = 20;
+/** Grupos que se traen antes de aplicar RT-12 y el limite de filas (acota la memoria). */
+export const TRAFFIC_FETCH_CAP = 5000;
+
+export interface DailyViews {
+  day: DayKey;
+  pageViews: number;
+}
+
+export interface DailyVisitors {
+  day: DayKey;
+  uniqueVisitors: number;
+}
+
+export interface TrafficGroupRow {
+  dimensions: Partial<Record<MetricDimension, string | null>>;
+  pageViews: number;
+  uniqueVisitors: number;
+  /** Cota INFERIOR de los visitantes unicos del grupo (la usa RT-12): nunca sobrestima. */
+  visitorsLowerBound: number;
+  entries: number;
+}
+
+export interface LeadGroupCount {
+  key: string;
+  leads: number;
+  won: number;
+}
+
+export interface FunnelCounts {
+  views: number;
+  whatsappClicks: number;
+  phoneClicks: number;
+  contactClicks: number;
+  shares: number;
+  leads: number;
+  won: number;
+  visitsScheduled: number;
+  visitsCompleted: number;
+}
+
+export interface LeadsPerformance {
+  received: number;
+  open: number;
+  won: number;
+  lost: number;
+  bySource: Array<{ source: LeadSource; count: number }>;
+}
+
+export interface FirstResponseStats {
+  sampleSize: number;
+  averageSeconds: number | null;
+  medianSeconds: number | null;
+}
+
+export interface UnmetRow {
+  operation: ListingOperation | null;
+  propertyTypeId: string | null;
+  propertyTypeName: string | null;
+  localityId: string | null;
+  localityName: string | null;
+  neighborhoodId: string | null;
+  neighborhoodName: string | null;
+  bedroomsBucket: SearchBedroomsBucket;
+  currency: PriceCurrency | null;
+  priceMin: number | null;
+  priceMax: number | null;
+  searches: number;
+  zeroResults: number;
+}
+
+export interface MetricQueryRepository {
+  dailyViews(tenantId: string, from: DayKey, to: DayKey): Promise<DailyViews[]>;
+  dailyVisitors(tenantId: string, from: DayKey, to: DayKey): Promise<DailyVisitors[]>;
+  /** Conteo por tipo de evento (solo los pedidos) en el rango. */
+  eventCounts(
+    tenantId: string,
+    from: DayKey,
+    to: DayKey,
+    eventTypes: readonly string[],
+  ): Promise<Map<string, number>>;
+  topListings(
+    tenantId: string,
+    from: DayKey,
+    to: DayKey,
+    limit: number,
+  ): Promise<Array<{ listingId: string; views: number }>>;
+  listingTitles(tenantId: string, listingIds: readonly string[]): Promise<Map<string, string>>;
+  /** Leads creados por dia local (en `timezone`) dentro de `[start, end)`. */
+  leadsPerDay(
+    tenantId: string,
+    timezone: string,
+    start: Date,
+    end: Date,
+  ): Promise<Array<{ day: DayKey; leads: number }>>;
+  topCampaigns(
+    tenantId: string,
+    from: DayKey,
+    to: DayKey,
+    eventType: string,
+    limit: number,
+  ): Promise<string[]>;
+  traffic(
+    tenantId: string,
+    from: DayKey,
+    to: DayKey,
+    eventType: string,
+    groupBy: readonly MetricDimension[],
+    topCampaigns: readonly string[] | null,
+  ): Promise<TrafficGroupRow[]>;
+  leadGroups(
+    tenantId: string,
+    start: Date,
+    end: Date,
+    groupBy: readonly MetricDimension[],
+    topCampaigns: readonly string[] | null,
+  ): Promise<LeadGroupCount[]>;
+  funnel(
+    tenantId: string,
+    listingId: string,
+    from: DayKey,
+    to: DayKey,
+    start: Date,
+    end: Date,
+  ): Promise<FunnelCounts>;
+  leadsPerformance(tenantId: string, start: Date, end: Date): Promise<LeadsPerformance>;
+  firstResponse(tenantId: string, start: Date, end: Date): Promise<FirstResponseStats>;
+  lostReasons(
+    tenantId: string,
+    start: Date,
+    end: Date,
+  ): Promise<Array<{ reason: LeadLostReason; count: number }>>;
+  unmet(
+    tenantId: string,
+    from: DayKey,
+    to: DayKey,
+    limit: number,
+    offset: number,
+  ): Promise<{ rows: UnmetRow[]; total: number }>;
+  rejections(
+    tenantId: string,
+    from: DayKey,
+    to: DayKey,
+  ): Promise<Array<{ day: DayKey; reason: string; count: number }>>;
+}
+
+export function createMetricQueryRepository(sequelize: Sequelize): MetricQueryRepository {
+  const select = <T extends object>(sql: string, bind: unknown[]): Promise<T[]> =>
+    sequelize.query<T>(sql, {
+      bind,
+      type: QueryTypes.SELECT,
+      transaction: requireContext().transaction,
+    });
+  const columns = (groupBy: readonly MetricDimension[], table: "summary" | "lead"): string[] =>
+    groupBy.map((dimension) => {
+      const column = table === "summary" ? DIMENSION_COLUMNS[dimension] : LEAD_COLUMNS[dimension];
+      if (!column) throw new Error("Dimension sin columna");
+      return column;
+    });
+  /** Expresion de una columna; la campania se topea (las menos frecuentes se agrupan en "otros"). */
+  const expression = (column: string, alias: string, bindIndex: number | null): string =>
+    column === "campaign" && bindIndex !== null
+      ? `CASE WHEN x."campaign" IS NULL THEN NULL WHEN x."campaign" = ANY($${String(bindIndex)}::text[]) THEN x."campaign" ELSE '${OTHER_CAMPAIGNS}' END AS "${alias}"`
+      : `x."${column}" AS "${alias}"`;
+
+  return {
+    async dailyViews(tenantId, from, to) {
+      return select<DailyViews>(
+        `SELECT "day"::text AS "day", sum("count")::float8 AS "pageViews"
+         FROM "MetricSummary"
+         WHERE "tenantId" = $1::uuid AND "day" BETWEEN $2::date AND $3::date AND "eventType" = 'page_view'
+         GROUP BY "day"`,
+        [tenantId, from, to],
+      );
+    },
+
+    async dailyVisitors(tenantId, from, to) {
+      return select<DailyVisitors>(
+        `SELECT "day"::text AS "day", "uniqueVisitors" FROM "MetricSummaryDay"
+         WHERE "tenantId" = $1::uuid AND "day" BETWEEN $2::date AND $3::date`,
+        [tenantId, from, to],
+      );
+    },
+
+    async eventCounts(tenantId, from, to, eventTypes) {
+      const rows = await select<{ eventType: string; total: number }>(
+        `SELECT "eventType", sum("count")::float8 AS "total" FROM "MetricSummary"
+         WHERE "tenantId" = $1::uuid AND "day" BETWEEN $2::date AND $3::date
+           AND "eventType" = ANY($4::text[])
+         GROUP BY "eventType"`,
+        [tenantId, from, to, [...eventTypes]],
+      );
+      return new Map(rows.map((row) => [row.eventType, row.total]));
+    },
+
+    async topListings(tenantId, from, to, limit) {
+      return select<{ listingId: string; views: number }>(
+        `SELECT "entityId" AS "listingId", sum("count")::float8 AS "views" FROM "MetricSummary"
+         WHERE "tenantId" = $1::uuid AND "day" BETWEEN $2::date AND $3::date
+           AND "eventType" = 'property_view' AND "entityId" IS NOT NULL
+         GROUP BY "entityId" ORDER BY "views" DESC, "entityId" LIMIT $4::integer`,
+        [tenantId, from, to, limit],
+      );
+    },
+
+    async listingTitles(tenantId, listingIds) {
+      if (listingIds.length === 0) return new Map();
+      const rows = await select<{ listingId: string; title: string }>(
+        `SELECT DISTINCT ON ("listingId") "listingId", "title" FROM "ListingTranslation"
+         WHERE "tenantId" = $1::uuid AND "listingId" = ANY($2::uuid[])
+         ORDER BY "listingId", ("locale" = 'es') DESC, "locale"`,
+        [tenantId, [...listingIds]],
+      );
+      return new Map(rows.map((row) => [row.listingId, row.title]));
+    },
+
+    async leadsPerDay(tenantId, timezone, start, end) {
+      return select<{ day: DayKey; leads: number }>(
+        `SELECT ("createdAt" AT TIME ZONE $2::text)::date::text AS "day", count(*)::int AS "leads"
+         FROM "Lead"
+         WHERE "tenantId" = $1::uuid AND "createdAt" >= $3::timestamptz AND "createdAt" < $4::timestamptz
+         GROUP BY 1`,
+        [tenantId, timezone, start, end],
+      );
+    },
+
+    async topCampaigns(tenantId, from, to, eventType, limit) {
+      const rows = await select<{ campaign: string }>(
+        `SELECT "campaign" FROM "MetricSummary"
+         WHERE "tenantId" = $1::uuid AND "day" BETWEEN $2::date AND $3::date AND "eventType" = $4
+           AND "campaign" IS NOT NULL
+         GROUP BY "campaign" ORDER BY sum("count") DESC, "campaign" LIMIT $5::integer`,
+        [tenantId, from, to, eventType, limit],
+      );
+      return rows.map((row) => row.campaign);
+    },
+
+    async traffic(tenantId, from, to, eventType, groupBy, topCampaigns) {
+      const cols = columns(groupBy, "summary");
+      const campaignBind = topCampaigns === null ? null : 5;
+      const select1 = cols.map((c) => expression(c, c, campaignBind)).join(", ");
+      const group1 = cols.map((_, i) => String(i + 2)).join(", ");
+      const outer = cols.map((c) => `"${c}"`).join(", ");
+      const bind: unknown[] = [tenantId, from, to, eventType];
+      if (topCampaigns !== null) bind.push([...topCampaigns]);
+      // Visitantes unicos: el resumen guarda unicos por fila fina (un visitante que ve dos tipos de pagina esta en dos
+      // filas), asi que no se pueden sumar sin mas. Por dia y grupo: (1) en `page_view` se suman solo las filas de ENTRADA
+      // (`channel` no nulo: una por visita, el visitante esta en una) y (2) el MAXIMO por fila es una cota INFERIOR de los
+      // unicos reales. El valor mostrado es el mayor de los dos; RT-12 usa solo la cota inferior (nunca sobrestima).
+      const entryOnly = eventType === "page_view" ? `FILTER (WHERE x."channel" IS NOT NULL)` : "";
+      const rows = await select<Record<string, string | number | null>>(
+        `SELECT ${outer}, sum(c)::float8 AS "pageViews", sum(GREATEST(COALESCE(u, 0), m))::float8 AS "uniqueVisitors",
+                sum(m)::float8 AS "lowerBound", sum(e)::float8 AS "entries"
+         FROM (
+           SELECT x."day", ${select1}, sum(x."count") AS c, sum(x."uniqueVisitors") ${entryOnly} AS u,
+                  max(x."uniqueVisitors") AS m, sum(x."entries") AS e
+           FROM "MetricSummary" x
+           WHERE x."tenantId" = $1::uuid AND x."day" BETWEEN $2::date AND $3::date AND x."eventType" = $4
+           GROUP BY x."day", ${group1}
+         ) per_day
+         GROUP BY ${outer}
+         ORDER BY "pageViews" DESC, ${outer}
+         LIMIT ${String(TRAFFIC_FETCH_CAP)}`,
+        bind,
+      );
+      return rows.map((row) => ({
+        dimensions: Object.fromEntries(
+          groupBy.map((dimension, i) => [dimension, row[cols[i]!] as string | null]),
+        ),
+        pageViews: Number(row.pageViews),
+        uniqueVisitors: Number(row.uniqueVisitors),
+        visitorsLowerBound: Number(row.lowerBound),
+        entries: Number(row.entries),
+      }));
+    },
+
+    async leadGroups(tenantId, start, end, groupBy, topCampaigns) {
+      const cols = columns(groupBy, "lead");
+      const campaignBind = topCampaigns === null ? null : 4;
+      const select1 = cols.map((c, i) => expression(c, `d${String(i)}`, campaignBind)).join(", ");
+      const group1 = cols.map((_, i) => String(i + 1)).join(", ");
+      const bind: unknown[] = [tenantId, start, end];
+      if (topCampaigns !== null) bind.push([...topCampaigns]);
+      const rows = await select<Record<string, string | number | null>>(
+        `SELECT ${select1}, count(*)::int AS "leads", (count(*) FILTER (WHERE x."status" = 'won'))::int AS "won"
+         FROM "Lead" x
+         WHERE x."tenantId" = $1::uuid AND x."createdAt" >= $2::timestamptz AND x."createdAt" < $3::timestamptz
+         GROUP BY ${group1}`,
+        bind,
+      );
+      return rows.map((row) => ({
+        key: JSON.stringify(cols.map((_, i) => row[`d${String(i)}`] ?? null)),
+        leads: Number(row.leads),
+        won: Number(row.won),
+      }));
+    },
+
+    async funnel(tenantId, listingId, from, to, start, end) {
+      const events = await select<{ eventType: string; total: number }>(
+        `SELECT "eventType", sum("count")::float8 AS "total" FROM "MetricSummary"
+         WHERE "tenantId" = $1::uuid AND "day" BETWEEN $2::date AND $3::date AND "entityId" = $4::uuid
+           AND "eventType" IN ('property_view', 'whatsapp_click', 'phone_click', 'contact_click', 'property_share')
+         GROUP BY "eventType"`,
+        [tenantId, from, to, listingId],
+      );
+      const count = (type: string): number => events.find((e) => e.eventType === type)?.total ?? 0;
+      const leads = await select<{ leads: number; won: number }>(
+        `SELECT count(*)::int AS "leads", (count(*) FILTER (WHERE "status" = 'won'))::int AS "won" FROM "Lead"
+         WHERE "tenantId" = $1::uuid AND "listingId" = $2::uuid
+           AND "createdAt" >= $3::timestamptz AND "createdAt" < $4::timestamptz`,
+        [tenantId, listingId, start, end],
+      );
+      // Visitas agendadas = no canceladas (incluye las ya realizadas); realizadas = `completed`. Por fecha de la visita.
+      const visits = await select<{ scheduled: number; completed: number }>(
+        `SELECT (count(*) FILTER (WHERE "status" <> 'canceled'))::int AS "scheduled",
+                (count(*) FILTER (WHERE "status" = 'completed'))::int AS "completed"
+         FROM "Visit"
+         WHERE "tenantId" = $1::uuid AND "listingId" = $2::uuid
+           AND "scheduledAt" >= $3::timestamptz AND "scheduledAt" < $4::timestamptz`,
+        [tenantId, listingId, start, end],
+      );
+      return {
+        views: count("property_view"),
+        whatsappClicks: count("whatsapp_click"),
+        phoneClicks: count("phone_click"),
+        contactClicks: count("contact_click"),
+        shares: count("property_share"),
+        leads: leads[0]?.leads ?? 0,
+        won: leads[0]?.won ?? 0,
+        visitsScheduled: visits[0]?.scheduled ?? 0,
+        visitsCompleted: visits[0]?.completed ?? 0,
+      };
+    },
+
+    async leadsPerformance(tenantId, start, end) {
+      const bind = [tenantId, start, end];
+      const totals = await select<{ received: number; open: number; won: number; lost: number }>(
+        `SELECT count(*)::int AS "received",
+                (count(*) FILTER (WHERE "status" NOT IN ('won', 'lost')))::int AS "open",
+                (count(*) FILTER (WHERE "status" = 'won'))::int AS "won",
+                (count(*) FILTER (WHERE "status" = 'lost'))::int AS "lost"
+         FROM "Lead"
+         WHERE "tenantId" = $1::uuid AND "createdAt" >= $2::timestamptz AND "createdAt" < $3::timestamptz`,
+        bind,
+      );
+      const bySource = await select<{ source: LeadSource; count: number }>(
+        `SELECT "source", count(*)::int AS "count" FROM "Lead"
+         WHERE "tenantId" = $1::uuid AND "createdAt" >= $2::timestamptz AND "createdAt" < $3::timestamptz
+         GROUP BY "source" ORDER BY "count" DESC, "source"`,
+        bind,
+      );
+      const t = totals[0];
+      return {
+        received: t?.received ?? 0,
+        open: t?.open ?? 0,
+        won: t?.won ?? 0,
+        lost: t?.lost ?? 0,
+        bySource,
+      };
+    },
+
+    async firstResponse(tenantId, start, end) {
+      // D3/D6: `firstResponseAt` es el primer cambio de estado. La salida `new -> lost` NO es una respuesta al contacto:
+      // esos leads quedan fuera de la muestra.
+      const rows = await select<{ sample: number; average: number | null; median: number | null }>(
+        `SELECT count(*)::int AS "sample",
+                round(avg(secs))::float8 AS "average",
+                round((percentile_cont(0.5) WITHIN GROUP (ORDER BY secs))::numeric)::float8 AS "median"
+         FROM (
+           SELECT GREATEST(0, extract(epoch FROM l."firstResponseAt" - l."createdAt")) AS secs
+           FROM "Lead" l
+           WHERE l."tenantId" = $1::uuid AND l."createdAt" >= $2::timestamptz AND l."createdAt" < $3::timestamptz
+             AND l."firstResponseAt" IS NOT NULL
+             AND NOT EXISTS (
+               SELECT 1 FROM "LeadActivity" a
+               WHERE a."tenantId" = l."tenantId" AND a."leadId" = l."id" AND a."type" = 'status_change'
+                 AND a."data"->>'from' = 'new' AND a."data"->>'to' = 'lost'
+             )
+         ) s`,
+        [tenantId, start, end],
+      );
+      const r = rows[0];
+      return {
+        sampleSize: r?.sample ?? 0,
+        averageSeconds: r?.average ?? null,
+        medianSeconds: r?.median ?? null,
+      };
+    },
+
+    async lostReasons(tenantId, start, end) {
+      return select<{ reason: LeadLostReason; count: number }>(
+        `SELECT "lostReason" AS "reason", count(*)::int AS "count" FROM "Lead"
+         WHERE "tenantId" = $1::uuid AND "status" = 'lost' AND "lostReason" IS NOT NULL
+           AND "createdAt" >= $2::timestamptz AND "createdAt" < $3::timestamptz
+         GROUP BY "lostReason" ORDER BY "count" DESC, "lostReason"`,
+        [tenantId, start, end],
+      );
+    },
+
+    async unmet(tenantId, from, to, limit, offset) {
+      // Un barrio fusionado (alias) cuenta bajo su destino: se resuelve al leer.
+      const grouped = `
+        SELECT s."operation", s."propertyTypeId", s."localityId", COALESCE(n."aliasOfId", s."neighborhoodId") AS "neighborhoodId",
+               s."bedroomsBucket", s."currency", s."priceMin", s."priceMax",
+               sum(s."searches")::float8 AS "searches", sum(s."zeroResults")::float8 AS "zeroResults"
+        FROM "SearchSummary" s
+        LEFT JOIN "Neighborhood" n ON n."id" = s."neighborhoodId"
+        WHERE s."tenantId" = $1::uuid AND s."day" BETWEEN $2::date AND $3::date
+        GROUP BY s."operation", s."propertyTypeId", s."localityId", COALESCE(n."aliasOfId", s."neighborhoodId"),
+                 s."bedroomsBucket", s."currency", s."priceMin", s."priceMax"
+        HAVING sum(s."zeroResults") > 0`;
+      const total = await select<{ total: number }>(
+        `SELECT count(*)::int AS "total" FROM (${grouped}) g`,
+        [tenantId, from, to],
+      );
+      const rows = await select<
+        Omit<UnmetRow, "priceMin" | "priceMax"> & {
+          priceMin: string | null;
+          priceMax: string | null;
+        }
+      >(
+        `SELECT g.*, pt."name" AS "propertyTypeName", loc."name" AS "localityName", nb."name" AS "neighborhoodName"
+         FROM (${grouped}) g
+         LEFT JOIN "PropertyType" pt ON pt."id" = g."propertyTypeId"
+         LEFT JOIN "Locality" loc ON loc."id" = g."localityId"
+         LEFT JOIN "Neighborhood" nb ON nb."id" = g."neighborhoodId"
+         ORDER BY g."zeroResults" DESC, g."searches" DESC, g."operation", g."propertyTypeId", g."localityId",
+                  g."neighborhoodId", g."bedroomsBucket", g."currency", g."priceMin"
+         LIMIT $4::integer OFFSET $5::integer`,
+        [tenantId, from, to, limit, offset],
+      );
+      return {
+        total: total[0]?.total ?? 0,
+        rows: rows.map((row) => ({
+          ...row,
+          priceMin: row.priceMin === null ? null : Number(row.priceMin),
+          priceMax: row.priceMax === null ? null : Number(row.priceMax),
+        })),
+      };
+    },
+
+    async rejections(tenantId, from, to) {
+      return select<{ day: DayKey; reason: string; count: number }>(
+        `SELECT "day"::text AS "day", "reason", "count" FROM "MetricRejection"
+         WHERE "tenantId" = $1::uuid AND "day" BETWEEN $2::date AND $3::date AND "count" > 0
+         ORDER BY "day", "reason"`,
+        [tenantId, from, to],
+      );
+    },
+  };
+}

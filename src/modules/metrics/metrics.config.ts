@@ -17,6 +17,9 @@ export interface MetricsConfig {
   visitorMaxEventsPerMinute: number;
   /** Ventana de deduplicacion (D3: "ventana corta, ~10 s"): mismo visitante + tipo + entidad = un evento. */
   duplicateWindowMs: number;
+  /** Lecturas del panel (agregaciones sobre el resumen): por inmobiliaria y por usuario de la sesion, por minuto. */
+  readPerTenantPerMinute: number;
+  readPerUserPerMinute: number;
 }
 
 export const DEFAULT_METRICS_CONFIG: MetricsConfig = {
@@ -24,6 +27,8 @@ export const DEFAULT_METRICS_CONFIG: MetricsConfig = {
   tenantPerMinute: 3_000,
   visitorMaxEventsPerMinute: 60,
   duplicateWindowMs: 10_000,
+  readPerTenantPerMinute: 300,
+  readPerUserPerMinute: 120,
 };
 
 export function resolveMetricsConfig(overrides: Partial<MetricsConfig> | undefined): MetricsConfig {
@@ -35,3 +40,9 @@ export const METRICS_INGEST_IP_SCOPE = "metrics-ingest:ip";
 
 /** Ventana (ms) del conteo de frecuencia de un visitante. */
 export const VISITOR_RATE_WINDOW_MS = 60_000;
+
+/** Scopes de los contadores de las lecturas del panel de metricas (por inmobiliaria y por usuario). */
+export const METRICS_READ_SCOPES = {
+  tenant: "metrics-read:tenant",
+  user: "metrics-read:user",
+} as const;

@@ -11,7 +11,8 @@ import { tenantIsolationPolicy } from "./rls.js";
  * Cada partición lleva su propio `ENABLE` + `FORCE` RLS y la política `tenant_isolation`: una consulta directa
  * a la partición (que no pasa por las políticas del padre) sigue filtrada por tenant, y el catálogo de la
  * suite de aislamiento exige RLS forzado en toda tabla con `tenantId`. Los privilegios del rol `app` son los
- * del padre (SELECT, INSERT: append-only); el borrado del crudo es `DROP` de la partición (lo hace el rol dueño).
+ * del padre (SELECT, INSERT y, desde M6-03, DELETE: el job de retención borra el crudo con resumen por tenant, bajo RLS;
+ * nunca UPDATE). Borrar la partición entera (DROP) requiere el rol dueño y no lo hace el worker.
  */
 export const METRIC_EVENT_TABLE = "MetricEvent";
 
@@ -43,7 +44,7 @@ export function metricPartitionStatements(day: DayKey): string[] {
   return [
     `CREATE TABLE "${name}" PARTITION OF "${METRIC_EVENT_TABLE}" FOR VALUES FROM ('${day}') TO ('${next}')`,
     tenantIsolationPolicy(name),
-    `GRANT SELECT, INSERT ON "${name}" TO app`,
+    `GRANT SELECT, INSERT, DELETE ON "${name}" TO app`,
   ];
 }
 
