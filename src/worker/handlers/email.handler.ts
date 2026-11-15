@@ -1,0 +1,184 @@
+import { LeadEmailPayloadSchema } from "@smartprop/shared";
+import type { Sequelize } from "sequelize";
+import { loadLeadEmailData } from "../../db/repositories/lead-email.repository.js";
+import { resolveSender, type EmailSender } from "../../integrations/email/index.js";
+import {
+  enqueue,
+  OutboxPayloadSchema,
+  type JobContext,
+  type JobHandler,
+} from "../../shared/outbox/index.js";
+import { withTenantContext } from "../../shared/tenancy/index.js";
+import { recipientIdempotencyKey } from "./admin-alert.handler.js";
+import {
+  buildLeadNewEmail,
+  buildVisitorConfirmationEmail,
+  cleanTitle,
+  type BuiltEmail,
+} from "./email-content.js";
+
+/**
+ * HANDLER DE `email` (M5-03, L03). Dos plantillas, ambas con SOLO ids en el outbox (`leadId`, `activityId`):
+ *
+ * 1. `lead_new`: aviso a la inmobiliaria en cada consulta. Destinatarios: el agente asignado (activo) o, sin
+ *    asignar, el dueno y los administradores activos (D6). Un mensaje por destinatario.
+ * 2. `lead_visitor_confirmation`: confirmacion al visitante (solo primer contacto del lead; la decision es de M5-02).
+ *    Se omite, y el job termina `done`, si el contacto no tiene email (anonimizado) o si la inmobiliaria ya llego al
+ *    tope de confirmaciones por hora (`LEAD_CONFIRMATION_PER_TENANT_PER_HOUR`): el aviso a la inmobiliaria no se topa.
+ *
+ * Flujo: el job corre FUERA de transaccion; el handler abre UNA transaccion corta con el `app.tenant_id` del job,
+ * lee el lead, la consulta, el contacto, el remitente y los destinatarios (nunca del outbox), la cierra, y recien
+ * entonces llama al proveedor (la llamada de red no retiene una conexion). El `tenantId` sale del job.
+ *
+ * Remitente (L03, RT-09): el dominio del tenant si esta verificado; si no, el dominio de respaldo de SmartProp con el
+ * nombre de la inmobiliaria. Ver `resolveSender`.
+ *
+ * Idempotencia: cada envio lleva una clave derivada de la del job y del destinatario; el proveedor no duplica un envio
+ * repetido (p. ej. si el proceso cae entre el envio y el cierre del job).
+ *
+ * Reintentos con backoff: los hace el runner. En el ULTIMO intento fallido se encola un `admin_alert`
+ * (`event: "email.delivery_failed"`, solo ids) en una transaccion del tenant y se relanza el error: el job queda
+ * `failed` (visible en `GET /admin/outbox?status=failed`) y el aviso llega al superadmin.
+ *
+ * Nada de lo que se registra o se guarda lleva el nombre, el mensaje, direcciones ni el cuerpo del email: solo ids.
+ */
+export interface EmailHandlerLogger {
+  info(obj: Record<string, unknown>, msg: string): void;
+  warn(obj: Record<string, unknown>, msg: string): void;
+}
+
+export interface EmailHandlerDeps {
+  sequelize: Sequelize;
+  sender: EmailSender;
+  logger: EmailHandlerLogger;
+  /** Intentos totales del runner (`WORKER_MAX_ATTEMPTS`): el ultimo intento fallido dispara el aviso. */
+  maxAttempts: number;
+  /** Direccion de SmartProp en un dominio verificado, para los tenants sin dominio verificado. */
+  fallbackFromAddress: string;
+  /** Tope de confirmaciones al visitante por tenant y por hora. */
+  confirmationPerTenantPerHour: number;
+}
+
+export class EmailJobError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "EmailJobError";
+  }
+}
+
+export function createEmailHandler(deps: EmailHandlerDeps): JobHandler {
+  const { sequelize, sender, logger } = deps;
+
+  async function raiseAlert(
+    job: JobContext,
+    tenantId: string,
+    leadId: string,
+    template: string,
+  ): Promise<void> {
+    try {
+      await withTenantContext(sequelize, tenantId, () =>
+        enqueue(
+          {
+            type: "admin_alert",
+            idempotencyKey: `email-failed:${job.id}`,
+            payload: OutboxPayloadSchema.parse({
+              leadId,
+              template,
+              event: "email.delivery_failed",
+            }),
+          },
+          job.clock,
+        ),
+      );
+    } catch {
+      // El aviso es secundario: si falla, el job igual queda `failed` y se ve en el backoffice.
+      logger.warn({ jobId: job.id }, "no se pudo encolar el aviso de email fallido");
+    }
+  }
+
+  async function run(job: JobContext, tenantId: string): Promise<void> {
+    const parsed = LeadEmailPayloadSchema.safeParse(job.payload);
+    if (!parsed.success) throw new EmailJobError("payload de email invalido");
+    const { template, leadId, activityId } = parsed.data;
+
+    const data = await withTenantContext(sequelize, tenantId, () =>
+      loadLeadEmailData(sequelize, {
+        tenantId,
+        leadId,
+        activityId,
+        withConfirmationRank: template === "lead_visitor_confirmation",
+      }),
+    );
+    const sender_ = resolveSender(data.tenant, { fallbackFromAddress: deps.fallbackFromAddress });
+    const brand = sender_.from.name;
+    const base = { jobId: job.id, template, usedFallback: sender_.usedFallback };
+
+    if (template === "lead_new") {
+      if (data.recipients.length === 0) throw new EmailJobError("sin destinatarios para el aviso");
+      const built: BuiltEmail = buildLeadNewEmail({
+        brand,
+        visitorName: data.contact.name,
+        visitorEmail: data.contact.emailNorm,
+        visitorPhone: data.contact.phoneE164,
+        listingTitle: data.lead.listingTitle ? cleanTitle(data.lead.listingTitle) : null,
+        message: data.activity.body,
+      });
+      for (const recipient of data.recipients) {
+        await sender.send({
+          from: sender_.from,
+          to: [recipient.email],
+          subject: built.subject,
+          text: built.text,
+          idempotencyKey: recipientIdempotencyKey(job.idempotencyKey, recipient.id),
+          signal: job.signal,
+        });
+      }
+      logger.info({ ...base, recipients: data.recipients.length }, "email de lead enviado");
+      return;
+    }
+
+    // lead_visitor_confirmation
+    if (data.contact.anonymizedAt !== null || data.contact.emailNorm === null) {
+      logger.info({ ...base }, "confirmacion omitida: el contacto no tiene email");
+      return;
+    }
+    if ((data.confirmationRank ?? 1) > deps.confirmationPerTenantPerHour) {
+      logger.warn(
+        { ...base, limit: deps.confirmationPerTenantPerHour },
+        "confirmacion omitida: tope por hora de la inmobiliaria",
+      );
+      return;
+    }
+    const built = buildVisitorConfirmationEmail({
+      brand,
+      visitorName: data.contact.name,
+      locale: data.lead.locale,
+    });
+    await sender.send({
+      from: sender_.from,
+      to: [data.contact.emailNorm],
+      ...(sender_.replyTo ? { replyTo: sender_.replyTo } : {}),
+      subject: built.subject,
+      text: built.text,
+      idempotencyKey: recipientIdempotencyKey(job.idempotencyKey, data.contact.emailNorm),
+      signal: job.signal,
+    });
+    logger.info({ ...base }, "email de lead enviado");
+  }
+
+  return async (job) => {
+    const tenantId = job.tenantId;
+    if (tenantId === null) throw new EmailJobError("email exige un job de tenant");
+    try {
+      await run(job, tenantId);
+    } catch (error) {
+      if (job.attempt >= deps.maxAttempts) {
+        const parsed = LeadEmailPayloadSchema.safeParse(job.payload);
+        if (parsed.success) {
+          await raiseAlert(job, tenantId, parsed.data.leadId, parsed.data.template);
+        }
+      }
+      throw error;
+    }
+  };
+}

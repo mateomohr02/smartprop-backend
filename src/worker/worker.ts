@@ -1,6 +1,11 @@
 import { pino } from "pino";
 import { EnvError, loadWorkerEnv, type WorkerEnv } from "../config/env.js";
 import { CloudinaryStorage } from "../integrations/cloudinary/index.js";
+import {
+  FakeEmailSender,
+  ResendEmailSender,
+  type EmailSender,
+} from "../integrations/email/index.js";
 import { HttpSiteRevalidator } from "../integrations/revalidate/index.js";
 import { createDefaultCatalogReferenceRegistry } from "../modules/catalog/catalog-references.js";
 import { createAesGcmCipher } from "../shared/crypto/index.js";
@@ -10,7 +15,7 @@ import { SystemClock, type Clock } from "../shared/clock/index.js";
 import { createErrorLogService } from "../shared/errorlog/index.js";
 import { createOutboxRunner, HandlerRegistry } from "../shared/outbox/index.js";
 import { PgAdvisoryLocker } from "./advisory-lock.js";
-import { registerProvisionalHandlers } from "./provisional-handlers.js";
+import { registerEmailHandlers } from "./handlers/index.js";
 import { createRevalidateHandler } from "./handlers/revalidate.handler.js";
 import { checkMetricPartitionHorizon } from "./jobs/check-metric-partition-horizon.js";
 import { reassignMergedNeighborhoods } from "./jobs/reassign-neighborhoods.js";
@@ -51,7 +56,6 @@ async function main(): Promise<void> {
     );
   }
 
-  // Los handlers reales (email, admin_alert) se registran en los hitos que los implementan.
   const registry = new HandlerRegistry();
   // L08 (M3-05): revalida el sitio del tenant. El secreto de cada tenant se descifra con la clave maestra.
   const cipher = createAesGcmCipher(
@@ -69,9 +73,28 @@ async function main(): Promise<void> {
       maxAttempts: env.WORKER_MAX_ATTEMPTS,
     }),
   );
-  // Provisional hasta M5 (integracion de email): `admin_alert` se valida, se registra sin datos personales
-  // y termina `done` en vez de fallar. No envia ningun email. Ver `provisional-handlers.ts`.
-  registerProvisionalHandlers(registry, logger);
+  // M5-03: emails de leads (L03) y alertas al equipo de SmartProp (`admin_alert`, D21.1) detras de `EmailSender`.
+  // Sin clave de Resend, fuera de produccion, se usa el envio FALSO en memoria (nada sale a internet).
+  let sender: EmailSender;
+  if (env.RESEND_API_KEY && env.EMAIL_SENDER !== "fake") {
+    sender = new ResendEmailSender({
+      apiKey: env.RESEND_API_KEY,
+      ...(env.RESEND_API_BASE_URL ? { baseUrl: env.RESEND_API_BASE_URL } : {}),
+      timeoutMs: env.EMAIL_TIMEOUT_MS,
+    });
+  } else {
+    sender = new FakeEmailSender();
+    logger.warn({}, "Resend no configurado: los emails usan el envio falso en memoria");
+  }
+  registerEmailHandlers(registry, {
+    sequelize,
+    sender,
+    logger,
+    maxAttempts: env.WORKER_MAX_ATTEMPTS,
+    fallbackFromAddress: env.EMAIL_FALLBACK_FROM_ADDRESS ?? "avisos@smartprop.invalid",
+    confirmationPerTenantPerHour: env.LEAD_CONFIRMATION_PER_TENANT_PER_HOUR,
+    adminAlertRecipients: env.ADMIN_ALERT_EMAIL,
+  });
   const runner = createOutboxRunner({
     sequelize,
     registry,

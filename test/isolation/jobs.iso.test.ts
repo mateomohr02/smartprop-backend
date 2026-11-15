@@ -128,26 +128,34 @@ for (const type of jobTypes) {
       clock = new FakeClock(START);
       observations = [];
       const due = clock.now();
+      const payloadOf = async (
+        tenantId: string | null,
+      ): Promise<Record<string, unknown> | undefined> =>
+        jobCase.payloadFor ? await jobCase.payloadFor(world, tenantId) : jobCase.payload;
+      const aPayload = await payloadOf(world.seed.a.id);
       aJobId = await insertJob(world.migrator, {
         tenantId: world.seed.a.id,
         type,
         key: `iso:${type}:a`,
         nextRunAt: due,
-        ...(jobCase.payload ? { payload: jobCase.payload } : {}),
+        ...(aPayload ? { payload: aPayload } : {}),
       });
+      const bPayload = await payloadOf(world.seed.b.id);
       bJobId = await insertJob(world.migrator, {
         tenantId: world.seed.b.id,
         type,
         key: `iso:${type}:b`,
         nextRunAt: due,
-        ...(jobCase.payload ? { payload: jobCase.payload } : {}),
+        ...(bPayload ? { payload: bPayload } : {}),
       });
       if (jobCase.hasGlobalJobs) {
+        const globalPayload = await payloadOf(null);
         await insertJob(world.migrator, {
           tenantId: null,
           type,
           key: `iso:${type}:global`,
           nextRunAt: due,
+          ...(globalPayload ? { payload: globalPayload } : {}),
         });
       }
     });

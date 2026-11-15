@@ -2,9 +2,12 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { OUTBOX_JOB_TYPES, type OutboxJobType } from "@smartprop/shared";
 import type { Sequelize } from "sequelize";
 import { expect } from "vitest";
+import { FakeEmailSender } from "../../../src/integrations/email/index.js";
 import { FakeSiteRevalidator } from "../../../src/integrations/revalidate/index.js";
 import { createDefaultCatalogReferenceRegistry } from "../../../src/modules/catalog/catalog-references.js";
 import { createAesGcmCipher } from "../../../src/shared/crypto/index.js";
+import { createAdminAlertHandler } from "../../../src/worker/handlers/admin-alert.handler.js";
+import { createEmailHandler } from "../../../src/worker/handlers/email.handler.js";
 import { createRevalidateHandler } from "../../../src/worker/handlers/revalidate.handler.js";
 import { reassignMergedNeighborhoods } from "../../../src/worker/jobs/reassign-neighborhoods.js";
 import { checkMetricPartitionHorizon } from "../../../src/worker/jobs/check-metric-partition-horizon.js";
@@ -51,6 +54,11 @@ export interface JobCase {
   prepare?: (world: IsolationWorld) => Promise<void>;
   /** Payload de los jobs sembrados (por defecto `{}`): un handler real puede exigir su forma. */
   payload?: Record<string, unknown>;
+  /**
+   * Payload POR TENANT (`null` = job global): para handlers cuyos ids pertenecen a cada tenant (p. ej. el `leadId` de
+   * cada uno). Si esta, manda sobre `payload`. Se llama despues de `prepare`.
+   */
+  payloadFor?: (world: IsolationWorld, tenantId: string | null) => Promise<Record<string, unknown>>;
 }
 
 /** Handler de referencia: el patron que debe seguir un handler real (un tenant por transaccion). */
@@ -102,13 +110,6 @@ export function referenceHandler(
   };
 }
 
-const reference = (description: string, hasGlobalJobs = false): JobCase => ({
-  description,
-  hasGlobalJobs,
-  handler: (world, observe) =>
-    referenceHandler(world.sequelize, () => [world.seed.a.id, world.seed.b.id], observe),
-});
-
 const REVALIDATE_CIPHER = createAesGcmCipher([randomBytes(32).toString("base64")]);
 const sitesReady = new WeakSet<IsolationWorld>();
 
@@ -138,7 +139,50 @@ async function ensureSites(world: IsolationWorld): Promise<void> {
 
 /** Un tipo nuevo en `OUTBOX_JOB_TYPES` rompe la compilacion hasta que se agregue aca (Record exhaustivo). */
 export const OUTBOX_JOB_CASES: Record<OutboxJobType, JobCase> = {
-  email: reference("Envio de emails desde el dominio del tenant (TODO: handler real, M5)."),
+  email: {
+    description:
+      "Emails de leads (M5-03, L03): handler REAL con el envio falso; cada job lee el lead de SU tenant y escribe solo a usuarios o contactos de ese tenant.",
+    async payloadFor(world, tenantId) {
+      const { rows } = await world.migrator.query<{ leadId: string; activityId: string }>(
+        `SELECT l."id" AS "leadId", a."id" AS "activityId"
+           FROM "Lead" l JOIN "LeadActivity" a ON a."leadId" = l."id" AND a."type" = 'inquiry'
+          WHERE l."tenantId" = $1 ORDER BY a."createdAt", a."id" LIMIT 1`,
+        [tenantId],
+      );
+      return { template: "lead_new", ...rows[0]! };
+    },
+    handler: (world, observe) => {
+      const sender = new FakeEmailSender();
+      const handler = createEmailHandler({
+        sequelize: world.sequelize,
+        sender,
+        logger: { info() {}, warn() {} },
+        maxAttempts: 3,
+        fallbackFromAddress: "avisos@smartprop.example.com",
+        confirmationPerTenantPerHour: 60,
+      });
+      return async (job: JobContext) => {
+        const before = sender.sent.length;
+        await handler(job);
+        // Los destinatarios del aviso son usuarios del tenant: de ahi sale el tenant de lo que el handler toco.
+        const seen = new Set<string>();
+        for (const mail of sender.sent.slice(before)) {
+          const { rows } = await world.migrator.query<{ tenantId: string }>(
+            `SELECT "tenantId" FROM "User" WHERE "email" = $1`,
+            [mail.to[0]],
+          );
+          for (const row of rows) seen.add(row.tenantId);
+        }
+        expect(sender.sent.length, "el aviso no se envio").toBeGreaterThan(before);
+        observe({
+          jobId: job.id,
+          jobTenantId: job.tenantId,
+          seenTenantIds: [...seen],
+          crossTenantWrites: 0,
+        });
+      };
+    },
+  },
   revalidate: {
     description:
       "Revalidacion del sitio del tenant (L08, M3-05): handler REAL con el sitio falso; los tags llevan solo el tenant del job.",
@@ -172,7 +216,49 @@ export const OUTBOX_JOB_CASES: Record<OutboxJobType, JobCase> = {
       };
     },
   },
-  admin_alert: reference("Alerta al superadmin; puede ser global (TODO: handler real, M9).", true),
+  admin_alert: {
+    description:
+      "Alerta por email al equipo de SmartProp (M5-03, D21.1): handler REAL con el envio falso; el aviso de un tenant lleva solo el slug de SU tenant y el global no lleva ninguno.",
+    hasGlobalJobs: true,
+    payloadFor(_world, tenantId) {
+      return Promise.resolve(
+        tenantId === null
+          ? { template: "superadmin_2fa_locked", userId: randomUUID(), kind: "lock_first" }
+          : { neighborhoodId: randomUUID(), event: "neighborhood.pending_review" },
+      );
+    },
+    handler: (world, observe) => {
+      const sender = new FakeEmailSender();
+      const handler = createAdminAlertHandler({
+        sequelize: world.sequelize,
+        sender,
+        logger: { info() {}, warn() {} },
+        fromAddress: "avisos@smartprop.example.com",
+        recipients: ["alertas@smartprop.example.com"],
+      });
+      return async (job: JobContext) => {
+        const before = sender.sent.length;
+        await handler(job);
+        expect(sender.sent.length, "la alerta no se envio").toBe(before + 1);
+        // El tenant que el handler leyo sale del `slug` del cuerpo (un job global no lee ninguno).
+        const slug = /Inmobiliaria: (\S+)/.exec(sender.sent[before]!.text)?.[1];
+        const seen: string[] = [];
+        if (slug) {
+          const { rows } = await world.migrator.query<{ id: string }>(
+            `SELECT "id" FROM "Tenant" WHERE "slug" = $1`,
+            [slug],
+          );
+          seen.push(...rows.map((row) => row.id));
+        }
+        observe({
+          jobId: job.id,
+          jobTenantId: job.tenantId,
+          seenTenantIds: seen,
+          crossTenantWrites: 0,
+        });
+      };
+    },
+  },
 };
 
 async function expectHorizonAlert(world: IsolationWorld): Promise<void> {

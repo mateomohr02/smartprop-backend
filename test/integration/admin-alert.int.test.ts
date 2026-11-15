@@ -1,7 +1,8 @@
 import request from "supertest";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { FakeEmailSender } from "../../src/integrations/email/index.js";
 import { createOutboxRunner, HandlerRegistry } from "../../src/shared/outbox/index.js";
-import { registerProvisionalHandlers } from "../../src/worker/provisional-handlers.js";
+import { registerEmailHandlers } from "../../src/worker/handlers/index.js";
 import {
   loginBody,
   parseSetCookies,
@@ -11,12 +12,15 @@ import {
 import { insertJob, outboxRows } from "../../test-utils/outbox.js";
 import { seedGeo } from "../../test-utils/seed-geo.js";
 
+const ALERT_TO = "alertas@smartprop.example.com";
+const FROM = "avisos@smartprop.example.com";
+
 /**
- * Handler PROVISIONAL de `admin_alert` (M2-05, hasta el email de M5): sin el, el aviso de un barrio nuevo
- * (M2-04) y el de bloqueo de 2FA del superadmin (D21.1) terminarian `failed` tras los reintentos. Postgres
- * real, rol `app`, el runner de verdad con el registro que arma el worker.
+ * Handler REAL de `admin_alert` (M5-03, cierra D21.1): el aviso de un barrio nuevo (M2-04), el de bloqueo de 2FA del
+ * superadmin y el de revalidacion/email agotados salen por email al destinatario de `ADMIN_ALERT_EMAIL`, con el envio
+ * FALSO (nunca Resend real). Postgres real, rol `app`, el runner de verdad con el registro que arma el worker.
  */
-describe("worker · handler provisional de admin_alert (outbox, runOnce)", () => {
+describe("worker · handler de admin_alert (outbox, runOnce)", () => {
   let h: AuthHarness;
   beforeAll(async () => {
     h = await startAuthHarness();
@@ -24,21 +28,36 @@ describe("worker · handler provisional de admin_alert (outbox, runOnce)", () =>
   }, 180_000);
   afterEach(async () => {
     await h.reset();
+    sender.reset();
   });
   afterAll(async () => {
     await h?.close();
   });
 
-  const logger = { warn: vi.fn() };
-  const runner = (maxAttempts = 5) => {
+  const sender = new FakeEmailSender();
+  const logger = { info: vi.fn(), warn: vi.fn() };
+  const runner = (maxAttempts = 5, recipients: readonly string[] = [ALERT_TO]) => {
     const registry = new HandlerRegistry();
-    registerProvisionalHandlers(registry, logger);
-    return createOutboxRunner({ sequelize: h.sequelize, registry, config: { maxAttempts } });
+    registerEmailHandlers(registry, {
+      sequelize: h.sequelize,
+      sender,
+      logger,
+      maxAttempts,
+      fallbackFromAddress: FROM,
+      confirmationPerTenantPerHour: 60,
+      adminAlertRecipients: recipients,
+    });
+    return createOutboxRunner({
+      sequelize: h.sequelize,
+      registry,
+      jitter: () => 0,
+      config: { maxAttempts, backoffBaseMs: 1_000, backoffMaxMs: 60_000 },
+    });
   };
   const adminAlerts = () =>
     outboxRows(h.migrator, `"type" = 'admin_alert' AND "idempotencyKey" NOT LIKE '%seed:null'`);
 
-  it("el aviso del alta de un barrio (job del tenant creador, solo ids) termina done y es idempotente", async () => {
+  it("el aviso del alta de un barrio (job del tenant creador, solo ids) se envia por email, termina done y es idempotente", async () => {
     const login = await request(h.app)
       .post("/api/v1/auth/login")
       .send(loginBody(h.passwords.ownerA));
@@ -59,22 +78,30 @@ describe("worker · handler provisional de admin_alert (outbox, runOnce)", () =>
     ).rows[0]!.payload as Record<string, unknown>;
     expect(Object.keys(payload).sort()).toEqual(["event", "neighborhoodId"]);
 
-    logger.warn.mockClear();
     const first = await runner().runOnce(h.clock);
     expect(first).toMatchObject({ claimed: 1, done: 1, failed: 0 });
     const [done] = await adminAlerts();
     expect(done).toMatchObject({ status: "done" });
     expect(done!.lastError).toBeNull();
-    // Un log por job, sin datos personales (ni el nombre del barrio, ni emails).
-    expect(logger.warn).toHaveBeenCalledTimes(1);
-    expect(JSON.stringify(logger.warn.mock.calls)).not.toMatch(/Barrio Con Aviso|@example\.com/);
+    // Un solo email, desde el dominio de SmartProp, al destinatario del entorno; sin datos personales ni el nombre del barrio.
+    expect(sender.sent).toHaveLength(1);
+    const [email] = sender.sent;
+    expect(email).toMatchObject({ to: [ALERT_TO], from: { address: FROM, name: "SmartProp" } });
+    expect(email!.subject).toContain("barrio");
+    expect(email!.text).toContain(String(payload.neighborhoodId));
+    expect(email!.text).toContain(h.seed.a.slug);
+    expect(email!.text + email!.subject).not.toMatch(/Barrio Con Aviso|@example\.com/);
+    expect(JSON.stringify([...logger.info.mock.calls, ...logger.warn.mock.calls])).not.toMatch(
+      /Barrio Con Aviso|@example\.com/,
+    );
 
-    // Idempotente: volver a correr no procesa nada mas.
+    // Idempotente: volver a correr no procesa nada mas ni reenvia.
     expect(await runner().runOnce(h.clock)).toMatchObject({ claimed: 0 });
     expect((await adminAlerts())[0]!.status).toBe("done");
+    expect(sender.sent).toHaveLength(1);
   });
 
-  it("el aviso global de bloqueo de 2FA (superadmin_2fa_locked, sin tenant) tambien termina done", async () => {
+  it("el aviso global de bloqueo de 2FA (superadmin_2fa_locked, sin tenant) se envia por email y termina done (D21.1)", async () => {
     await insertJob(h.migrator, {
       tenantId: null,
       type: "admin_alert",
@@ -93,6 +120,75 @@ describe("worker · handler provisional de admin_alert (outbox, runOnce)", () =>
       `"idempotencyKey" = 'global:superadmin-2fa-locked:1'`,
     );
     expect(job).toMatchObject({ status: "done", tenantId: null });
+    expect(sender.sent).toHaveLength(1);
+    expect(sender.sent[0]).toMatchObject({ to: [ALERT_TO], from: { address: FROM } });
+    expect(sender.sent[0]!.subject).toContain("2FA");
+    expect(sender.sent[0]!.text).toContain(h.seed.superadminId);
+    expect(sender.sent[0]!.text).toContain("lock_first");
+    // El aviso global no lleva ningun dato de un tenant.
+    expect(sender.sent[0]!.text).not.toContain("Inmobiliaria:");
+  });
+
+  it("varios destinatarios: un mensaje a cada uno", async () => {
+    await insertJob(h.migrator, {
+      tenantId: null,
+      type: "admin_alert",
+      key: "global:multi:1",
+      nextRunAt: h.clock.now(),
+      payload: {
+        template: "superadmin_2fa_locked",
+        userId: h.seed.superadminId,
+        kind: "lock_repeat",
+      },
+    });
+    await runner(5, [ALERT_TO, "segundo@smartprop.example.com"]).runOnce(h.clock);
+    expect(sender.sent.map((email) => email.to[0]).sort()).toEqual(
+      [ALERT_TO, "segundo@smartprop.example.com"].sort(),
+    );
+  });
+
+  it("sin ADMIN_ALERT_EMAIL (solo desarrollo) el job termina done con un warn y no envia nada", async () => {
+    await insertJob(h.migrator, {
+      tenantId: null,
+      type: "admin_alert",
+      key: "global:none:1",
+      nextRunAt: h.clock.now(),
+      payload: {
+        template: "superadmin_2fa_locked",
+        userId: h.seed.superadminId,
+        kind: "lock_first",
+      },
+    });
+    logger.warn.mockClear();
+    const summary = await runner(5, []).runOnce(h.clock);
+    expect(summary).toMatchObject({ done: 1, failed: 0 });
+    expect(sender.sent).toHaveLength(0);
+    expect(logger.warn).toHaveBeenCalledTimes(1);
+  });
+
+  it("proveedor caido: el job se reintenta con backoff y, al agotarse, queda failed (visible en el backoffice) sin repetir datos", async () => {
+    await insertJob(h.migrator, {
+      tenantId: null,
+      type: "admin_alert",
+      key: "global:down:1",
+      nextRunAt: h.clock.now(),
+      payload: {
+        template: "superadmin_2fa_locked",
+        userId: h.seed.superadminId,
+        kind: "lock_first",
+      },
+    });
+    sender.alwaysFail = true;
+    const first = await runner(2).runOnce(h.clock);
+    expect(first).toMatchObject({ retried: 1, done: 0 });
+    h.clock.advance(60_000);
+    const second = await runner(2).runOnce(h.clock);
+    expect(second).toMatchObject({ failed: 1, done: 0 });
+    const [job] = await outboxRows(h.migrator, `"idempotencyKey" = 'global:down:1'`);
+    expect(job).toMatchObject({ status: "failed", attempts: 2 });
+    expect(job!.lastError).toContain("unavailable");
+    expect(sender.sent).toHaveLength(0);
+    sender.alwaysFail = false;
   });
 
   it("un payload con datos personales (email) se rechaza: el job NO se marca done y el error no repite el dato", async () => {
@@ -114,7 +210,10 @@ describe("worker · handler provisional de admin_alert (outbox, runOnce)", () =>
     expect(job).toMatchObject({ status: "failed" });
     expect(job!.lastError).toContain("email");
     expect(job!.lastError).not.toContain(email);
-    expect(JSON.stringify(logger.warn.mock.calls)).not.toContain(email);
+    expect(JSON.stringify([...logger.info.mock.calls, ...logger.warn.mock.calls])).not.toContain(
+      email,
+    );
+    expect(sender.sent).toHaveLength(0);
   });
 
   it("el payload se cruza con el tenant del job: aviso de barrio sin tenant y aviso de 2FA con tenant fallan", async () => {
@@ -145,26 +244,6 @@ describe("worker · handler provisional de admin_alert (outbox, runOnce)", () =>
       const [job] = await outboxRows(h.migrator, `"idempotencyKey" LIKE '%${key}'`);
       expect(job).toMatchObject({ status: "failed" });
     }
-  });
-
-  it("el aviso de 2FA deja un warn con userId y kind (sin ese rastro el bloqueo se perderia hasta M5)", async () => {
-    await insertJob(h.migrator, {
-      tenantId: null,
-      type: "admin_alert",
-      key: "warn:1",
-      nextRunAt: h.clock.now(),
-      payload: {
-        template: "superadmin_2fa_locked",
-        userId: h.seed.superadminId,
-        kind: "lock_first",
-      },
-    });
-    logger.warn.mockClear();
-    await runner().runOnce(h.clock);
-    expect(logger.warn.mock.calls[0]![0]).toMatchObject({
-      alert: "superadmin_2fa_locked",
-      userId: h.seed.superadminId,
-      kind: "lock_first",
-    });
+    expect(sender.sent).toHaveLength(0);
   });
 });

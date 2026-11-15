@@ -1,4 +1,5 @@
 import type { TenantStatus } from "@smartprop/shared";
+import type { EmailDomainStatus } from "../../integrations/email/domain-status.js";
 import {
   type CreationOptional,
   DataTypes,
@@ -25,6 +26,11 @@ export class TenantModel extends Model<
   declare siteApiKeyEnc: string | null;
   declare vercelProjectId: string | null;
   declare wave: string | null;
+  /** Remitente de los emails de leads en el dominio del tenant (M5-03). Solo lo escribe el superadmin. */
+  declare emailFromAddress: CreationOptional<string | null>;
+  declare emailFromName: CreationOptional<string | null>;
+  declare emailReplyTo: CreationOptional<string | null>;
+  declare emailDomainStatus: CreationOptional<EmailDomainStatus>;
   declare createdAt: CreationOptional<Date>;
   declare updatedAt: CreationOptional<Date>;
 
@@ -44,6 +50,10 @@ export class TenantModel extends Model<
         siteApiKeyEnc: { type: DataTypes.TEXT, allowNull: true },
         vercelProjectId: { type: DataTypes.TEXT, allowNull: true },
         wave: { type: DataTypes.TEXT, allowNull: true },
+        emailFromAddress: { type: DataTypes.TEXT, allowNull: true },
+        emailFromName: { type: DataTypes.TEXT, allowNull: true },
+        emailReplyTo: { type: DataTypes.TEXT, allowNull: true },
+        emailDomainStatus: { type: DataTypes.TEXT, allowNull: false, defaultValue: "unverified" },
         createdAt: DataTypes.DATE,
         updatedAt: DataTypes.DATE,
       },
