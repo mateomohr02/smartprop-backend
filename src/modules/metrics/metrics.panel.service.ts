@@ -249,6 +249,7 @@ export function createMetricsPanelService(deps: MetricsPanelDeps) {
           )
         : null;
 
+      const anyHidden = found.anyHidden || masked.hiddenCells > 0;
       return {
         range: rangeDto(query, timezone),
         groupBy: query.groupBy,
@@ -265,9 +266,10 @@ export function createMetricsPanelService(deps: MetricsPanelDeps) {
             won: leadCounts ? (lead?.won ?? 0) : null,
           };
         }),
-        // NUNCA el conteo exacto: saberlo (y restarlo entre consultas) ayudaria a ubicar las celdas ocultas. Es 0 o 1:
-        // "hay celdas ocultas". PEDIDO para contracts: pasar el campo a booleano (`hasHiddenCells`).
-        hiddenCells: found.anyHidden || masked.hiddenCells > 0 ? 1 : 0,
+        // NUNCA el conteo exacto: saberlo (y restarlo entre consultas) ayudaria a ubicar las celdas ocultas. `hasHiddenCells`
+        // es el campo del contrato; `hiddenCells` (deprecado, 0 o 1) se sigue emitiendo durante la transicion (expand/contract, D4).
+        hasHiddenCells: anyHidden,
+        hiddenCells: anyHidden ? 1 : 0,
       };
     },
 

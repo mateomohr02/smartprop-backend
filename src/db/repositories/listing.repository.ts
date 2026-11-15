@@ -98,6 +98,12 @@ export function buildListingFilter(
   return { where: conditions.join(" AND "), bind };
 }
 
+/** Conteos de una pagina del listado (`leadCount`, `visits30d`). `visits` es `null` si el tenant aun no tiene dias resumidos. */
+export interface ListingPageStats {
+  leadCount: Map<string, number>;
+  visits: Map<string, number> | null;
+}
+
 export function createListingRepository(sequelize: Sequelize) {
   const query = <T extends object>(sql: string, bind: unknown[]): Promise<T[]> =>
     sequelize.query<T>(sql, {
@@ -138,6 +144,44 @@ export function createListingRepository(sequelize: Sequelize) {
           priceAmount: row.priceAmount === null ? null : Number(row.priceAmount),
         })),
         total: Number(total[0]?.total ?? 0),
+      };
+    },
+
+    /**
+     * `leadCount` y `visits30d` de las publicaciones de UNA pagina del listado, en una sola consulta (sin N+1): leads del
+     * tenant por publicacion y visitas (`property_view`) ya resumidas en `MetricSummary` entre `fromDay` y `toDay` (dias de
+     * `Tenant.timezone`). Siempre con `tenantId`. Sin ningun dia resumido (`MetricSummaryDay`) las visitas no estan
+     * disponibles: `visits` es `null` (el panel muestra "—", nunca 0).
+     */
+    async pageStats(
+      listingIds: readonly string[],
+      fromDay: string,
+      toDay: string,
+    ): Promise<ListingPageStats> {
+      if (listingIds.length === 0) return { leadCount: new Map(), visits: new Map() };
+      const rows = await query<{
+        id: string;
+        leadCount: string;
+        visits: string;
+        hasSummaries: boolean;
+      }>(
+        `WITH page AS (SELECT unnest($2::uuid[]) AS "id"),
+              leads AS (
+                SELECT "listingId" AS "id", count(*) AS "n" FROM "Lead"
+                WHERE "tenantId" = $1::uuid AND "listingId" = ANY($2::uuid[]) GROUP BY "listingId"),
+              views AS (
+                SELECT "entityId" AS "id", sum("count") AS "n" FROM "MetricSummary"
+                WHERE "tenantId" = $1::uuid AND "entityId" = ANY($2::uuid[]) AND "eventType" = 'property_view'
+                  AND "day" BETWEEN $3::date AND $4::date GROUP BY "entityId")
+         SELECT page."id", COALESCE(leads."n", 0)::text AS "leadCount", COALESCE(views."n", 0)::text AS "visits",
+                EXISTS (SELECT 1 FROM "MetricSummaryDay" d WHERE d."tenantId" = $1::uuid) AS "hasSummaries"
+         FROM page LEFT JOIN leads ON leads."id" = page."id" LEFT JOIN views ON views."id" = page."id"`,
+        [requireTenantId(), [...listingIds], fromDay, toDay],
+      );
+      const hasSummaries = rows.some((row) => row.hasSummaries);
+      return {
+        leadCount: new Map(rows.map((row) => [row.id, Number(row.leadCount)])),
+        visits: hasSummaries ? new Map(rows.map((row) => [row.id, Number(row.visits)])) : null,
       };
     },
 

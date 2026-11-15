@@ -5,6 +5,7 @@ import type { RateLimiter } from "../../shared/ratelimit/index.js";
 import { requireSession } from "../../shared/http/locals.js";
 import type { RouteRegistry } from "../../shared/http/route-registry.js";
 import { sendResponse } from "../../shared/http/sendResponse.js";
+import { sessionRateLimits } from "../catalog/catalog.http.js";
 import { catchAsync } from "../../shared/utils/catchAsync.js";
 import { TransferOwnershipSchema, type TransferOwnershipInput } from "./user.schemas.js";
 import { createUserService, type InvitationLimits } from "./user.service.js";
@@ -16,6 +17,15 @@ export interface UserModuleDeps {
   invitationLimits?: InvitationLimits;
 }
 
+/** Lecturas de `GET /users/lookup`: por inmobiliaria y por usuario de la SESION (ventana de un minuto). */
+export const USER_LOOKUP_SCOPES = {
+  tenant: "users:lookup:tenant",
+  user: "users:lookup:user",
+} as const;
+const LOOKUP_PER_TENANT_PER_MINUTE = 300;
+const LOOKUP_PER_USER_PER_MINUTE = 60;
+const MINUTE_MS = 60_000;
+
 const USER_RESOURCE = { param: "id", model: "User" } as const;
 
 /**
@@ -24,9 +34,45 @@ const USER_RESOURCE = { param: "id", model: "User" } as const;
  */
 export function registerUserRoutes(registry: RouteRegistry, deps: UserModuleDeps): void {
   const service = createUserService(deps);
+  const lookupLimits = sessionRateLimits(
+    deps.limiter,
+    {
+      tenant: {
+        scope: USER_LOOKUP_SCOPES.tenant,
+        limit: LOOKUP_PER_TENANT_PER_MINUTE,
+        windowMs: MINUTE_MS,
+      },
+      user: {
+        scope: USER_LOOKUP_SCOPES.user,
+        limit: LOOKUP_PER_USER_PER_MINUTE,
+        windowMs: MINUTE_MS,
+      },
+    },
+    true,
+  );
   const id = (req: { params: Record<string, unknown> }): string => String(req.params.id);
 
   registry
+    .defineRoute({
+      // Sesion del panel (cualquier rol del tenant): userId, rol y zona horaria, sin datos personales.
+      method: "get",
+      path: "/api/v1/session",
+      surface: "panel",
+      handler: catchAsync(async (_req, res) => {
+        sendResponse(res, 200, await service.panelSession(requireSession(res)));
+      }),
+    })
+    .defineRoute({
+      // Lista minima (id y nombre) de usuarios activos: tambien la lee el agente, para reasignar leads.
+      method: "get",
+      path: "/api/v1/users/lookup",
+      surface: "panel",
+      lists: "User",
+      middlewares: lookupLimits,
+      handler: catchAsync(async (_req, res) => {
+        sendResponse(res, 200, await service.lookup());
+      }),
+    })
     .defineRoute({
       method: "get",
       path: "/api/v1/users",

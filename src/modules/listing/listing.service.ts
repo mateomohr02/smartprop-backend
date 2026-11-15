@@ -1,5 +1,7 @@
 import {
+  addDays,
   checkTransition,
+  toDayKey,
   type CreateListingInput,
   type ListingDetailDto,
   type ListingDto,
@@ -49,6 +51,9 @@ import {
 } from "./listing.revalidation.js";
 import { allocateSlug } from "./listing.slugs.js";
 import type { MediaUrls } from "../property/property.media-urls.js";
+
+/** Ventana de `visits30d`: hoy y los 29 dias anteriores (dias de `Tenant.timezone`). */
+export const VISITS_WINDOW_DAYS = 30;
 
 export interface ListingServiceDeps {
   repository: ListingRepository;
@@ -246,9 +251,20 @@ export function createListingService({ repository, clock, mediaUrls }: ListingSe
         limit: query.pageSize,
         offset: (query.page - 1) * query.pageSize,
       });
+      // Una sola agregacion por pagina (sin N+1): leads del tenant y visitas de los ultimos 30 dias YA resumidos
+      // (dias de `Tenant.timezone`; el dia en curso todavia no esta resumido).
+      const today = toDayKey(time.now, time.timeZone);
+      const stats = await repository.pageStats(
+        rows.map((row) => row.id),
+        addDays(today, -(VISITS_WINDOW_DAYS - 1)),
+        today,
+      );
       return {
         items: rows.map((row) =>
-          toListingListItemDto(row, time, (id) => mediaUrls.thumbnail(id, "image")),
+          toListingListItemDto(row, time, (id) => mediaUrls.thumbnail(id, "image"), {
+            leadCount: stats.leadCount.get(row.id) ?? 0,
+            visits30d: stats.visits === null ? null : (stats.visits.get(row.id) ?? 0),
+          }),
         ),
         page: query.page,
         pageSize: query.pageSize,

@@ -3,14 +3,14 @@
 Publicaciones (`Listing`, D12) y sus transiciones de estado (L02). Superficie `panel`. Todo corre en la transacción
 del request, ya bajo `app.tenant_id`; una publicación de otro tenant responde **404**.
 
-| Endpoint                        | Roles                                  | Notas                                                                                                                                                                                 |
-| ------------------------------- | -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `GET /listings`                 | todos                                  | Paginado (tope 100). Filtros: `status`, `operation`, `propertyTypeId`, `localityId`, `agentId`, `q` (título o dirección); orden por `createdAt`, `updatedAt`, `publishedAt`, `price`. |
-| `POST /listings`                | todos                                  | Siempre nace `draft`. 409 si ya hay una viva (no cerrada) para ese inmueble y operación.                                                                                              |
-| `GET /listings/:id`             | todos                                  | Publicación + traducciones + `history` (`ListingDetailDto`, local al módulo).                                                                                                         |
-| `PUT /listings/:id`             | todos                                  | Reemplaza los datos comerciales; `translations` hace upsert por idioma. No cambia inmueble, operación ni estado.                                                                      |
-| `DELETE /listings/:id`          | owner/admin                            | Solo borradores.                                                                                                                                                                      |
-| `POST /listings/:id/transition` | todos (el servicio decide por destino) | `{ to, reason? }`. Cerrar: owner/admin.                                                                                                                                               |
+| Endpoint                        | Roles                                  | Notas                                                                                                                                                                                                                                       |
+| ------------------------------- | -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /listings`                 | todos                                  | Paginado (tope 100). Filtros: `status`, `operation`, `propertyTypeId`, `localityId`, `agentId`, `q` (título o dirección); orden por `createdAt`, `updatedAt`, `publishedAt`, `price`. Cada ítem trae `leadCount` y `visits30d` (ver abajo). |
+| `POST /listings`                | todos                                  | Siempre nace `draft`. 409 si ya hay una viva (no cerrada) para ese inmueble y operación.                                                                                                                                                    |
+| `GET /listings/:id`             | todos                                  | Publicación + traducciones + `history` (`ListingDetailDto`, local al módulo).                                                                                                                                                               |
+| `PUT /listings/:id`             | todos                                  | Reemplaza los datos comerciales; `translations` hace upsert por idioma. No cambia inmueble, operación ni estado.                                                                                                                            |
+| `DELETE /listings/:id`          | owner/admin                            | Solo borradores.                                                                                                                                                                                                                            |
+| `POST /listings/:id/transition` | todos (el servicio decide por destino) | `{ to, reason? }`. Cerrar: owner/admin.                                                                                                                                                                                                     |
 
 ## Reglas
 
@@ -35,6 +35,10 @@ del request, ya bajo `app.tenant_id`; una publicación de otro tenant responde *
 - **Auditoría** sin PII: `listing.create/update/transition/delete`. El `update` registra los campos modificados con su
   valor anterior y nuevo _solo para datos comerciales_ (precio, moneda, visibilidad, destacada, agente), que es el
   historial de precios de L02.
+
+## `leadCount` y `visits30d` del listado (M5-05/M6-05)
+
+Una sola consulta por página (`repository.pageStats`, sin N+1), siempre con `tenantId` explícito y bajo RLS. `leadCount` = leads del tenant ligados a la publicación (todos los estados). `visits30d` = suma de `property_view` ya resumidos en `MetricSummary` entre hoy y los 29 días anteriores (días de `Tenant.timezone`; el día en curso todavía no está resumido). Si el tenant **no tiene ningún día resumido** (`MetricSummaryDay`), `visits30d` es `null` (el panel muestra "—", nunca 0); con resúmenes, una publicación sin visitas vale 0.
 
 ## Revalidación (L08, solo el encolado)
 

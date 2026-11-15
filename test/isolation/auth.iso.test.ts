@@ -50,6 +50,7 @@ describe("aislamiento de auth y user", () => {
       "post /api/v1/auth/refresh|auth",
       "get /api/v1/users|panel",
       "get /api/v1/users/invitations|panel",
+      "get /api/v1/users/lookup|panel",
       "post /api/v1/users|panel",
       "put /api/v1/users/:id|panel",
       "post /api/v1/users/:id/deactivate|panel",

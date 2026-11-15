@@ -570,11 +570,29 @@ describe("panel de metricas (M6-03)", () => {
         await w.event("a", "2026-11-10T12:00:00Z", { visitor: `solo-${region}`, region });
       }
       await w.summarize(NOW);
-      const dto = MetricsTrafficDtoSchema.parse(
-        data(await w.get("ownerA", `/api/v1/metrics/traffic?${RANGE}&groupBy=region,device`)),
+      const raw = data<Record<string, unknown>>(
+        await w.get("ownerA", `/api/v1/metrics/traffic?${RANGE}&groupBy=region,device`),
       );
+      const dto = MetricsTrafficDtoSchema.parse(raw);
       expect(dto.rows).toEqual([]);
       expect(dto.hiddenCells).toBe(1);
+      // M6-05: la API manda `hasHiddenCells` (campo del contrato) junto al `hiddenCells` deprecado (expand), no solo el derivado.
+      expect(raw.hasHiddenCells).toBe(true);
+      expect(raw.hiddenCells).toBe(1);
+    });
+
+    it("M6-05: `hasHiddenCells` es false (y `hiddenCells` 0) si no se oculta nada, en la respuesta cruda", async () => {
+      all("metrics.segmented");
+      for (const v of ["s1", "s2", "s3"]) {
+        await w.event("a", "2026-11-10T12:00:00Z", { visitor: v, region: "S" });
+      }
+      await w.summarize(NOW);
+      const raw = data<Record<string, unknown>>(
+        await w.get("ownerA", `/api/v1/metrics/traffic?${RANGE}&groupBy=region,device`),
+      );
+      expect(raw.hasHiddenCells).toBe(false);
+      expect(raw.hiddenCells).toBe(0);
+      expect(MetricsTrafficDtoSchema.parse(raw).hasHiddenCells).toBe(false);
     });
 
     it("RT-12: pais + dispositivo tambien cruza geografia; sin geografia (canal + dispositivo) no se oculta nada", async () => {

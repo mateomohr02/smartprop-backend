@@ -4,12 +4,14 @@ import {
   MetricsRangeQuerySchema,
   MetricsRangeSchema,
   MetricsTrafficQuerySchema,
+  UtmLinkRequestSchema,
   UnmetDemandQuerySchema,
   resolveMetricsPreset,
   toDayKey,
   type MetricsRange,
   type MetricsRangeQuery,
   type MetricsTrafficQuery,
+  type UtmLinkRequest,
   type UnmetDemandQuery,
 } from "@smartprop/shared";
 import type { RequestHandler, Response } from "express";
@@ -28,6 +30,7 @@ import { sessionRateLimits } from "../catalog/catalog.http.js";
 import { loadTenantInfo } from "../listing/listing.loaders.js";
 import { METRICS_READ_SCOPES, resolveMetricsConfig, type MetricsConfig } from "./metrics.config.js";
 import { createMetricsPanelService } from "./metrics.panel.service.js";
+import { createUtmLinkService } from "./metrics.utm-link.js";
 
 export interface MetricsPanelRoutesDeps {
   /** Conexion del rol `app` (las consultas corren en la transaccion del contexto del request). */
@@ -96,6 +99,7 @@ export function registerMetricsPanelRoutes(
     clock: deps.clock,
     gate: deps.featureGate,
   });
+  const utmLinks = createUtmLinkService();
   const readLimits = sessionRateLimits(
     deps.limiter,
     {
@@ -177,6 +181,17 @@ export function registerMetricsPanelRoutes(
           200,
           await service.unmet(requireSession(res), query<UnmetDemandQuery>(res)),
         );
+      }),
+    })
+    .defineRoute({
+      // Generador de links con UTM (P7, UC-10): todos los roles; solo lectura (sin efectos secundarios).
+      method: "post",
+      path: "/api/v1/utm-links",
+      surface: "panel",
+      body: UtmLinkRequestSchema,
+      middlewares: readLimits,
+      handler: catchAsync(async (req, res) => {
+        sendResponse(res, 200, await utmLinks.build(req.body as UtmLinkRequest));
       }),
     })
     .defineRoute({
