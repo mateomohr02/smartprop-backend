@@ -57,21 +57,16 @@ describe("Invitation · el rol owner solo lo invita el script", () => {
     });
   });
 
-  it("migracion 049: un UPDATE de role a owner desde el contexto de tenant, superadmin o system falla (42501)", async () => {
+  it("migracion 049: un UPDATE de role a owner falla (42501) en el tenant; superadmin y system ni ven la fila", async () => {
     const q = insert("agent", "agent-update@example.com");
     await migrator.query(q.text, q.values);
-    for (const ctx of [
-      { tenantId: seed.a.id },
-      { role: "superadmin" as const },
-      { role: "system" as const },
-    ]) {
+    const sql = `UPDATE "Invitation" SET "role" = 'owner' WHERE "emailNorm" = 'agent-update@example.com'`;
+    await inContext(appClient, { tenantId: seed.a.id }, async (c) => {
+      await expectSqlState(c.query(sql), "42501");
+    });
+    for (const ctx of [{ role: "superadmin" as const }, { role: "system" as const }]) {
       await inContext(appClient, ctx, async (c) => {
-        await expectSqlState(
-          c.query(
-            `UPDATE "Invitation" SET "role" = 'owner' WHERE "emailNorm" = 'agent-update@example.com'`,
-          ),
-          "42501",
-        );
+        expect((await c.query(sql)).rowCount).toBe(0);
       });
     }
     const found = await migrator.query(
