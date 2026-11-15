@@ -161,6 +161,9 @@ const EnvSchema = z.object({
   LEADS_PUBLIC_TENANT_PER_MINUTE: z.coerce.number().int().min(1).default(120),
   LEADS_VISITOR_IP_PER_HOUR: z.coerce.number().int().min(1).default(10),
   LEADS_CONTACT_PER_HOUR: z.coerce.number().int().min(1).default(5),
+  /** Contacto comercial (M10-02): tope GLOBAL del endpoint (todas las IP juntas), por hora y por dia. */
+  COMMERCIAL_GLOBAL_PER_HOUR: z.coerce.number().int().min(1).default(200),
+  COMMERCIAL_GLOBAL_PER_DAY: z.coerce.number().int().min(1).default(1000),
   LEADS_WRITE_RATE_LIMIT_TENANT_PER_MINUTE: z.coerce.number().int().min(1).default(600),
   LEADS_WRITE_RATE_LIMIT_USER_PER_MINUTE: z.coerce.number().int().min(1).default(120),
   /**

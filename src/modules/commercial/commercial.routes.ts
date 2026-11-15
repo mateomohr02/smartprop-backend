@@ -12,6 +12,7 @@ import {
 } from "@smartprop/shared";
 import type { Request, RequestHandler } from "express";
 import type { Sequelize } from "sequelize";
+import type { z } from "zod";
 import { createCommercialInquiryRepository } from "../../db/repositories/commercial-inquiry.repository.js";
 import type { TurnstileVerifier } from "../../integrations/turnstile/index.js";
 import type { Clock } from "../../shared/clock/index.js";
@@ -60,13 +61,28 @@ function emailRateLimit(limiter: RateLimiter, config: CommercialConfig): Request
   });
 }
 
+const DAY_MS = 86_400_000;
+
+/** Cuerpo de `unarchive` (shared lo exporta como schema; el tipo se deriva aca). */
+type CommercialInquiryUnarchive = z.infer<typeof CommercialInquiryUnarchiveSchema>;
+
+/** Tope GLOBAL del endpoint: una clave FIJA (no depende de la IP ni del email), por hora y por dia. Va al FINAL de la cadena (despues de honeypot, Turnstile, validacion y limite por email): solo cuentan las consultas que llegan a guardarse. */
+function globalRateLimits(limiter: RateLimiter, config: CommercialConfig): RequestHandler[] {
+  const fixed = (scope: string, limit: number, windowMs: number): RequestHandler =>
+    rateLimit({ limiter, limit, windowMs, keys: () => [{ scope, value: "all" }] });
+  return [
+    fixed(COMMERCIAL_SCOPES.globalHour, config.globalPerHour, HOUR_MS),
+    fixed(COMMERCIAL_SCOPES.globalDay, config.globalPerDay, DAY_MS),
+  ];
+}
+
 /**
  * Contacto comercial de SmartProp (M10-02). Dos superficies:
  *
  * - `commercial` — `POST /public/commercial-inquiries`: el formulario de `apps/smartprop`. NO usa la firma HMAC de un tenant: solo lo
  *   llama el servidor del sitio comercial, que firma la IP del visitante con `SMARTPROP_SERVER_SECRET` (401 si falta o es invalida).
  *   Orden: limite por IP verificada (5 por hora) -> honeypot (200 simulado) -> Turnstile (token invalido: 200 simulado; Cloudflare
- *   caido: 503) -> validacion ESTRICTA del contrato (422) -> limite por email (429) -> guardar + aviso por outbox. Respuesta
+ *   caido: 503) -> validacion ESTRICTA del contrato (422) -> limite por email (429) -> tope GLOBAL (hora y dia, 429) -> guardar + aviso por outbox. Respuesta
  *   identica (`{ received: true }`) para una consulta guardada y una simulada.
  * - `admin` — lista, detalle y acciones del superadmin (2FA). La lista no trae datos personales; el detalle si y deja auditoria.
  */
@@ -95,6 +111,8 @@ export function registerCommercialRoutes(
         turnstileGuard(deps.turnstile),
         validateBody(CommercialInquiryRequestSchema),
         emailRateLimit(deps.limiter, config),
+        // Ultimo: el tope global solo cuenta consultas que llegan a guardarse (el trafico basura no lo agota).
+        ...globalRateLimits(deps.limiter, config),
       ],
       handler: catchAsync(async (req, res) => {
         await service.submit(req.body as CommercialInquiryRequest);
@@ -156,7 +174,7 @@ export function registerCommercialRoutes(
       body: CommercialInquiryUnarchiveSchema,
       middlewares: [idParam],
       handler: catchAsync(async (req, res) => {
-        const body = req.body as CommercialInquiryMarkRead;
+        const body = req.body as CommercialInquiryUnarchive;
         sendResponse(
           res,
           200,
