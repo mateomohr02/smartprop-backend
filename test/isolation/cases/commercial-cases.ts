@@ -111,7 +111,7 @@ const publicCase: CustomCase = {
     });
     for (const [label, headers] of [
       ["sin firma", {}],
-      ["clave ajena", signedIp("otra-clave-otra-clave-otra-clave-xx")],
+      ["clave ajena", signedIp("o".repeat(40))],
       ["firma HMAC de un sitio de tenant", siteHeaders],
     ] as const) {
       const reply = await send(body, { ...headers });

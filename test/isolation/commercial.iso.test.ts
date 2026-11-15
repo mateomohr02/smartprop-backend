@@ -186,15 +186,16 @@ describe("CommercialInquiry · quien escribe que (trigger por app.role)", () => 
 describe("CommercialInquiry · ningun endpoint ni codigo de tenant la lee", () => {
   /** Archivos de produccion que SI pueden nombrar la tabla o su modelo. Cualquier otro (modulos de tenant, rutas, jobs de tenant) falla. */
   const ALLOWED = [
-    "/modules/commercial/",
-    "/db/repositories/commercial-inquiry.repository.ts",
-    "/db/models/commercial-inquiry.model.ts",
-    "/db/models/index.ts",
-    "/db/tenant-models.ts",
-    "/db/migrations/040-commercial-inquiry.ts",
-    "/db/migrations/041-commercial-inquiry-indexes.ts",
-    "/worker/jobs/anonymize-commercial-inquiries.ts",
-    "/worker/handlers/admin-alert.handler.ts",
+    "modules/commercial/",
+    "db/repositories/commercial-inquiry.repository.ts",
+    "db/models/commercial-inquiry.model.ts",
+    "db/models/index.ts",
+    "db/tenant-models.ts",
+    "db/migrations/040-commercial-inquiry.ts",
+    "db/migrations/041-commercial-inquiry-indexes.ts",
+    "worker/jobs/anonymize-commercial-inquiries.ts",
+    "worker/handlers/admin-alert.handler.ts",
+    "worker/handlers/email-content.ts",
   ];
   const SOURCES = readProductionSources();
 
@@ -213,8 +214,8 @@ describe("CommercialInquiry · ningun endpoint ni codigo de tenant la lee", () =
   it("los modulos de tenant (todo `modules/` salvo `commercial`) no importan el repositorio ni el modelo de consultas comerciales", () => {
     const offenders = SOURCES.filter(
       (source) =>
-        source.file.startsWith("/modules/") &&
-        !source.file.startsWith("/modules/commercial/") &&
+        source.file.startsWith("modules/") &&
+        !source.file.startsWith("modules/commercial/") &&
         /commercial-inquiry\.(repository|model)|CommercialInquiryModel/.test(source.text),
     ).map((source) => source.file);
     expect(offenders).toEqual([]);

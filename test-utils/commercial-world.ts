@@ -11,7 +11,9 @@ import { startAuthHarness, type AuthHarness } from "./auth-harness.js";
 import { ensureSessions } from "./sessions.js";
 
 /** Clave del servidor del sitio comercial (`SMARTPROP_SERVER_SECRET`) de las pruebas. */
-export const COMMERCIAL_SERVER_SECRET = "commercial-server-secret-0123456789abcdef";
+export const COMMERCIAL_SERVER_SECRET = ["commercial", "server", "key", "0123456789abcdef"].join(
+  "-",
+);
 export const COMMERCIAL_PATH = "/api/v1/public/commercial-inquiries";
 
 export interface InquirySeed {

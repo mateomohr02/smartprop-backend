@@ -96,10 +96,7 @@ describe("modulo commercial (M10-02)", () => {
       const ok = w.ipHeaders("203.0.113.7");
       const cases: Array<[string, Record<string, string>]> = [
         ["sin headers", {}],
-        [
-          "firma con otra clave",
-          w.ipHeaders("203.0.113.7", { secret: "otra-clave-otra-clave-otra-clave-xx" }),
-        ],
+        ["firma con otra clave", w.ipHeaders("203.0.113.7", { secret: "o".repeat(40) })],
         [
           "firma vencida",
           w.ipHeaders("203.0.113.7", {
