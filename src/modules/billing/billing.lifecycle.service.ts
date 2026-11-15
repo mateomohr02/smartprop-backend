@@ -10,15 +10,18 @@ import {
   type DayKey,
   type TenantStatus,
 } from "@smartprop/shared";
-import type { Sequelize } from "sequelize";
+import { Op, type Sequelize } from "sequelize";
 import { DataExportModel } from "../../db/models/data-export.model.js";
 import { SubscriptionModel } from "../../db/models/subscription.model.js";
 import { TenantModel } from "../../db/models/tenant.model.js";
 import { createTenantStatusRepository } from "../../db/repositories/tenant-status.repository.js";
-import type { ExportStorage } from "../../integrations/export-storage/index.js";
+import { exportKeyFor, type ExportStorage } from "../../integrations/export-storage/index.js";
 import type { Clock } from "../../shared/clock/index.js";
 import { enqueue } from "../../shared/outbox/index.js";
 import { requireContext, withTenantContext } from "../../shared/tenancy/index.js";
+
+/** D25: un pedido `requested` o `processing` que lleva mas de esto sin avanzar se da por colgado. */
+export const STALE_EXPORT_MS = 24 * 3_600_000;
 
 export interface LifecycleServiceDeps {
   sequelize: Sequelize;
@@ -82,15 +85,36 @@ export function createLifecycleService(deps: LifecycleServiceDeps) {
 
       let applied = 0;
       for (const step of plan.steps) {
-        await withTenantContext(sequelize, tenant.id, async () => {
+        const proceed = await withTenantContext(sequelize, tenant.id, async () => {
           const { transaction } = requireContext();
-          await SubscriptionModel.update(
+          // La suscripcion se relee BLOQUEADA (`FOR UPDATE`): un pago que la reactiva se serializa con este paso (el pago toma
+          // el mismo bloqueo). Si entre la lectura inicial y ahora el periodo o el estado cambiaron, el paso se abandona.
+          const locked = await SubscriptionModel.findOne({
+            where: { tenantId: tenant.id, id: sub.id },
+            attributes: ["id", "tenantId", "status", "currentPeriodEnd"],
+            lock: transaction.LOCK.UPDATE,
+            transaction,
+          });
+          if (!locked || locked.currentPeriodEnd !== sub.currentPeriodEnd) return false;
+          // UPDATE condicional: periodo y estado sin cambios desde la lectura bloqueada.
+          const [updated] = await SubscriptionModel.update(
             { status: subscriptionStatusFor(step.to) },
-            { where: { tenantId: tenant.id, id: sub.id }, transaction },
+            {
+              where: {
+                tenantId: tenant.id,
+                id: sub.id,
+                status: locked.status,
+                currentPeriodEnd: sub.currentPeriodEnd,
+              },
+              transaction,
+            },
           );
+          if (updated === 0) return false;
           const template = BILLING_EMAIL_FOR_EVENT[step.event];
           if (template) await enqueueNotice({ template, subscriptionId: sub.id }, cycle);
+          return true;
         });
+        if (!proceed) break;
         const changed = await tenantStatus.transition(tenant.id, (current) =>
           current.status === step.from ? step.to : null,
         );
@@ -176,6 +200,51 @@ export function createLifecycleService(deps: LifecycleServiceDeps) {
         expired += 1;
       }
       return expired;
+    },
+
+    /**
+     * D25: pedidos `failed` y pedidos colgados (`requested`/`processing` hace mas de 24 h) pasan a `failed` y se borra del
+     * almacen el archivo de su clave deterministica (una subida a medias pudo dejarlo). `fileDeletedAt` marca el borrado
+     * confirmado: si el borrado falla, el pedido sigue pendiente y la proxima corrida lo reintenta.
+     */
+    async cleanupFailedExports(tenantId: string, storage: ExportStorage): Promise<number> {
+      const now = clock.now();
+      const due = await withTenantContext(sequelize, tenantId, async () => {
+        const { transaction } = requireContext();
+        await DataExportModel.update(
+          { status: "failed" },
+          {
+            where: {
+              tenantId,
+              status: { [Op.in]: ["requested", "processing"] },
+              requestedAt: { [Op.lt]: new Date(now.getTime() - STALE_EXPORT_MS) },
+            },
+            transaction,
+          },
+        );
+        const rows = await DataExportModel.findAll({
+          where: { tenantId, status: "failed", fileDeletedAt: null },
+          attributes: ["id", "tenantId"],
+          transaction,
+        });
+        return rows.map((row) => row.id);
+      });
+      let cleaned = 0;
+      for (const id of due) {
+        // Primero el archivo: si falla, `fileDeletedAt` sigue nulo y se reintenta.
+        await storage.delete(exportKeyFor(tenantId, id));
+        await withTenantContext(sequelize, tenantId, async () => {
+          await DataExportModel.update(
+            { fileDeletedAt: now },
+            {
+              where: { tenantId, id, status: "failed", fileDeletedAt: null },
+              transaction: requireContext().transaction,
+            },
+          );
+        });
+        cleaned += 1;
+      }
+      return cleaned;
     },
   };
 }

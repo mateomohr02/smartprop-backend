@@ -164,6 +164,52 @@ describe("job billing-lifecycle (M8-04, L11)", () => {
     });
   });
 
+  describe("carrera con un pago entre la lectura y el paso 1", () => {
+    /** Espera a que alguna consulta del job quede bloqueada esperando un bloqueo de fila. */
+    const waitUntilBlocked = async (): Promise<void> => {
+      for (let i = 0; i < 100; i += 1) {
+        const rows = await w.q<{ n: string }>(
+          `SELECT count(*)::text AS n FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND pid <> pg_backend_pid()`,
+        );
+        if (rows[0]!.n !== "0") return;
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      throw new Error("el job nunca llego a bloquearse en la suscripcion");
+    };
+
+    it("un pago que cubre el periodo (con la suscripcion bloqueada) hace que el job abandone el paso: sin aviso ni cambio de estado", async () => {
+      at("2026-11-21");
+      const m = w.h.migrator;
+      // El pago toma el bloqueo de la suscripcion (igual que `applyProviderPayment`) DESPUES de que el job leyo el periodo viejo.
+      await m.query("BEGIN");
+      try {
+        await m.query(`SELECT "id" FROM "Subscription" WHERE "tenantId" = $1 FOR UPDATE`, [
+          w.tenantId.a,
+        ]);
+        const job = run([w.tenantId.a]);
+        await waitUntilBlocked();
+        await m.query(
+          `UPDATE "Subscription" SET "currentPeriodEnd" = '2026-12-20', "status" = 'active' WHERE "tenantId" = $1`,
+          [w.tenantId.a],
+        );
+        await m.query("COMMIT");
+        expect(await job).toMatchObject({ steps: 0, tenantErrors: 0 });
+      } catch (error) {
+        await m.query("ROLLBACK").catch(() => undefined);
+        throw error;
+      }
+      expect(await state("a")).toEqual({ tenant: "active", subscription: "active" });
+      expect((await w.subscription("a")).currentPeriodEnd).toBe("2026-12-20");
+      expect(await notices("a")).toEqual([]);
+    });
+
+    it("sin carrera el mismo paso sigue aplicandose (el bloqueo no cambia el caso normal)", async () => {
+      at("2026-11-21");
+      expect(await run([w.tenantId.a])).toMatchObject({ steps: 1 });
+      expect(await state("a")).toEqual({ tenant: "past_due", subscription: "past_due" });
+    });
+  });
+
   describe("quien no entra al ciclo", () => {
     it("un piloto exento (sin periodo) y un tenant sin suscripcion no cambian nunca", async () => {
       await w.setPeriodEnd("a", null);
