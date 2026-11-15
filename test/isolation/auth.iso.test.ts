@@ -60,7 +60,12 @@ describe("aislamiento de auth y user", () => {
     it("las rutas de auth y usuarios aparecen en listRoutes() y no hay ninguna fuera del registro", () => {
       const listed = h.registry
         .list()
-        .filter((r) => r.path.startsWith("/api/v1/auth") || /\/(users|tenant)/.test(r.path))
+        // El backoffice (`/admin/**`) tiene su propio registro de casos (`cases/admin-cases.ts`).
+        .filter(
+          (r) =>
+            !r.path.startsWith("/api/v1/admin/") &&
+            (r.path.startsWith("/api/v1/auth") || /\/(users|tenant)/.test(r.path)),
+        )
         .map((r) => `${r.method} ${r.path}|${r.surface}`)
         .sort();
       expect(listed).toEqual([...EXPECTED].sort());

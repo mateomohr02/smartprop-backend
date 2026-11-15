@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import cors from "cors";
 import express, { type Express, type RequestHandler } from "express";
 import helmet from "helmet";
@@ -7,6 +8,13 @@ import type { Sequelize } from "sequelize";
 import type { Env } from "./config/env.js";
 import { registerAuthRoutes, type AuthModuleDeps } from "./modules/auth/auth.routes.js";
 import { observeClientIp, type AuthObservability } from "./modules/auth/observability.js";
+import { registerAdminRoutes } from "./modules/admin/admin.routes.js";
+import type { AdminConfig } from "./modules/admin/admin.config.js";
+import {
+  createSqlAdminBillingSource,
+  type AdminBillingSource,
+} from "./db/repositories/admin-billing.repository.js";
+import { registerSiteEditorRoutes } from "./modules/site-editor/site-editor.routes.js";
 import { registerCatalogAdminRoutes } from "./modules/catalog/catalog-admin.routes.js";
 import type { CatalogReferenceRegistry } from "./modules/catalog/catalog-references.js";
 import type { CatalogConfig } from "./modules/catalog/catalog.config.js";
@@ -126,6 +134,13 @@ export interface SecurityDeps {
   commercial?: { turnstile: TurnstileVerifier; config?: Partial<CommercialConfig> };
   /** Ajustes del modulo `blog` (M7-02: limites de escritura y de firma de imagenes). Opcional: hay valores por defecto. */
   blog?: Partial<BlogConfig>;
+  /**
+   * Backoffice de inmobiliarias y editor del sitio (M9-02): `/admin/tenants/**` y `POST /public/site/preview`. `billing`
+   * es el puerto a planes y features (por defecto, el adaptador SQL sobre las tablas de M8); `sitePreview.key` firma el token
+   * de la vista previa (de SITE_PREVIEW_SECRET; obligatoria salvo `NODE_ENV=test`, que usa una aleatoria).
+   */
+  admin?: { billing?: AdminBillingSource; config?: Partial<AdminConfig> };
+  sitePreview?: { key: Buffer };
   /** Vida de las invitaciones (dias). */
   invitationTtlDays?: number;
   /**
@@ -217,6 +232,21 @@ export function registerModuleRoutes(
     clock: deps.clock,
     ...(security.catalog ? { config: security.catalog } : {}),
     ...(security.catalogReferences ? { references: security.catalogReferences } : {}),
+  });
+  const adminBilling = security.admin?.billing ?? createSqlAdminBillingSource(security.sequelize);
+  registerAdminRoutes(registry, {
+    sequelize: security.sequelize,
+    clock: deps.clock,
+    billing: adminBilling,
+    config: security.admin?.config,
+  });
+  registerSiteEditorRoutes(registry, {
+    sequelize: security.sequelize,
+    clock: deps.clock,
+    previewKey: resolvePreviewKey(security, deps.nodeEnv),
+    billing: adminBilling,
+    features: security.publicSite?.features,
+    config: security.admin?.config,
   });
   if (security.media) {
     registerMediaRoutes(registry, {
@@ -320,6 +350,16 @@ export function registerModuleRoutes(
     });
   }
   return { observability: auth.observability };
+}
+
+/**
+ * Clave de la vista previa: la de `security.sitePreview` (SITE_PREVIEW_SECRET). Sin ella solo `NODE_ENV=test` arma una
+ * efimera; en cualquier otro entorno no se arranca (no hay fallback derivado de otro secreto).
+ */
+function resolvePreviewKey(security: SecurityDeps, nodeEnv: string): Buffer {
+  if (security.sitePreview) return security.sitePreview.key;
+  if (nodeEnv === "test") return randomBytes(32);
+  throw new Error("SITE_PREVIEW_SECRET es obligatoria: falta `security.sitePreview`");
 }
 
 /** Cuenta (sin datos personales) las cabeceras de IP firmada presentes pero invalidas, si hay modulo de auth. */

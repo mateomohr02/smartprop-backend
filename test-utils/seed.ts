@@ -300,6 +300,31 @@ async function seedTenant(
       ),
     ],
   );
+  // Backoffice y editor del sitio (M9-02): version 1 publicada, corrida de onboarding terminada con un item de la
+  // checklist, un despliegue y un `jti` de vista previa canjeado (todos sin datos personales).
+  await client.query(
+    `INSERT INTO "TenantSiteVersion" ("tenantId","version","status","config","publishedAt")
+     SELECT "tenantId", 1, 'published', "publishedConfig", "publishedAt" FROM "TenantSite" WHERE "tenantId" = $1`,
+    [tenantId],
+  );
+  await client.query(
+    `INSERT INTO "OnboardingRun" ("tenantId","steps","runs") VALUES ($1,'{}'::jsonb,1)`,
+    [tenantId],
+  );
+  await client.query(
+    `INSERT INTO "OnboardingChecklistItem" ("tenantId","item","status","completedAt")
+     VALUES ($1,'dns_access','done', now())`,
+    [tenantId],
+  );
+  await client.query(
+    `INSERT INTO "Deployment" ("tenantId","version","wave","status","finishedAt")
+     VALUES ($1,'abc1234',1,'succeeded', now())`,
+    [tenantId],
+  );
+  await client.query(
+    `INSERT INTO "SitePreviewUse" ("tenantId","jti","expiresAt") VALUES ($1, gen_random_uuid(), now() + interval '5 minutes')`,
+    [tenantId],
+  );
   const user = (role: string, email: string) =>
     id(
       client,

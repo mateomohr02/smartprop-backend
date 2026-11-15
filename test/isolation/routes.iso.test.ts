@@ -83,6 +83,7 @@ describe("aislamiento · SEC-02 · rutas publicas reales", () => {
     // Blog publico (M7-02): lista y detalle de notas.
     "GET /api/v1/public/posts",
     "GET /api/v1/public/posts/:locale/:slug",
+    "POST /api/v1/public/site/preview",
   ].sort();
 
   it("el registro tiene EXACTAMENTE las rutas publicas del sitio (las seis de lectura de M4-02, el formulario de M5-02, la ingesta de metricas de M6-02 y el blog de M7-02) y ninguna ruta de /public/ con otra superficie", () => {

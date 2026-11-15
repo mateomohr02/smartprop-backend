@@ -9,8 +9,25 @@ import { seedTwoTenants, type SeedResult } from "../../test-utils/seed.js";
 
 /** Tablas de datos personales de terceros (todavia no existen: D20 les prohibe politicas de superadmin). */
 const PII_TABLES = ["Contact", "Lead", "LeadActivity", "Visit", "Consent"];
-/** Unicas tablas donde D20 da acceso a superadmin (lectura; escritura solo en Tenant; TenantSite solo lectura hasta M9). */
-const SUPERADMIN_TABLES = ["AuditLog", "ErrorLog", "OutboxJob", "Tenant", "TenantSite"];
+/**
+ * Unicas tablas donde D20 da acceso a superadmin. Lectura de todas; escritura solo en `Tenant` y, desde M9-02, en la
+ * configuracion del sitio y el onboarding (el backoffice las necesita): `TenantSite`, `TenantSiteVersion`,
+ * `OnboardingRun`, `OnboardingChecklistItem`. `Deployment` solo se lee (lo escribe el script de platform).
+ */
+const SUPERADMIN_TABLES = [
+  "AuditLog",
+  "Deployment",
+  "ErrorLog",
+  "OnboardingChecklistItem",
+  "OnboardingRun",
+  "OutboxJob",
+  // M8 (026) + M9-02 (033): el backoffice lee suscripciones y features; escribe solo `TenantFeature`.
+  "Subscription",
+  "Tenant",
+  "TenantFeature",
+  "TenantSite",
+  "TenantSiteVersion",
+];
 /** Catalogos globales de D9 (migracion 013): el superadmin los administra; son datos compartidos, no personales. */
 const CATALOG_ADMIN_TABLES = [
   "Amenity",
@@ -201,6 +218,7 @@ describe("aislamiento · roles, RLS y privilegios (Postgres real, rol app)", () 
           "AuditLog",
           "Consent",
           "Contact",
+          "Deployment",
           "ErrorLog",
           "Invitation",
           "Lead",
@@ -212,6 +230,8 @@ describe("aislamiento · roles, RLS y privilegios (Postgres real, rol app)", () 
           "MetricRejection",
           "MetricSummary",
           "MetricSummaryDay",
+          "OnboardingChecklistItem",
+          "OnboardingRun",
           "OutboxJob",
           "PasswordResetToken",
           "Post",
@@ -224,8 +244,12 @@ describe("aislamiento · roles, RLS y privilegios (Postgres real, rol app)", () 
           "RefreshToken",
           "SearchEvent",
           "SearchSummary",
+          "SitePreviewUse",
+          "Subscription",
           "Tenant",
+          "TenantFeature",
           "TenantSite",
+          "TenantSiteVersion",
           "User",
           "Visit",
         ].sort(),
@@ -459,7 +483,7 @@ describe("aislamiento · roles, RLS y privilegios (Postgres real, rol app)", () 
       }
     });
 
-    it("las politicas de superadmin: lectura, su AuditLog, sus propias filas y Tenant; nunca DELETE", async () => {
+    it("las politicas de superadmin: lectura, su AuditLog, sus propias filas y Tenant; DELETE solo de TenantFeature", async () => {
       const { rows } = await migrator.query<{ tablename: string; cmd: string }>(
         `SELECT tablename, cmd FROM pg_policies
          WHERE schemaname = 'public' AND policyname LIKE 'superadmin_%' ORDER BY tablename`,
@@ -470,13 +494,33 @@ describe("aislamiento · roles, RLS y privilegios (Postgres real, rol app)", () 
           ...CATALOG_ADMIN_TABLES.map((table) => `${table}:ALL`), // superadmin_write / superadmin_all (D9)
           "AuditLog:INSERT", // superadmin_audit_insert
           "AuditLog:SELECT",
+          "Deployment:SELECT", // M9-02: solo lectura (lo escribe el script de platform)
           "ErrorLog:SELECT",
+          "ErrorLog:UPDATE", // B3: resolver o reabrir un error (un trigger limita las columnas a `status`)
+          // M9-02 (D20, backoffice): el onboarding se lee y se escribe lo minimo.
+          "OnboardingChecklistItem:INSERT",
+          "OnboardingChecklistItem:SELECT",
+          "OnboardingChecklistItem:UPDATE",
+          "OnboardingRun:SELECT",
+          "OnboardingRun:UPDATE",
+          "OutboxJob:INSERT", // superadmin_revalidate_insert: solo `revalidate` de un tenant (M9-02)
           "OutboxJob:SELECT",
+          "OutboxJob:UPDATE", // B3: solo failed -> pending (superadmin_retry)
           "RefreshToken:INSERT",
           "RefreshToken:SELECT",
           "RefreshToken:UPDATE",
           "Tenant:ALL",
-          "TenantSite:SELECT", // superadmin_read (D20: la config del sitio; la escritura llega con el editor de M9)
+          "Subscription:SELECT", // M8 (026): superadmin_read
+          // M9-02 (033): el superadmin administra add-ons y features a medida; un tenant no.
+          "TenantFeature:DELETE",
+          "TenantFeature:INSERT",
+          "TenantFeature:SELECT",
+          "TenantFeature:UPDATE",
+          "TenantSite:INSERT", // M9-02: el editor del sitio (D1.7)
+          "TenantSite:SELECT",
+          "TenantSite:UPDATE",
+          "TenantSiteVersion:INSERT", // historial inmutable: sin UPDATE ni DELETE
+          "TenantSiteVersion:SELECT",
           "User:SELECT",
           "User:UPDATE",
         ].sort(),
@@ -533,7 +577,7 @@ describe("aislamiento · roles, RLS y privilegios (Postgres real, rol app)", () 
       });
     });
 
-    it("superadmin: escribe Tenant pero no ErrorLog, OutboxJob ni tablas de usuarios", async () => {
+    it("superadmin: escribe Tenant y solo el estado de ErrorLog; no borra OutboxJob ni toca tablas de usuarios", async () => {
       await inContext(app, { role: "superadmin" }, async (c) => {
         const created = await c.query(
           `INSERT INTO "Tenant" ("slug","timezone") VALUES ('nuevo-por-superadmin','America/Sao_Paulo') RETURNING "id"`,
@@ -544,17 +588,25 @@ describe("aislamiento · roles, RLS y privilegios (Postgres real, rol app)", () 
         ]);
         expect(updated.rowCount).toBe(1);
       });
-      // Sin politica de escritura para superadmin, el UPDATE no alcanza ninguna fila.
+      // B3 (migracion 034): el superadmin SOLO cambia el `status` de un error; cualquier otra columna la bloquea el trigger.
       await inContext(app, { role: "superadmin" }, async (c) => {
         const updated = await c.query(`UPDATE "ErrorLog" SET "status" = 'resolved'`);
-        expect(updated.rowCount).toBe(0);
+        expect(updated.rowCount).toBeGreaterThan(0);
+      });
+      for (const column of ["\"message\" = 'x'", '"count" = 99', '"tenantId" = NULL']) {
+        await inContext(app, { role: "superadmin" }, (c) =>
+          expectSqlState(c.query(`UPDATE "ErrorLog" SET ${column}`), "42501"),
+        );
+      }
+      // Los envios: nunca se borran; el UPDATE solo alcanza los `failed` y para pasarlos a `pending`.
+      await inContext(app, { role: "superadmin" }, async (c) => {
         const deleted = await c.query(`DELETE FROM "OutboxJob"`);
         expect(deleted.rowCount).toBe(0);
+        const notFailed = await c.query(
+          `UPDATE "OutboxJob" SET "status" = 'pending' WHERE "status" <> 'failed'`,
+        );
+        expect(notFailed.rowCount).toBe(0);
       });
-      const { rows: unchanged } = await migrator.query(
-        `SELECT 1 FROM "ErrorLog" WHERE "status" <> 'open'`,
-      );
-      expect(unchanged).toHaveLength(0);
       await inContext(app, { role: "superadmin" }, (c) =>
         expectSqlState(
           c.query(
@@ -832,10 +884,13 @@ describe("aislamiento · roles, RLS y privilegios (Postgres real, rol app)", () 
             expect(deleted.rowCount, table).toBe(0);
           }
         });
-        // El superadmin lee todo, incluidas las filas sin tenant, pero no las modifica.
+        // El superadmin lee todo, incluidas las filas sin tenant, pero no modifica sus columnas (B3, migracion 034: de
+        // `ErrorLog` solo `status`; de `OutboxJob` solo failed -> pending, y no hay fallidos aca).
         await inContext(app, { role: "superadmin" }, async (c) => {
           expect(await countRows(c, table, `"tenantId" IS NULL`), table).toBeGreaterThan(0);
-          if (table !== "AuditLog") {
+          if (table === "ErrorLog") {
+            await expectSqlState(c.query(`UPDATE "ErrorLog" SET "createdAt" = now()`), "42501");
+          } else if (table !== "AuditLog") {
             const updated = await c.query(`UPDATE "${table}" SET "createdAt" = now()`);
             expect(updated.rowCount, table).toBe(0);
           }

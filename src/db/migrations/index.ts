@@ -23,6 +23,12 @@ import { migration as m022 } from "./022-tenant-email-sender.js";
 import { migration as m023 } from "./023-metric-summary.js";
 import { migration as m024 } from "./024-blog.js";
 import { migration as m025 } from "./025-metric-post-interaction.js";
+import { migration as m030 } from "./030-tenant-admin-columns.js";
+import { migration as m031 } from "./031-site-editor.js";
+import { migration as m032 } from "./032-onboarding-deployment.js";
+import { migration as m033 } from "./033-admin-features-policies.js";
+import { migration as m034 } from "./034-admin-errors-outbox.js";
+import { migration as m035 } from "./035-invitation-owner.js";
 import { migration as m040 } from "./040-commercial-inquiry.js";
 import { migration as m041 } from "./041-commercial-inquiry-indexes.js";
 
@@ -52,6 +58,12 @@ export const MIGRATIONS: readonly Migration[] = [
   m023,
   m024,
   m025,
+  m030,
+  m031,
+  m032,
+  m033,
+  m034,
+  m035,
   m040,
   m041,
 ];

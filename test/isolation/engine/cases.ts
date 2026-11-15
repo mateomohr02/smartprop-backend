@@ -47,8 +47,14 @@ export interface AdminCase {
    * buscan): p. ej. el id, el email o la razon social de un tenant. El slug del creador SI puede salir.
    */
   forbidMarkers?: (world: IsolationWorld) => string[];
-  /** Tablas que esta ruta SI puede modificar en un tenant (por defecto ninguna de usuarios ni tokens). */
+  /**
+   * Tablas que esta ruta SI puede modificar, y SOLO en el tenant OBJETIVO (por defecto ninguna). El otro tenant no puede
+   * cambiar nada en ninguna tabla. El objetivo es `target` o, si falta, el tenant (A o B) cuyo id es uno de los `:param`
+   * de la ruta; sin ninguno (listados, alta de un tenant nuevo) ningun tenant cambia.
+   */
   mayChange?: readonly string[];
+  /** Tenant objetivo cuando los `:param` no son ids de tenant (p. ej. el id de un error o de un envio de A). */
+  target?: "a" | "b";
 }
 
 /** Ruta publica (firma HMAC del sitio). SEC-02 es generico; con `:param` el caso aporta ids de A y B. */

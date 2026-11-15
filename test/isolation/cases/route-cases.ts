@@ -1,5 +1,6 @@
 import type { IsolationWorld } from "../../../test-utils/isolation-world.js";
 import type { RouteCase } from "../engine/cases.js";
+import { ADMIN_CASES, ADMIN_PUBLIC_CASES } from "./admin-cases.js";
 import { AUTH_CASES } from "./auth-cases.js";
 import { BLOG_CASES } from "./blog-cases.js";
 import { COMMERCIAL_CASES } from "./commercial-cases.js";
@@ -40,6 +41,8 @@ const userParams = async (world: IsolationWorld) => ({
 
 export const ROUTE_CASES: Record<string, RouteCase> = {
   ...AUTH_CASES,
+  ...ADMIN_CASES,
+  ...ADMIN_PUBLIC_CASES,
   ...CATALOG_CASES,
   ...CATALOG_ADMIN_CASES,
   ...MEDIA_CASES,

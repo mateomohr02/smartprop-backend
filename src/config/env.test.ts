@@ -13,7 +13,12 @@ const locationSecret = "loc".repeat(12);
 const valid = { NODE_ENV: "development", PORT: "3001", DATABASE_URL: dbUrl };
 /** Valores de prueba armados en runtime (no son secretos reales). */
 const serverSecret = "ss".repeat(20);
-const secretsOnly = { JWT_ACCESS_SECRET: "j".repeat(32), DATA_ENCRYPTION_KEY: "clave" };
+const previewSecret = "pv".repeat(16);
+const secretsOnly = {
+  JWT_ACCESS_SECRET: "j".repeat(32),
+  DATA_ENCRYPTION_KEY: "clave",
+  SITE_PREVIEW_SECRET: previewSecret,
+};
 /** Cuenta de Cloudinary y clave de Turnstile de prueba (obligatorias para arrancar en produccion), armadas en runtime. */
 const cloudProd = {
   TURNSTILE_SECRET_KEY: ["ts", "t".repeat(24)].join("-"),
@@ -376,6 +381,7 @@ describe("loadEnv", () => {
       RATE_LIMIT_HASH_SALT: "x".repeat(16),
       JWT_ACCESS_SECRET: "j".repeat(32),
       DATA_ENCRYPTION_KEY: "clave",
+      SITE_PREVIEW_SECRET: previewSecret,
       SMARTPROP_SERVER_SECRET: serverSecret,
       PUBLIC_LOCATION_SECRET: locationSecret,
       ...cloudProd,
@@ -618,6 +624,7 @@ describe("loadEnv", () => {
       for (const nodeEnv of ["development", "production"]) {
         const env = loadEnv({
           ...ephemeral,
+          SITE_PREVIEW_SECRET: previewSecret,
           NODE_ENV: nodeEnv,
           TRUST_PROXY_HOPS: "1",
           SMARTPROP_SERVER_SECRET: serverSecret,
@@ -695,6 +702,7 @@ describe("loadEnv", () => {
       JWT_ACCESS_SECRET: "a".repeat(32),
       JWT_ACCESS_SECRET_PREVIOUS: "b".repeat(32),
       DATA_ENCRYPTION_KEY: "clave-actual",
+      SITE_PREVIEW_SECRET: previewSecret,
       MEDIA_STORAGE: "fake",
       TURNSTILE_VERIFIER: "fake",
     });
@@ -756,6 +764,7 @@ describe("loadEnv", () => {
       NODE_ENV: "production",
       TRUST_PROXY_HOPS: "2",
       SMARTPROP_SERVER_SECRET: serverSecret,
+      SITE_PREVIEW_SECRET: previewSecret,
       PUBLIC_LOCATION_SECRET: locationSecret,
       RATE_LIMIT_HASH_SALT: "x".repeat(16),
       JWT_ACCESS_SECRET: "j".repeat(32),
@@ -863,5 +872,52 @@ describe("loadBootstrapEnv", () => {
     ]) {
       expect(() => loadEnv({ ...valid, ...bad })).toThrow(Object.keys(bad)[0]!);
     }
+  });
+
+  it("SITE_PREVIEW_SECRET (M9-02): propia, >= 32 caracteres, obligatoria en produccion y fuera de tests, distinta de las demas", () => {
+    const prod = {
+      ...valid,
+      NODE_ENV: "production",
+      TRUST_PROXY_HOPS: "1",
+      SMARTPROP_SERVER_SECRET: serverSecret,
+      PUBLIC_LOCATION_SECRET: locationSecret,
+      RATE_LIMIT_HASH_SALT: "s".repeat(16),
+      ...secretsOnly,
+      SITE_PREVIEW_SECRET: undefined,
+      ...cloudProd,
+    } as Record<string, string | undefined>;
+    expect(() => loadEnv(prod)).toThrow(/SITE_PREVIEW_SECRET.*obligatoria en produccion/);
+    expect(() => loadEnv({ ...prod, SITE_PREVIEW_SECRET: "corta" })).toThrow(/SITE_PREVIEW_SECRET/);
+    expect(() => loadEnv({ ...prod, SITE_PREVIEW_SECRET: previewSecret })).not.toThrow();
+    // No puede repetir otro secreto.
+    expect(() => loadEnv({ ...prod, SITE_PREVIEW_SECRET: serverSecret })).toThrow(
+      /SMARTPROP_SERVER_SECRET.{1,5}SITE_PREVIEW_SECRET/,
+    );
+    // Sin fallback: fuera de NODE_ENV=test no se arranca sin ella; en test se admite una efimera.
+    const base = { ...valid, JWT_ACCESS_SECRET: "j".repeat(32), DATA_ENCRYPTION_KEY: "clave" };
+    expect(() =>
+      requireSecurityEnv(
+        loadEnv({
+          ...base,
+          NODE_ENV: "development",
+          MEDIA_STORAGE: "fake",
+          TURNSTILE_VERIFIER: "fake",
+        }),
+      ),
+    ).toThrow(/SITE_PREVIEW_SECRET.*obligatoria para arrancar/);
+    expect(
+      requireSecurityEnv(loadEnv({ ...base, NODE_ENV: "test" })).sitePreviewSecret.length,
+    ).toBeGreaterThanOrEqual(32);
+    expect(
+      requireSecurityEnv(
+        loadEnv({
+          ...base,
+          NODE_ENV: "development",
+          MEDIA_STORAGE: "fake",
+          TURNSTILE_VERIFIER: "fake",
+          SITE_PREVIEW_SECRET: previewSecret,
+        }),
+      ).sitePreviewSecret,
+    ).toBe(previewSecret);
   });
 });

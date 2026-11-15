@@ -1,6 +1,7 @@
 import {
   PostRevalidatePayloadSchema,
   buildRevalidationTags,
+  buildSiteRevalidationTags,
   postRevalidateTags,
 } from "@smartprop/shared";
 import { Op, type Sequelize } from "sequelize";
@@ -12,6 +13,7 @@ import type { SiteRevalidator } from "../../integrations/revalidate/index.js";
 import type { Cipher } from "../../shared/crypto/aes-gcm.js";
 import { enqueue, type JobContext, type JobHandler } from "../../shared/outbox/index.js";
 import { withTenantContext } from "../../shared/tenancy/index.js";
+import { SITE_REVALIDATION_EVENTS } from "../../modules/site-editor/site-editor.revalidation.js";
 
 /**
  * HANDLER DE `revalidate` (L08). El job lleva solo IDs (`propertyId`, `listingId` opcional, `event`); todo lo
@@ -44,11 +46,20 @@ const RevalidatePayload = z.strictObject({
  * Tags de una nota (`postRevalidateTags`): `tenant:<id>:posts`, `tenant:<id>:sitemap` y `post:<id>`. El detalle de una nota
  * lleva ademas `tenant:<id>:listings`, que ya invalida cada cambio de una publicacion.
  */
+/**
+ * M9-02 (L07): `revalidate` de SITIO: publicar o revertir la configuracion, o cambiar las features del tenant. Lo encola el
+ * backoffice (superadmin) con solo la etiqueta del evento (`{ event: "site.published" }`); el tenant es la columna `tenantId`
+ * del job. Invalida los tags `tenant:<id>:site|sitemap|locations|listings` (`buildSiteRevalidationTags`).
+ */
+const SitePayload = z.strictObject({ event: z.enum(SITE_REVALIDATION_EVENTS) });
+
 type RevalidateTarget =
   | { kind: "property"; propertyId: string; listingId: string | undefined }
-  | { kind: "post"; postId: string; payload: z.infer<typeof PostRevalidatePayloadSchema> };
+  | { kind: "post"; postId: string; payload: z.infer<typeof PostRevalidatePayloadSchema> }
+  | { kind: "site" };
 
 function parseTarget(payload: Readonly<Record<string, unknown>>): RevalidateTarget {
+  if (SitePayload.safeParse(payload).success) return { kind: "site" };
   if ("postId" in payload) {
     const post = PostRevalidatePayloadSchema.safeParse(payload);
     if (!post.success) throw new RevalidateJobError("payload de revalidate invalido");
@@ -107,7 +118,9 @@ export function createRevalidateHandler(deps: RevalidateHandlerDeps): JobHandler
             payload: {
               ...(target.kind === "post"
                 ? { postId: target.postId }
-                : { propertyId: target.propertyId }),
+                : target.kind === "property"
+                  ? { propertyId: target.propertyId }
+                  : {}),
               event: "revalidation.failed",
             },
           },
@@ -168,10 +181,12 @@ export function createRevalidateHandler(deps: RevalidateHandlerDeps): JobHandler
         tags:
           target.kind === "post"
             ? postRevalidateTags(tenantId, target.payload)
-            : buildRevalidationTags(
-                tenantId,
-                target.listingId ? [...listingIds, target.listingId] : listingIds,
-              ),
+            : target.kind === "site"
+              ? buildSiteRevalidationTags(tenantId)
+              : buildRevalidationTags(
+                  tenantId,
+                  target.listingId ? [...listingIds, target.listingId] : listingIds,
+                ),
         idempotencyKey: job.idempotencyKey,
         signal: job.signal,
       });
@@ -179,6 +194,9 @@ export function createRevalidateHandler(deps: RevalidateHandlerDeps): JobHandler
       if (job.attempt >= deps.maxAttempts) await raiseAlert(job, tenantId, target);
       throw error;
     }
+
+    // Los jobs de sitio no se consolidan (cada publicacion es su propia version: una clave por version).
+    if (target.kind === "site") return;
 
     await withTenantContext(sequelize, tenantId, async ({ transaction }) => {
       const [consolidated] = await OutboxJobModel.update(

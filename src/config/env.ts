@@ -87,6 +87,12 @@ const EnvSchema = z.object({
     .string()
     .refine((value) => Buffer.byteLength(value, "utf8") >= 32, "debe tener al menos 32 bytes")
     .optional(),
+  /**
+   * Clave PROPIA del token de la vista previa del sitio (M9-02, L07): firma los tokens que emite el backoffice y que el
+   * sitio canjea. >= 32 caracteres, distinta de los demas secretos. Obligatoria en produccion y fuera de NODE_ENV=test
+   * (no hay clave derivada de otro secreto): `requireSecurityEnv`.
+   */
+  SITE_PREVIEW_SECRET: z.string().min(32, "debe tener al menos 32 caracteres").optional(),
   /** Clave anterior: solo verifica durante una rotacion. */
   SMARTPROP_SERVER_SECRET_PREVIOUS: z
     .string()
@@ -234,6 +240,7 @@ function assertDistinctSecrets(env: Env): void {
     ["SMARTPROP_SERVER_SECRET", env.SMARTPROP_SERVER_SECRET],
     ["SMARTPROP_SERVER_SECRET_PREVIOUS", env.SMARTPROP_SERVER_SECRET_PREVIOUS],
     ["PUBLIC_LOCATION_SECRET", env.PUBLIC_LOCATION_SECRET],
+    ["SITE_PREVIEW_SECRET", env.SITE_PREVIEW_SECRET],
     ["CLOUDINARY_API_SECRET", env.CLOUDINARY_API_SECRET],
     ["TURNSTILE_SECRET_KEY", env.TURNSTILE_SECRET_KEY],
   ];
@@ -324,6 +331,11 @@ export function loadEnv(source: Record<string, string | undefined> = process.env
       }
     }
   }
+  if (env.NODE_ENV === "production" && !env.SITE_PREVIEW_SECRET) {
+    throw new EnvError(
+      "Configuracion de entorno invalida: SITE_PREVIEW_SECRET: es obligatoria en produccion",
+    );
+  }
   return env;
 }
 
@@ -354,6 +366,8 @@ export interface SecurityEnv {
    * circulos cambian al reiniciar); en produccion `loadEnv` lo exige.
    */
   publicLocationSecret: string;
+  /** Secreto de la vista previa del sitio. Fuera de NODE_ENV=test no hay valor por defecto: sin el no se arranca. */
+  sitePreviewSecret: string;
   /**
    * Cuenta de Cloudinary. `undefined` solo fuera de produccion (`loadEnv` la exige alli): la API usa
    * entonces el almacen de medios falso en memoria.
@@ -478,6 +492,17 @@ export function requireSecurityEnv(env: Env): SecurityEnv {
       );
     }
   }
+  // Vista previa del sitio: clave propia y obligatoria; solo `NODE_ENV=test` con base local admite una efimera.
+  const sitePreviewSecret =
+    env.SITE_PREVIEW_SECRET ??
+    (env.NODE_ENV === "test" && isLoopbackDatabaseUrl(env.DATABASE_URL)
+      ? randomBytes(32).toString("base64")
+      : "");
+  if (!sitePreviewSecret) {
+    throw new EnvError(
+      "Configuracion de entorno invalida: SITE_PREVIEW_SECRET: obligatoria para arrancar la API (solo NODE_ENV=test con una base de datos local admite una efimera)",
+    );
+  }
   const secrets = (current: string | undefined, previous: string | undefined): string[] =>
     [current, previous].filter((value): value is string => !!value);
   return {
@@ -488,6 +513,7 @@ export function requireSecurityEnv(env: Env): SecurityEnv {
       env.SMARTPROP_SERVER_SECRET_PREVIOUS,
     ),
     publicLocationSecret: env.PUBLIC_LOCATION_SECRET ?? randomBytes(32).toString("base64"),
+    sitePreviewSecret,
     cloudinary,
     turnstileSecret,
   };
