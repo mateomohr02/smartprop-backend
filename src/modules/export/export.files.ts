@@ -9,6 +9,10 @@ import { crc32 } from "node:zlib";
 /** Tope de filas por conjunto de datos: acota la memoria del worker y el tamano del archivo. */
 export const MAX_EXPORT_ROWS = 50_000;
 
+const NUL = String.fromCharCode(0);
+/** Marca de orden de bytes UTF-8 (Excel abre bien los acentos). */
+const BOM = String.fromCharCode(0xfeff);
+
 export type CsvCell = string | number | boolean | Date | null | undefined;
 
 /**
@@ -20,7 +24,7 @@ export function csvCell(value: CsvCell): string {
   if (value === null || value === undefined) return "";
   if (value instanceof Date) return value.toISOString();
   if (typeof value === "number" || typeof value === "boolean") return String(value);
-  let text = value.replace(/\u0000/g, "");
+  let text = value.split(NUL).join("");
   if (/^[=+\-@\t\r]/.test(text)) text = `'${text}`;
   return /[",\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
 }
@@ -28,7 +32,7 @@ export function csvCell(value: CsvCell): string {
 /** CSV con encabezado, fin de linea CRLF y BOM UTF-8 (Excel abre bien los acentos). */
 export function toCsv(headers: readonly string[], rows: ReadonlyArray<readonly CsvCell[]>): Buffer {
   const lines = [headers.map(csvCell).join(","), ...rows.map((row) => row.map(csvCell).join(","))];
-  return Buffer.from(`﻿${lines.join("\r\n")}\r\n`, "utf8");
+  return Buffer.from(`${BOM}${lines.join("\r\n")}\r\n`, "utf8");
 }
 
 export interface ZipEntry {

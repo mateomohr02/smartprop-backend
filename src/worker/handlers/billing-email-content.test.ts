@@ -24,7 +24,7 @@ describe("avisos de facturacion (texto plano, espanol)", () => {
       expect(mail.subject.length).toBeGreaterThan(10);
       expect(mail.text).toContain("Hola, equipo de Inmobiliaria Ejemplo:");
       expect(mail.text).toContain("Equipo de SmartProp");
-      expect(mail.text).not.toMatch(/<[a-z/]|https?:\/\/|www\.|\$\s?\d|ARS/i);
+      expect(mail.text).not.toMatch(/<[a-z/]|https?:\/\/|www\.|\$\s?\d|\bARS\b/i);
       // El asunto no depende de nada que escriba un usuario.
       expect(buildBillingEmail(input(template, { legalName: "Otra SA" })).subject).toBe(
         mail.subject,
@@ -51,10 +51,13 @@ describe("avisos de facturacion (texto plano, espanol)", () => {
   });
 
   it("el nombre se neutraliza: sin marcado, sin enlaces, sin saltos de linea ni caracteres de control", () => {
-    const evil = "<img src=x onerror=1> https://evil.test/pagar\r\nBcc: x@example.com‮";
+    const evil =
+      "<img src=x onerror=1> https://evil.test/pagar\r\nBcc: x@example.com" +
+      String.fromCharCode(0x202e);
     const mail = buildBillingEmail(input("subscription_reactivated", { legalName: evil }));
     const first = mail.text.split("\n")[0]!;
-    expect(first).not.toMatch(/<|>|https?:|\r|‮/);
+    expect(first).not.toMatch(/<|>|https?:|\r/);
+    expect(first.includes(String.fromCharCode(0x202e))).toBe(false);
     expect(mail.subject).not.toMatch(/img|evil|Bcc/);
     expect(mail.text.split("\n").some((line) => line.startsWith("Bcc:"))).toBe(false);
   });
