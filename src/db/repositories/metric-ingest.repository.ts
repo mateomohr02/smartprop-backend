@@ -71,6 +71,13 @@ export type SearchEventInsert = Pick<
 export type RejectionCounts = Partial<Record<MetricRejectionReason, number>>;
 
 export interface MetricIngestRepository {
+  /**
+   * Serializa el chequeo de frecuencia y el registro de eventos de UN visitante (BUG-M6-06-1): toma un candado
+   * transaccional (`pg_advisory_xact_lock`) por tenant + hash diario, que se libera al terminar la transaccion del
+   * request. Dos lotes concurrentes del mismo visitante se ejecutan uno despues del otro (el segundo lee lo que el
+   * primero ya confirmo). No bloquea a otros visitantes ni a otros tenants.
+   */
+  lockVisitor(tenantId: string, visitorDayHash: string): Promise<void>;
   /** Eventos del visitante (hash) del dia UTC `day` desde `since`: para la frecuencia y la deduplicacion. */
   recentVisitorEvents(
     tenantId: string,
@@ -95,6 +102,14 @@ export interface MetricIngestRepository {
 
 export function createMetricIngestRepository(sequelize: Sequelize): MetricIngestRepository {
   return {
+    async lockVisitor(tenantId, visitorDayHash) {
+      await sequelize.query(`SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))`, {
+        bind: [`metric-visitor:${tenantId}:${visitorDayHash}`],
+        type: QueryTypes.SELECT,
+        transaction: requireContext().transaction,
+      });
+    },
+
     async recentVisitorEvents(tenantId, day, visitorDayHash, since) {
       const rows = await MetricEventModel.findAll({
         where: { tenantId, day, visitorDayHash, occurredAt: { [Op.gte]: since } },

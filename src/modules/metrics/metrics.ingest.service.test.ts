@@ -36,6 +36,10 @@ function fakeRepo(options: FakeRepoOptions = {}) {
   const rejections: RejectionCounts[] = [];
   const calls: string[] = [];
   const repository: MetricIngestRepository = {
+    lockVisitor: () => {
+      calls.push("lock");
+      return Promise.resolve();
+    },
     recentVisitorEvents: () => {
       calls.push("recent");
       return Promise.resolve(options.recent ?? []);
@@ -101,6 +105,29 @@ const rejectedTotal = (s: ReturnType<typeof setup>): RejectionCounts =>
       acc[reason as keyof RejectionCounts] = (acc[reason as keyof RejectionCounts] ?? 0) + n;
     return acc;
   }, {});
+
+describe("ingesta de eventos (L05) · atomicidad por visitante", () => {
+  it("toma el candado del visitante ANTES de leer la frecuencia (lote y busqueda)", async () => {
+    const s = setup();
+    await ingest(s, batch([pageView()]));
+    expect(s.calls.indexOf("lock")).toBeGreaterThanOrEqual(0);
+    expect(s.calls.indexOf("lock")).toBeLessThan(s.calls.indexOf("recent"));
+    const t = setup();
+    await t.service.ingestSearch({
+      tenantId: TENANT,
+      clientIp: IP,
+      userAgent: HUMAN_UA,
+      body: { locale: "es", resultCount: 3 },
+    });
+    expect(t.calls.indexOf("lock")).toBeLessThan(t.calls.indexOf("recent"));
+  });
+
+  it("un lote descartado antes del hash (bot) no toma candado", async () => {
+    const s = setup();
+    await ingest(s, batch([pageView()], { userAgent: "Googlebot/2.1" }));
+    expect(s.calls).toEqual([]);
+  });
+});
 
 describe("ingesta de eventos (L05) · camino feliz", () => {
   it("guarda el evento con el dia UTC, dispositivo, pais/region y hash diario (nunca IP ni user-agent)", async () => {

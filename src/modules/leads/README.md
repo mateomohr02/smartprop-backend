@@ -48,8 +48,13 @@ El selector de agente para reasignar sale de `GET /users/lookup` (módulo `user`
 
 ## Deuda anotada
 
-- `Lead.landingPageType` y `Lead.visitorDayHash` quedan nulos hasta M6: el hash diario necesita la sal diaria de la ingesta y el
-  primer `page_view` del día. La atribución guardada es la clasificación de las señales que manda el formulario (`attribution`).
+- **Atribución del lead (BUG-M5-06-1).** Solo cuenta la página de ENTRADA, unida al lead por el hash diario del visitante, sin storage:
+  al abrir un lead nuevo desde el formulario, la API calcula el mismo `visitorDayHash` que la ingesta (`visitorDayHash` de `metrics`, misma
+  sal diaria; IP y user-agent firmados del request, solo en memoria) y busca el primer evento con `signals` (canal no nulo) de ese visitante,
+  tenant y día UTC en `MetricEvent`. El lead guarda canal, plataforma, campaña y `visitorDayHash`. Sin evento de entrada ese día (o sin
+  user-agent firmado, o con las métricas apagadas) vale la clasificación de las señales del propio formulario (`attribution`) y, si no hay,
+  `direct`. El hash es por tenant y por día (sal distinta): no hay cruces. `GET /leads`, el filtro por canal y P6 leen `Lead.channel`, así que
+  heredan la corrección sin cambios. `Lead.landingPageType` sigue nulo (fuera de alcance).
 - El honeypot, Turnstile inválido y los límites de velocidad (429) se cuentan en `MetricRejection` (M6-03; ver el README de `metrics`).
 - Anonimización a pedido y a los 24 meses (D6, RN-08): fuera de M5; necesitará `UPDATE` sobre `Contact`/`LeadActivity` (otra migración).
 

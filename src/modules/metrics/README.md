@@ -33,6 +33,8 @@ La IP y el user-agent del visitante viajan en headers **dentro de la firma** (`v
 | 4     | 4 · frecuencia (> N eventos aceptados/min) | `visitor_rate_exceeded` | `METRICS_VISITOR_MAX_EVENTS_PER_MINUTE` (60, a calibrar) |
 | 5     | dedup (visitante + tipo + entidad, ~10 s)  | `duplicate`             | `METRICS_DUPLICATE_WINDOW_MS`                            |
 
+**Atomicidad de la frecuencia (BUG-M6-06-1).** El chequeo de la capa 4 y el registro de los eventos del visitante corren bajo `pg_advisory_xact_lock` por tenant + hash diario (`lockVisitor`), tomado en la transacción del request y liberado al confirmarla: lotes concurrentes del mismo visitante se serializan y el segundo lee lo que el primero ya confirmó (el tope de 60/min vale también en paralelo). Otros visitantes y tenants no se bloquean; no usa un pool aparte. Semántica igual: 204 siempre y rechazos a `MetricRejection`.
+
 Las capas 1, 2 y 5 de D3 (JS, visibilidad, preview/draft) son del navegador y del servidor del sitio. Clasificación de canal/plataforma/campaña (`classifyTraffic` de `shared`) **solo** en el evento de entrada, el que trae `signals` (una entrada directa manda `signals: {}`); los demás eventos guardan `channel/platform/campaign` nulos.
 
 **Límite conocido del anti-repetición.** `NonceCache` (en `validateSiteSignature`) vive **en memoria de cada réplica**: un request firmado capturado se puede repetir una vez por réplica dentro de la ventana de tolerancia (60 s). Para la ingesta el efecto es acotado (el mismo lote cuenta de nuevo como máximo una vez por réplica, y la deduplicación de ~10 s y el tope por minuto del visitante lo frenan), pero no es cero. Si hiciera falta, el nonce pasaría a una tabla o a la base.

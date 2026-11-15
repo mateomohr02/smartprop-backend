@@ -24,6 +24,10 @@ import {
  */
 
 export const PUBLIC_LEADS_PATH = "/api/v1/public/leads";
+export const PUBLIC_EVENTS_PATH = "/api/v1/public/events";
+/** User-agent de un visitante real (el sitio lo manda firmado en el formulario y dentro del lote del beacon). */
+export const VISITOR_UA =
+  "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1";
 
 export interface SubmitOptions {
   /** Clave con la que se firma (`none` = clave inventada). Por defecto la del propio tenant. */
@@ -35,6 +39,8 @@ export interface SubmitOptions {
    * cada llamada (no comparten contador); `null` = no mandarla (para probar el 422).
    */
   clientIp?: string | null;
+  /** User-agent del visitante firmado en el formulario; por defecto uno real. `null` = no mandarlo. */
+  userAgent?: string | null;
   /** Cuerpo crudo (anula `fields`): para probar JSON invalido o formas raras. */
   raw?: string;
   /** Segundos desde epoch; por defecto, el del reloj de prueba. */
@@ -59,6 +65,15 @@ export interface LeadsWorld {
     fields?: Record<string, unknown>,
     options?: SubmitOptions,
   ): request.Test;
+  /**
+   * Lote del beacon (`POST /public/events`) firmado como el servidor del sitio: la misma IP y user-agent que el
+   * formulario del mismo visitante. Solo con `security.metrics` activo.
+   */
+  postEvents(
+    tenant: TenantKey,
+    events: unknown[],
+    visitor: { clientIp: string; userAgent?: string },
+  ): request.Test;
   get(user: UserKey, url: string): request.Test;
   post(user: UserKey, url: string, body?: object): request.Test;
   put(user: UserKey, url: string, body?: object): request.Test;
@@ -73,9 +88,16 @@ export interface LeadsWorld {
 }
 
 export async function startLeadsWorld(
-  options: { config?: Partial<LeadsConfig>; security?: Partial<SecurityDeps> } = {},
+  options: {
+    config?: Partial<LeadsConfig>;
+    security?: Partial<SecurityDeps>;
+    /** Particiones de `MetricEvent` para el dia del reloj de prueba (solo si la prueba ingesta metricas). */
+    metricPartitions?: { from: string; to: string };
+  } = {},
 ): Promise<LeadsWorld> {
-  const h = await startAuthHarness();
+  const h = await startAuthHarness(
+    options.metricPartitions ? { metricPartitions: options.metricPartitions } : {},
+  );
   const turnstile = new FakeTurnstileVerifier();
   const { app } = h.build({}, undefined, {
     leads: { turnstile, ...(options.config ? { config: options.config } : {}) },
@@ -154,6 +176,7 @@ export async function startLeadsWorld(
           ? undefined
           : (opts.clientIp ??
             `198.51.${String(Math.floor(ipCounter / 250))}.${String((ipCounter % 250) + 1)}`);
+      const userAgent = opts.userAgent === null ? undefined : (opts.userAgent ?? VISITOR_UA);
       const signature = signSiteRequest(key, {
         method: "POST",
         url: PUBLIC_LEADS_PATH,
@@ -162,6 +185,7 @@ export async function startLeadsWorld(
         tenantId: declared,
         body: bodyText,
         clientIp,
+        userAgent,
       });
       const req = request(app)
         .post(PUBLIC_LEADS_PATH)
@@ -171,7 +195,34 @@ export async function startLeadsWorld(
         .set(SITE_HEADERS.nonce, nonce)
         .set(SITE_HEADERS.signature, signature);
       if (clientIp !== undefined) req.set(SITE_HEADERS.clientIp, clientIp);
+      if (userAgent !== undefined) req.set(SITE_HEADERS.userAgent, userAgent);
       return req.send(bodyText);
+    },
+    postEvents(tenant, events, visitor) {
+      const bodyText = JSON.stringify({
+        events,
+        context: { userAgent: visitor.userAgent ?? VISITOR_UA, country: "AR", region: "S" },
+      });
+      const timestamp = Math.floor(h.clock.now().getTime() / 1000);
+      const nonce = randomBytes(16).toString("hex");
+      const signature = signSiteRequest(siteKeys[tenant], {
+        method: "POST",
+        url: PUBLIC_EVENTS_PATH,
+        timestamp,
+        nonce,
+        tenantId: tenantId[tenant],
+        body: bodyText,
+        clientIp: visitor.clientIp,
+      });
+      return request(app)
+        .post(PUBLIC_EVENTS_PATH)
+        .set("Content-Type", "application/json")
+        .set(SITE_HEADERS.tenantId, tenantId[tenant])
+        .set(SITE_HEADERS.timestamp, String(timestamp))
+        .set(SITE_HEADERS.nonce, nonce)
+        .set(SITE_HEADERS.signature, signature)
+        .set(SITE_HEADERS.clientIp, visitor.clientIp)
+        .send(bodyText);
     },
     get: (user, url) => request(app).get(url).set(w.as(user)),
     post: (user, url, body = {}) => request(app).post(url).set(w.as(user)).send(body),
@@ -215,6 +266,8 @@ export async function startLeadsWorld(
     },
     async reset() {
       await h.reset();
+      // `TRUNCATE` no pasa por RLS: limpia las metricas que dejo la ingesta de la prueba anterior.
+      await h.migrator.query(`TRUNCATE "MetricEvent", "MetricRejection", "SearchEvent"`);
       turnstile.reset();
       await prepare();
     },

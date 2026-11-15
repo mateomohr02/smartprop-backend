@@ -206,6 +206,7 @@ export function createMetricsIngestService(deps: MetricsIngestDeps) {
       }
 
       const hash = await identify(tenantId, clientIp, userAgent, day);
+      await repository.lockVisitor(tenantId, hash);
       const recent = await recentFor(tenantId, day, hash, now);
       if (recent.length >= config.visitorMaxEventsPerMinute) {
         addRejection(rejected, "visitor_rate_exceeded");
@@ -296,6 +297,8 @@ export function createMetricsIngestService(deps: MetricsIngestDeps) {
     if (candidates.length === 0) return 0;
 
     const hash = await identify(tenantId, clientIp, context.userAgent, day);
+    // Chequeo y registro atomicos por visitante: el candado vive hasta el commit del request (BUG-M6-06-1).
+    await repository.lockVisitor(tenantId, hash);
     const device = deviceFromUserAgent(context.userAgent);
     const recent = await recentFor(tenantId, day, hash, now);
     const duplicateSince = now.getTime() - config.duplicateWindowMs;
