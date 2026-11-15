@@ -18,7 +18,7 @@ import {
   type UpdateVisit,
   type VisitListQuery,
 } from "@smartprop/shared";
-import type { Request, RequestHandler } from "express";
+import type { Request, RequestHandler, Response } from "express";
 import type { Sequelize } from "sequelize";
 import { createLeadRepository } from "../../db/repositories/lead.repository.js";
 import type { TurnstileVerifier } from "../../integrations/turnstile/index.js";
@@ -43,6 +43,8 @@ import {
   visitorRateLimit,
 } from "./leads.public.guards.js";
 import { createLeadService } from "./leads.service.js";
+import type { DailySaltProvider } from "../metrics/metrics.visitor.js";
+import { SITE_HEADERS } from "../../shared/middlewares/validateSiteSignature.protocol.js";
 import { createVisitService } from "./visits.service.js";
 
 export interface LeadsModuleDeps {
@@ -55,9 +57,25 @@ export interface LeadsModuleDeps {
   config?: Partial<LeadsConfig> | undefined;
   /** Cuenta en `MetricRejection` los rechazos del formulario (honeypot, Turnstile, limites). Opcional (M6-03). */
   rejections?: LeadRejectionSink | undefined;
+  /**
+   * Sal diaria de la ingesta de metricas (la MISMA instancia): une el lead con el evento de entrada del visitante
+   * (BUG-M5-06-1). Sin ella, el lead no se atribuye por el visitante.
+   */
+  salts?: DailySaltProvider | undefined;
 }
 
 const MINUTE_MS = 60_000;
+
+/**
+ * IP y user-agent del visitante del request firmado (ambos dentro de la firma HMAC; la IP ya la exigio
+ * `requireSignedClientIp`). Solo en memoria: sirven para el hash diario. Sin user-agent no hay union con la entrada.
+ */
+function visitorOf(req: Request, res: Response): { ip: string; userAgent: string } | undefined {
+  const ip = res.locals.site?.clientIp;
+  const userAgent = req.headers[SITE_HEADERS.userAgent];
+  if (ip === undefined || typeof userAgent !== "string" || userAgent.length === 0) return undefined;
+  return { ip, userAgent };
+}
 
 /** Limite de escritura del CRM por inmobiliaria y por usuario de la SESION (nunca del body). */
 export function leadsWriteLimits(limiter: RateLimiter, config: LeadsConfig): RequestHandler[] {
@@ -93,7 +111,7 @@ export function leadsWriteLimits(limiter: RateLimiter, config: LeadsConfig): Req
 export function registerLeadRoutes(registry: RouteRegistry, deps: LeadsModuleDeps): void {
   const config = resolveLeadsConfig(deps.config);
   const repository = createLeadRepository(deps.sequelize);
-  const intake = createIntakeService({ clock: deps.clock });
+  const intake = createIntakeService({ clock: deps.clock, salts: deps.salts });
   const leads = createLeadService({ repository, intake, clock: deps.clock });
   const visits = createVisitService({ repository, clock: deps.clock });
   const writeLimits = leadsWriteLimits(deps.limiter, config);
@@ -132,6 +150,7 @@ export function registerLeadRoutes(registry: RouteRegistry, deps: LeadsModuleDep
             message: body.message,
             locale: body.locale,
             attribution: body.attribution,
+            visitor: visitorOf(req, res),
             consentTextVersion: body.consentTextVersion,
             requirePublishedListing: true,
             markSeen: false,

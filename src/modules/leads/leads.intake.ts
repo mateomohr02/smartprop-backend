@@ -8,6 +8,7 @@ import {
   type LeadEmailTemplate,
   type LeadSource,
   type ListingLocale,
+  utcDayKey,
   type TrafficSignals,
 } from "@smartprop/shared";
 import { Op } from "sequelize";
@@ -20,10 +21,15 @@ import { TenantModel } from "../../db/models/tenant.model.js";
 import { UserModel } from "../../db/models/user.model.js";
 import type { Clock } from "../../shared/clock/index.js";
 import { createTenantSiteRepository } from "../../db/repositories/tenant-site.repository.js";
+import {
+  createVisitorEntryRepository,
+  type EntryAttribution,
+} from "../../db/repositories/visitor-entry.repository.js";
 import { validationError } from "../../shared/http/errors.js";
 import { enqueue } from "../../shared/outbox/index.js";
 import { requireContext, requireTenantId } from "../../shared/tenancy/index.js";
 import { agentInvalid, listingInvalid, phoneInvalid } from "./leads.errors.js";
+import { visitorDayHash, type DailySaltProvider } from "../metrics/metrics.visitor.js";
 import { touchLead } from "./leads.loaders.js";
 import { normalizePhoneE164 } from "./leads.phone.js";
 
@@ -54,8 +60,17 @@ export interface IntakeInput {
   message?: string | undefined;
   /** Solo del formulario del sitio. */
   locale?: ListingLocale | undefined;
-  /** Solo del formulario del sitio: se clasifica en canal, plataforma y campania al abrir el lead. */
+  /**
+   * Solo del formulario del sitio: senales de la propia pagina del formulario. Solo valen si el visitante no dejo un
+   * evento de ENTRADA el mismo dia (ver `visitor`).
+   */
   attribution?: TrafficSignals | undefined;
+  /**
+   * Solo del formulario del sitio: IP y user-agent del visitante, ya verificados por la firma HMAC. Se usan SOLO en
+   * memoria para calcular el hash diario (el mismo de la ingesta) y unir el lead con el evento de entrada del dia
+   * (BUG-M5-06-1). Nunca se guardan ni se loguean.
+   */
+  visitor?: { ip: string; userAgent: string } | undefined;
   /** Solo del formulario del sitio: version del texto de privacidad que acepto. */
   consentTextVersion?: number | undefined;
   /**
@@ -83,8 +98,16 @@ export interface IntakeResult {
 
 const AGENT_ROLES: ReadonlySet<string> = new Set(["agent", "admin", "owner"]);
 
-export function createIntakeService({ clock }: { clock: Clock }) {
+export function createIntakeService({
+  clock,
+  salts,
+}: {
+  clock: Clock;
+  /** Sal diaria de la ingesta de metricas. Sin ella (metricas apagadas) el lead no se une a la entrada. */
+  salts?: DailySaltProvider | undefined;
+}) {
   const sites = createTenantSiteRepository();
+  const entries = createVisitorEntryRepository();
   /** Usuario ACTIVO del tenant con rol de agente, admin o owner; si no, `null` (misma respuesta en todos los casos). */
   async function activeAgentId(userId: string | null | undefined): Promise<string | null> {
     if (!userId) return null;
@@ -217,13 +240,33 @@ export function createIntakeService({ clock }: { clock: Clock }) {
       let lead = await findOpenLead();
       let leadCreated = false;
       if (!lead) {
-        const tenant = await TenantModel.findOne({ where: { id: tenantId } });
-        // Atribucion (D3): solo en el formulario del sitio. Un referrer del propio dominio no es un origen.
-        const traffic = input.attribution
-          ? classifyTraffic(input.attribution, { ownHosts: tenant?.domain ? [tenant.domain] : [] })
-          : input.source === "form"
-            ? classifyTraffic(undefined)
-            : null;
+        // Atribucion (D3): solo en el formulario del sitio, y de la pagina de ENTRADA: se une por el hash diario del
+        // visitante (misma funcion y misma sal que la ingesta) con su evento de entrada del dia. Sin evento de entrada
+        // (o sin hash) vale la clasificacion de las senales del propio formulario (un referrer del propio dominio no
+        // es un origen) y, si no hay ninguna, `direct`.
+        let hash: string | null = null;
+        let entry: EntryAttribution | null = null;
+        if (input.source === "form" && input.visitor && salts) {
+          const day = utcDayKey(now);
+          hash = visitorDayHash({
+            ip: input.visitor.ip,
+            userAgent: input.visitor.userAgent,
+            tenantId,
+            salt: await salts.saltFor(day),
+          });
+          entry = await entries.findEntry(tenantId, day, hash);
+        }
+        let traffic: EntryAttribution | ReturnType<typeof classifyTraffic> | null = entry;
+        if (!traffic) {
+          if (input.attribution) {
+            const tenant = await TenantModel.findOne({ where: { id: tenantId } });
+            traffic = classifyTraffic(input.attribution, {
+              ownHosts: tenant?.domain ? [tenant.domain] : [],
+            });
+          } else if (input.source === "form") {
+            traffic = classifyTraffic(undefined);
+          }
+        }
         const candidateId = randomUUID();
         await LeadModel.bulkCreate(
           [
@@ -238,6 +281,7 @@ export function createIntakeService({ clock }: { clock: Clock }) {
               channel: traffic?.channel ?? null,
               platform: traffic?.platform ?? null,
               campaign: traffic?.campaign ?? null,
+              visitorDayHash: hash,
               locale: input.locale ?? null,
               seenAt: input.markSeen ? now : null,
               createdAt: now,

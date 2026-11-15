@@ -338,6 +338,16 @@ export function registerModuleRoutes(
           logger: deps.logger,
         })
       : undefined);
+  // Una sola instancia de la sal diaria: la ingesta de metricas y el formulario de leads calculan el MISMO hash del
+  // visitante (el lead se une a su evento de entrada, BUG-M5-06-1).
+  const visitorSalts = security.metrics
+    ? new DbDailySaltProvider(
+        createDailySaltRepository(security.metrics.saltSequelize ?? security.sequelize, {
+          // Solo las pruebas (reloj falso en el pasado) admiten la sal de un dia anterior al de la base (D3).
+          allowPastDays: deps.nodeEnv === "test",
+        }),
+      )
+    : undefined;
   if (security.metrics) {
     registerMetricsPanelRoutes(registry, {
       sequelize: security.sequelize,
@@ -354,17 +364,14 @@ export function registerModuleRoutes(
       config: security.metrics.config,
       blog: security.blog,
     });
-    registerMetricsRoutes(registry, {
-      sequelize: security.sequelize,
-      clock: deps.clock,
-      salts: new DbDailySaltProvider(
-        createDailySaltRepository(security.metrics.saltSequelize ?? security.sequelize, {
-          // Solo las pruebas (reloj falso en el pasado) admiten la sal de un dia anterior al de la base (D3).
-          allowPastDays: deps.nodeEnv === "test",
-        }),
-      ),
-      config: security.metrics.config,
-    });
+    if (visitorSalts) {
+      registerMetricsRoutes(registry, {
+        sequelize: security.sequelize,
+        clock: deps.clock,
+        salts: visitorSalts,
+        config: security.metrics.config,
+      });
+    }
   }
   if (security.exports) {
     registerExportRoutes(registry, {
@@ -400,6 +407,7 @@ export function registerModuleRoutes(
       turnstile: security.leads.turnstile,
       config: security.leads.config,
       rejections: leadRejections,
+      salts: visitorSalts,
     });
   }
   // M10-02: contacto comercial de SmartProp (sin tenant): solo con la clave del servidor del sitio comercial.

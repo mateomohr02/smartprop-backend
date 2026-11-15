@@ -309,6 +309,35 @@ describe("ingesta de metricas (M6-02)", () => {
       expect(await events()).toHaveLength(62);
     });
 
+    it("capa 4 con lotes CONCURRENTES: el tope de 60 vale aunque lleguen a la vez (BUG-M6-06-1), sin tocar a otros visitantes ni tenants", async () => {
+      const distinct = () =>
+        Array.from({ length: 20 }, () => ({
+          type: "property_view",
+          pageType: "property_detail",
+          listingId: randomUUID(),
+          locale: "es",
+        }));
+      const responses = await Promise.all([
+        ...Array.from({ length: 4 }, () => w.postEvents(distinct())),
+        w.postEvents(distinct(), { clientIp: "198.51.100.5" }),
+        w.postEvents(distinct(), { tenant: "b" }),
+      ]);
+      // 204 siempre, sin importar si el evento se guardo o no.
+      expect(responses.map((r) => r.status)).toEqual([204, 204, 204, 204, 204, 204]);
+      const byVisitor = new Map<string, number>();
+      for (const row of await events()) {
+        byVisitor.set(row.visitorDayHash, (byVisitor.get(row.visitorDayHash) ?? 0) + 1);
+      }
+      // Visitante de la IP de prueba: exactamente el tope (3 lotes enteros; el cuarto se descarta completo).
+      expect([...byVisitor.values()].sort((x, y) => x - y)).toEqual([20, 60]);
+      expect(await rejections()).toEqual([
+        { reason: "visitor_rate_exceeded", layer: 4, count: 20, day: "2026-11-11" },
+      ]);
+      // El tenant B tiene su propio visitante (el hash es por tenant): 20 guardados, ningun rechazo.
+      expect(await events("b")).toHaveLength(20);
+      expect(await rejections("b")).toEqual([]);
+    });
+
     it("Zod: un cuerpo que no es un lote valido se cuenta como invalid_payload y responde 204", async () => {
       for (const body of [{ events: "x" }, {}, { events: [], context: { userAgent: HUMAN_UA } }]) {
         expect((await w.post(EVENTS, body)).status).toBe(204);
