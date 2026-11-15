@@ -52,6 +52,8 @@ const providerUnavailable = (): CodedError =>
  *  - Upgrade: la suscripcion nueva cobra ya y el plan cambia al confirmarse el pago. Downgrade: la suscripcion nueva
  *    empieza el dia siguiente al fin del periodo pagado (D24: el downgrade rige al fin del periodo). En los dos casos
  *    la suscripcion anterior del proveedor se cancela cuando se confirma el primer cobro de la nueva.
+ *  - Regularizar un pago vencido: con el tenant en `past_due` o `blocked` se admite el checkout del plan ACTUAL (una
+ *    preaprobacion nueva, con el precio vigente de `Plan`); el pago aprobado reactiva segun L11.
  *  - Mercado Pago se llama dentro de la transaccion del request (con tope de tiempo) y ANTES de guardar: si falla, nada se
  *    persiste; si falla el guardado, queda una suscripcion pendiente en Mercado Pago que nadie autoriza ni cobra.
  */
@@ -97,7 +99,11 @@ export function createCheckoutService(deps: CheckoutServiceDeps) {
       let startsAt: Date | null = null;
       if (sub && activated) {
         const current = await plans.findById(sub.planId);
-        if (current?.slug === plan.slug) {
+        // Regularizar un pago vencido (P8): con la suscripcion en mora o bloqueada se admite el checkout del plan ACTUAL. Crea
+        // una preaprobacion nueva y fija su monto con el precio VIGENTE del plan (del servidor); el primer pago aprobado
+        // reactiva el tenant (L11). Con la suscripcion al dia, el mismo plan sigue siendo un conflicto.
+        const regularizing = tenant.status === "past_due" || tenant.status === "blocked";
+        if (current?.slug === plan.slug && !regularizing) {
           throw new CodedError("Ya tiene contratado ese plan", 409, "CONFLICT");
         }
         // Downgrade: la nueva suscripcion cobra recien al terminar el periodo pagado.

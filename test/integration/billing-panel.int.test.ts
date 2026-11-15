@@ -394,6 +394,66 @@ describe("panel de facturacion (M8-03)", () => {
       expect(w.provider.calls).toEqual([]);
     });
 
+    it("regularizar un pago vencido (P8): con el tenant en past_due o blocked se admite el checkout del plan ACTUAL, con el precio vigente del servidor, y el pago aprobado reactiva", async () => {
+      // Un cambio de lista: el monto sale del `Plan` de hoy, no del `priceSnapshot` viejo de la suscripcion.
+      const newPrice = TEST_PLAN_PRICES.premium + 1_500;
+      await w.q(`UPDATE "Plan" SET "priceAmount" = $1 WHERE "slug" = 'premium'`, [newPrice]);
+      try {
+        for (const status of ["past_due", "blocked"] as const) {
+          await w.reset();
+          await w.q(`UPDATE "Plan" SET "priceAmount" = $1 WHERE "slug" = 'premium'`, [newPrice]);
+          await w.setTenantStatus("a", status);
+          await w.setPeriodEnd("a", "2026-11-10");
+          const before = (await w.subscription("a")).priceSnapshot;
+          const res = await checkout("ownerA", { planSlug: "premium" }).expect(201);
+          expect(res.body.data.provider).toBe("mercadopago");
+          expect(w.provider.created.at(-1)?.amount).toBe(newPrice);
+          const preapproval = w.provider.subscription("fake-preapproval-1")!;
+          expect(preapproval.amount).toBe(newPrice);
+          expect(await w.subscription("a")).toMatchObject({
+            pendingPlanId: w.h.seed.plans.premium,
+            pendingPriceSnapshot: newPrice,
+            priceSnapshot: before,
+          });
+          // El pago aprobado de la preaprobacion nueva, por el monto fijado en el checkout, reactiva (L11).
+          w.provider.setSubscription({
+            ...preapproval,
+            status: "authorized",
+            nextPaymentDay: "2026-12-10",
+          });
+          const sub = await w.subscription("a");
+          const payment = {
+            providerPaymentId: `mp-pay-regularize-${status}`,
+            status: "approved" as const,
+            amount: newPrice,
+            currency: "ARS" as const,
+            externalReference: `sub:${String(sub.id)}`,
+            providerSubscriptionId: preapproval.providerSubscriptionId,
+            createdAt: w.h.clock.now().toISOString(),
+            approvedAt: w.h.clock.now().toISOString(),
+          };
+          expect((await w.deliver(payment)).body.data.outcome).toBe("applied");
+          expect(await w.tenantStatus("a")).toBe("active");
+          expect(await w.subscription("a")).toMatchObject({
+            status: "active",
+            priceSnapshot: newPrice,
+            pendingProviderSubscriptionId: null,
+          });
+        }
+      } finally {
+        await w.q(`UPDATE "Plan" SET "priceAmount" = $1 WHERE "slug" = 'premium'`, [
+          TEST_PLAN_PRICES.premium,
+        ]);
+      }
+    });
+
+    it("con la suscripcion al dia (active) el mismo plan sigue siendo 409; site_suspended tampoco regulariza por este camino", async () => {
+      await checkout("ownerA", { planSlug: "premium" }).expect(409);
+      await w.setTenantStatus("a", "site_suspended");
+      const res = await w.post("ownerA", "/api/v1/billing/checkout", { planSlug: "premium" });
+      expect(res.status).toBe(409);
+    });
+
     it("solo el dueño y el admin contratan (D10): el agente recibe 403 y sin sesion 401", async () => {
       await checkout("adminA", { planSlug: "base" }).expect(201);
       await w.reset();
