@@ -42,16 +42,18 @@ const DAY_MS = 86_400_000;
  *  2. Fuera de transaccion: arma el ZIP de CSV y lo sube al almacen privado (`smartprop/<tenant>/exports/<id>.zip`).
  *  3. Transaccion del tenant: `ready`, `readyAt`, `expiresAt` (+7 dias) y el aviso `export_ready` por outbox (solo ids).
  * Idempotente: un pedido ya `ready` o `expired` no se rehace; si el proceso cae despues de subir, el reintento sube de nuevo
- * la misma clave. En el ULTIMO intento fallido el pedido queda `failed` (sin motivo tecnico en la base). Nada de lo que se
+ * la misma clave. En el ULTIMO intento fallido el pedido queda `failed` (sin motivo tecnico en la base) y se borra el archivo de
+ * la clave deterministica (D25). Nada de lo que se
  * registra lleva datos del tenant: solo ids y conteos.
  */
 export function createExportHandler(deps: ExportHandlerDeps): JobHandler {
   const { sequelize, storage, logger } = deps;
   const data = createExportDataRepository(sequelize);
 
-  async function markFailed(tenantId: string, exportId: string): Promise<void> {
+  async function markFailed(tenantId: string, exportId: string, now: Date): Promise<void> {
+    let failed = false;
     try {
-      await withTenantContext(sequelize, tenantId, async () => {
+      failed = await withTenantContext(sequelize, tenantId, async () => {
         const { transaction } = requireContext();
         const row = await DataExportModel.findOne({
           where: { id: exportId, tenantId },
@@ -60,10 +62,26 @@ export function createExportHandler(deps: ExportHandlerDeps): JobHandler {
         if (row && row.status !== "ready" && row.status !== "expired") {
           row.status = "failed";
           await row.save({ transaction });
+          return true;
         }
+        return false;
       });
     } catch {
       logger.warn({ exportId }, "no se pudo marcar la exportacion como fallida");
+    }
+    if (!failed) return;
+    // D25: en el ULTIMO intento fallido se borra el archivo de la clave deterministica (una subida a medias o un reintento
+    // anterior pudo dejarlo). Si el borrado falla, `fileDeletedAt` queda nulo y el cron `billing-lifecycle` lo reintenta.
+    try {
+      await storage.delete(exportKeyFor(tenantId, exportId));
+      await withTenantContext(sequelize, tenantId, async () => {
+        await DataExportModel.update(
+          { fileDeletedAt: now },
+          { where: { id: exportId, tenantId }, transaction: requireContext().transaction },
+        );
+      });
+    } catch {
+      logger.warn({ exportId }, "no se pudo borrar el archivo de la exportacion fallida");
     }
   }
 
@@ -107,6 +125,8 @@ export function createExportHandler(deps: ExportHandlerDeps): JobHandler {
       row.storageKey = key;
       row.readyAt = readyAt;
       row.expiresAt = new Date(readyAt.getTime() + EXPORT_FILE_RETENTION_DAYS * DAY_MS);
+      // Un pedido que se habia dado por colgado y se completo: el archivo existe de nuevo.
+      row.fileDeletedAt = null;
       await row.save({ transaction });
       const payload = { template: "export_ready" as const, exportId };
       await enqueue(
@@ -133,7 +153,8 @@ export function createExportHandler(deps: ExportHandlerDeps): JobHandler {
     try {
       await run(job, tenantId, parsed.data.exportId);
     } catch (error) {
-      if (job.attempt >= deps.maxAttempts) await markFailed(tenantId, parsed.data.exportId);
+      if (job.attempt >= deps.maxAttempts)
+        await markFailed(tenantId, parsed.data.exportId, job.clock.now());
       throw error;
     }
   };

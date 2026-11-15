@@ -61,6 +61,14 @@ export async function enqueue(
     if (tenantId === null) {
       throw new OutboxEnqueueError("el job export del superadmin exige el tenant auditado");
     }
+  } else if (
+    context.kind === "superadmin" &&
+    type === "admin_alert" &&
+    context.auditTenantId !== null
+  ) {
+    // D25: el aviso a SmartProp de una solicitud o descarga de exportacion es un job DEL TENANT exportado (el handler lee su
+    // `slug`); sin tenant auditado, un `admin_alert` del superadmin sigue siendo global (politica de la 030).
+    tenantId = context.auditTenantId;
   } else {
     if (type !== "admin_alert") {
       throw new OutboxEnqueueError(

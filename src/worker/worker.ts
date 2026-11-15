@@ -216,7 +216,12 @@ async function main(): Promise<void> {
           { sequelize, storage: exportStorage, errorLog, logger },
           now,
         );
-        if (summary.steps > 0 || summary.exportsExpired > 0 || summary.tenantErrors > 0)
+        if (
+          summary.steps > 0 ||
+          summary.exportsExpired > 0 ||
+          summary.exportsCleaned > 0 ||
+          summary.tenantErrors > 0
+        )
           logger.info(summary, "billing lifecycle pass");
       },
       { locker, logger },

@@ -467,8 +467,9 @@ async function seedTenant(
   const exportId = randomUUID();
   const exportKey = `smartprop/${tenantId}/exports/${exportId}.zip`;
   await client.query(
-    `INSERT INTO "DataExport" ("id","tenantId","status","datasets","storageKey","readyAt","expiresAt")
-     VALUES ($1,$2,'ready',ARRAY['properties','leads'],$3, now(), now() + interval '7 days')`,
+    // D25: ya con las 3 descargas entregadas (no cuenta como pedido activo del tenant: las pruebas piden exportaciones nuevas).
+    `INSERT INTO "DataExport" ("id","tenantId","status","datasets","storageKey","readyAt","expiresAt","downloadCount")
+     VALUES ($1,$2,'ready',ARRAY['properties','leads'],$3, now(), now() + interval '7 days', 3)`,
     [exportId, tenantId, exportKey],
   );
   const blog = await seedBlog(client, key, tenantId, ownerId, inventory.listingId);

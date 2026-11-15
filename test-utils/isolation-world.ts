@@ -100,6 +100,8 @@ export interface IsolationWorld {
   /** Token de un usuario de `userOf` pero con el claim `tid` de OTRO tenant (token manipulado). */
   forgedTenantToken(userOf: TenantKey, claimTenant: TenantKey): string;
   superadminToken(): string;
+  /** Codigo TOTP del superadmin sembrado, `offsetSteps` pasos de 30 s respecto del reloj actual (D25: 2FA en cada descarga). */
+  superadminTotp(offsetSteps?: number): string;
   signedHeaders(options: SignOptions): Record<string, string>;
   /** Deja la base como recien sembrada (otros ids), contadores en cero, admins, claves y sesiones. */
   reset(): Promise<void>;
@@ -253,6 +255,9 @@ export async function startIsolationWorld(): Promise<IsolationWorld> {
     superadminToken() {
       const userId = harness.seed.superadminId;
       return jwt.sign({ sub: userId, sid: sid(userId), tid: null, role: "superadmin", mfa: true });
+    },
+    superadminTotp(offsetSteps = 0) {
+      return harness.totp(offsetSteps);
     },
     signedHeaders(options) {
       const key =

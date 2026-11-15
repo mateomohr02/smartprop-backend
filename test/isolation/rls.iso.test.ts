@@ -486,6 +486,7 @@ describe("aislamiento · roles, RLS y privilegios (Postgres real, rol app)", () 
           "AuditLog:SELECT",
           "DataExport:INSERT", // superadmin_audit_insert (M8-04: el pedido de exportacion, con app.audit_tenant_id)
           "DataExport:SELECT",
+          "DataExport:UPDATE", // superadmin_audit_update (D25: contar una descarga; un disparador limita la columna)
           "ErrorLog:SELECT",
           "OutboxJob:INSERT", // superadmin_export_insert (M8-04: solo el job `export`)
           "OutboxJob:SELECT",

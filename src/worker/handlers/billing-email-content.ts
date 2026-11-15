@@ -125,8 +125,8 @@ export function buildBillingEmail(input: BillingEmailInput): BuiltEmail {
         text: [
           hello,
           "",
-          "La exportación de tus datos que pediste está lista. Nuestro equipo te hará llegar el archivo por un enlace seguro que vence a los 15 minutos de generarse.",
-          "El archivo se conserva 7 días y después se elimina.",
+          "La exportación de tus datos fue generada y queda guardada de forma segura. El archivo se conserva 7 días y después se elimina.",
+          "Este aviso no incluye el archivo ni un enlace de descarga. Para recibirlo, escribinos y coordinamos la entrega por un medio seguro.",
           "",
           FOOTER,
         ].join("\n"),

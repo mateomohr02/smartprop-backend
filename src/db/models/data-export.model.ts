@@ -27,6 +27,10 @@ export class DataExportModel extends Model<
   declare readyAt: CreationOptional<Date | null>;
   declare expiresAt: CreationOptional<Date | null>;
   declare storageKey: CreationOptional<string | null>;
+  /** Descargas entregadas (D25: maximo 3 por pedido). Solo la API del superadmin la incrementa. */
+  declare downloadCount: CreationOptional<number>;
+  /** Cuando se confirmo el borrado del archivo de un pedido fallido o colgado (D25). */
+  declare fileDeletedAt: CreationOptional<Date | null>;
   declare createdAt: CreationOptional<Date>;
   declare updatedAt: CreationOptional<Date>;
 
@@ -43,6 +47,8 @@ export class DataExportModel extends Model<
         readyAt: { type: DataTypes.DATE, allowNull: true },
         expiresAt: { type: DataTypes.DATE, allowNull: true },
         storageKey: { type: DataTypes.TEXT, allowNull: true },
+        downloadCount: { type: DataTypes.INTEGER, allowNull: false, defaultValue: 0 },
+        fileDeletedAt: { type: DataTypes.DATE, allowNull: true },
         createdAt: DataTypes.DATE,
         updatedAt: DataTypes.DATE,
       },

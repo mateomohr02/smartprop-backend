@@ -16,7 +16,10 @@
  * Permisos fuera de un tenant (D20 y su ampliacion; deben coincidir con las politicas de la migracion 007):
  * - `superadminRead`: el superadmin LEE toda la tabla (politica `superadmin_read`).
  * - `nullInsert`: `system` y `superadmin` pueden INSERTAR filas con `tenantId` nulo (eventos globales).
- * - `superadminAuditInsert`: el superadmin inserta con `tenantId = app.audit_tenant_id` (solo AuditLog).
+ * - `superadminAuditInsert`: el superadmin inserta con `tenantId = app.audit_tenant_id` (AuditLog y, desde M8-04, el pedido de
+ *   exportacion y sus jobs).
+ * - `superadminAuditUpdate`: el superadmin actualiza con `tenantId = app.audit_tenant_id` (solo `DataExport`, D25: contar una
+ *   descarga; un disparador de la base limita la columna).
  * - `superadminSelf`: el superadmin accede solo a SUS filas sin tenant (`column` = su `app.user_id`);
  *   `create` indica si puede insertarlas (RefreshToken si; User no).
  * Ninguna tabla de datos personales (Contact, Lead, LeadActivity, Visit, Consent) lleva ninguno, nunca.
@@ -28,6 +31,7 @@ export interface ModelRegistration {
   readonly superadminRead?: true;
   readonly nullInsert?: true;
   readonly superadminAuditInsert?: true;
+  readonly superadminAuditUpdate?: true;
   readonly superadminSelf?: { readonly column: "id" | "userId"; readonly create: boolean };
   readonly globalRls?: "read-all" | "neighborhood";
   /**
@@ -104,6 +108,7 @@ export const MODEL_REGISTRY = {
     scope: "tenant-column",
     superadminRead: true,
     superadminAuditInsert: true,
+    superadminAuditUpdate: true,
     appPrivileges: ["SELECT", "INSERT", "UPDATE"],
   },
   // Catalogo de planes (M8-02, migracion 026): global SIN RLS, solo lectura para `app`. Excepcion justificada del catalogo

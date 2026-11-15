@@ -27,6 +27,29 @@ La integración está en `src/integrations/mercadopago` (interfaz `MercadoPagoCl
 - **Sin datos personales:** el email del pagador viaja solo a MP; ni logs, ni `ErrorLog`, ni `AuditLog`, ni outbox guardan ids de pago, montos o emails (mensajes fijos).
 - **Montos:** enteros en la unidad mínima, solo ARS. Nunca `float`; el monto de un cobro nunca viene del cliente.
 
-## Fuera de este módulo (M8-04)
+- **Regularizar un pago vencido (P8):** con el tenant en `past_due` o `blocked`, `POST /billing/checkout` admite el plan **actual** (con la suscripción al día sigue siendo 409 `CONFLICT`; `canceled` y `purged` siguen en 409 `INVALID_TRANSITION`; `site_suspended` no regulariza por este camino). Crea una preaprobación nueva y fija `pendingPriceSnapshot` con el precio **vigente de `Plan`** (del servidor, nunca del cliente); el primer pago aprobado de esa preaprobación reactiva según L11.
+- **Reentrega de un pago ya aplicado:** si `Payment.appliedKey` ya es la clave final, la respuesta es `duplicate` **antes** de evaluar anomalías: un cambio de precio o de plan posterior no vuelve "anómalo" un pago viejo. `held` se evalúa solo si el pago es nuevo o estaba retenido.
+- **Ciclo L11 y carreras:** cada paso de `runForTenant` relee la suscripción con `SELECT ... FOR UPDATE` en la transacción del tenant y hace un `UPDATE` condicional (periodo y estado sin cambios); si un pago la cambió entre la lectura y el paso, el paso se abandona sin avisos.
 
-El job del ciclo L11 (gracia, bloqueo, suspensión, baja, purga), los avisos por email y la exportación a pedido.
+## Migraciones
+
+Una migración que ya pudo aplicarse (en cualquier entorno) **no se reescribe**: todo cambio posterior va en una migración nueva (p. ej. la `030-data-export-safeguards` sobre la 028 y la 029). Las 026 a 029 aún no están en `main`, pero desde su integración rigen igual.
+
+## Exportación a pedido (M8-04, D24 y **D25**)
+
+Rutas de `src/modules/export`: `POST /admin/tenants/:id/export` (202), `GET .../exports/:exportId` y **`POST .../exports/:exportId/download`** (con `{ "code": "<TOTP>" }`). Salvaguardas de D25:
+
+- 2FA del superadmin en **cada** descarga (paso TOTP mayor que el último usado; intentos limitados; el fallo deja `AuditLog` `export.download_denied` sin el código); URL firmada de 15 minutos; **máximo 3 descargas por pedido** (`DataExport.downloadCount`, UPDATE condicional y atómico); **un pedido activo por tenant** (índice único parcial); archivo 7 días; pedidos `failed` o colgados (`requested`/`processing` hace más de 24 h) se pasan a `failed` y su archivo se borra (último intento fallido del handler, o el cron `billing-lifecycle`; `fileDeletedAt` marca el borrado confirmado).
+- `AuditLog` con el `tenantId` exportado en `after` (es un id) y quién pidió o descargó; `admin_alert` a `ADMIN_ALERT_EMAIL` en cada solicitud y cada descarga (job del tenant exportado, solo `exportId` y el evento).
+- El superadmin solo puede **contar** una descarga: política `superadmin_audit_update` + disparador `DataExport_superadmin_guard` (migración 030).
+
+## Deuda y pedidos abiertos
+
+- **Anonimización a los 180 días: NO implementada.** La purga (`canceled -> purged`) solo cambia `Tenant.status`; los datos personales del tenant siguen en la base. Pedido: tarea propia (qué tablas se anonimizan y cómo; D24).
+- **Cloudinary `raw/download` con `expires_at`:** la URL firmada del archivo de exportación se armó según la documentación, **sin verificarla contra una cuenta real** (¿acepta `expires_at` y la firma que usamos?). Pedido: verificarlo con una cuenta de prueba antes de salir a producción. Tampoco se verificaron contra un sandbox las formas reales de la API de Mercado Pago.
+- El 2FA de la descarga usa su propio límite de intentos y **no** suma al contador de bloqueo acumulado de D21.1 (login).
+- El correo `export_ready` al tenant no lleva enlace: la entrega del archivo al titular es manual (D25.3).
+
+## Fuera de este módulo
+
+La interfaz del backoffice (M9) y el panel (P8).

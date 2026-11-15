@@ -341,6 +341,13 @@ export function registerModuleRoutes(
       sequelize: security.sequelize,
       clock: deps.clock,
       storage: security.exports.storage,
+      cipher: security.cipher,
+      limiter: rateLimiter,
+      reauth: {
+        maxAttempts: auth.config.twoFactorMaxAttempts,
+        windowMs: auth.config.twoFactorWindowMs,
+        totpWindow: auth.config.totpWindow,
+      },
     });
   }
   if (security.billing) {

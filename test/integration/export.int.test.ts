@@ -6,8 +6,10 @@ import {
 import request from "supertest";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { FakeEmailSender } from "../../src/integrations/email/index.js";
+import { FakeExportStorage } from "../../src/integrations/export-storage/index.js";
 import { createOutboxRunner, HandlerRegistry } from "../../src/shared/outbox/index.js";
 import { registerEmailHandlers } from "../../src/worker/handlers/index.js";
+import { runBillingLifecycle } from "../../src/worker/jobs/billing-lifecycle.js";
 import { expectSqlState, inContext } from "../../test-utils/db-context.js";
 import {
   diffSnapshots,
@@ -18,9 +20,10 @@ import {
 import { readZip } from "../../test-utils/zip.js";
 
 /**
- * Exportacion de datos a pedido (M8-04, D24): el superadmin la solicita (202), el worker genera un ZIP de CSV en el
- * contexto del tenant, el archivo vive 7 dias y se descarga por una URL firmada de 15 minutos. El superadmin nunca recibe
- * datos del tenant por la API. Postgres real con RLS, dos tenants y almacen de archivos y email FALSOS.
+ * Exportacion de datos a pedido (M8-04, D24, D25): el superadmin la solicita (202), el worker genera un ZIP de CSV en el
+ * contexto del tenant, el archivo vive 7 dias y se descarga por una URL firmada de 15 minutos, con 2FA en cada descarga y 3
+ * descargas por pedido como maximo. El superadmin nunca recibe datos del tenant por la API. Postgres real con RLS, dos
+ * tenants y almacen de archivos y email FALSOS.
  */
 describe("exportacion de datos a pedido (M8-04)", () => {
   let world: IsolationWorld;
@@ -58,7 +61,11 @@ describe("exportacion de datos a pedido (M8-04)", () => {
     params: unknown[] = [],
   ): Promise<T[]> => (await world.migrator.query(sql, params)).rows as T[];
 
-  const runWorker = (maxAttempts = 3, tenants: string[] = [world.seed.a.id, world.seed.b.id]) => {
+  const runWorker = (
+    maxAttempts = 3,
+    tenants: string[] = [world.seed.a.id, world.seed.b.id],
+    storage: FakeExportStorage = world.exportStorage,
+  ) => {
     const registry = new HandlerRegistry();
     registerEmailHandlers(registry, {
       sequelize: world.sequelize,
@@ -68,7 +75,7 @@ describe("exportacion de datos a pedido (M8-04)", () => {
       fallbackFromAddress: "avisos@smartprop.example.com",
       confirmationPerTenantPerHour: 60,
       adminAlertRecipients: ["alertas@smartprop.example.com"],
-      exportStorage: world.exportStorage,
+      exportStorage: storage,
     });
     return createOutboxRunner({
       sequelize: world.sequelize,
@@ -78,6 +85,14 @@ describe("exportacion de datos a pedido (M8-04)", () => {
       config: { maxAttempts, backoffBaseMs: 1_000, backoffMaxMs: 60_000 },
     }).runOnce(world.clock, { tenantIds: tenants });
   };
+  /** Descarga (D25): POST con el codigo 2FA del superadmin. */
+  const downloadOf = (tenantId: string, exportId: string, code: string, token?: string) =>
+    request(world.app)
+      .post(`/api/v1/admin/tenants/${tenantId}/exports/${exportId}/download`)
+      .set(admin(token))
+      .send({ code });
+  /** Siguiente paso TOTP: cada descarga exige un codigo MAYOR que el ultimo usado. */
+  const nextTotpStep = (): void => world.clock.advance(30_000);
   /** Solicita la exportacion de A y devuelve su id. */
   const requestA = async (body: object = {}): Promise<string> => {
     const res = await post(world.seed.a.id, body).expect(202);
@@ -113,6 +128,11 @@ describe("exportacion de datos a pedido (M8-04)", () => {
         [dto.id],
       );
       expect(audit.map((row) => row.action)).toEqual(["export.requested"]);
+      // D25: el tenant exportado va en `after` (es un id) y nunca datos de contacto.
+      expect(audit[0]!.after).toEqual({
+        tenantId: world.seed.a.id,
+        datasets: [...EXPORT_DATASETS],
+      });
     });
 
     it("los conjuntos se eligen (sin repetir); un cuerpo con tenantId o campos de mas, vacio de conjuntos o invalido es 422", async () => {
@@ -339,7 +359,8 @@ describe("exportacion de datos a pedido (M8-04)", () => {
   });
 
   describe("estado y descarga firmada de 15 minutos", () => {
-    const download = (exportId: string) => get(`${world.seed.a.id}/exports/${exportId}/download`);
+    const download = (exportId: string, code: string = world.superadminTotp()) =>
+      downloadOf(world.seed.a.id, exportId, code);
 
     it("antes de estar lista no hay descarga (409); el estado se consulta", async () => {
       const exportId = await requestA();
@@ -373,11 +394,14 @@ describe("exportacion de datos a pedido (M8-04)", () => {
       await runWorker();
       const res = await download(exportId).expect(200);
       expect(JSON.stringify(res.body)).not.toContain(world.seed.a.contactName);
-      const audit = await q<{ action: string; before: unknown; after: unknown }>(
-        `SELECT "action","before","after" FROM "AuditLog" WHERE "entityId" = $1 AND "action" = 'export.download_signed'`,
+      const audit = await q<{ action: string; userId: string; before: unknown; after: unknown }>(
+        `SELECT "action","userId","before","after" FROM "AuditLog" WHERE "entityId" = $1 AND "action" = 'export.downloaded'`,
         [exportId],
       );
       expect(audit).toHaveLength(1);
+      // D25: quien descargo y el tenant exportado (un id), sin la URL.
+      expect(audit[0]!.userId).toBe(world.seed.superadminId);
+      expect(audit[0]!.after).toEqual({ tenantId: world.seed.a.id, downloadNumber: 1 });
       expect(JSON.stringify(audit)).not.toMatch(/https?:|signature/);
     });
 
@@ -408,9 +432,11 @@ describe("exportacion de datos a pedido (M8-04)", () => {
     it("un pedido de otro tenant, o inexistente, responde 404 identico", async () => {
       const exportId = await requestA();
       await runWorker();
-      const foreign = await get(`${world.seed.b.id}/exports/${exportId}/download`);
-      const missing = await get(
-        `${world.seed.b.id}/exports/00000000-0000-4000-8000-00000000dead/download`,
+      const foreign = await downloadOf(world.seed.b.id, exportId, world.superadminTotp());
+      const missing = await downloadOf(
+        world.seed.b.id,
+        "00000000-0000-4000-8000-00000000dead",
+        world.superadminTotp(),
       );
       expect(foreign.status).toBe(404);
       expect(JSON.stringify(foreign.body)).toBe(JSON.stringify(missing.body));
@@ -453,11 +479,21 @@ describe("exportacion de datos a pedido (M8-04)", () => {
       await inContext(world.appClient, as(world.seed.a.id), (c) =>
         expectSqlState(c.query(insertJob(world.seed.b.id, "export")), "42501"),
       );
-      for (const type of ["email", "revalidate", "admin_alert"]) {
+      for (const type of ["email", "revalidate"]) {
         await inContext(world.appClient, as(world.seed.a.id), (c) =>
           expectSqlState(c.query(insertJob(world.seed.a.id, type)), "42501"),
         );
       }
+      // D25: `admin_alert` solo del tenant auditado (el aviso de cada solicitud y descarga); sin el o de otro tenant, no.
+      await inContext(world.appClient, as(world.seed.a.id), async (c) => {
+        expect((await c.query(insertJob(world.seed.a.id, "admin_alert"))).rowCount).toBe(1);
+      });
+      await inContext(world.appClient, as(), (c) =>
+        expectSqlState(c.query(insertJob(world.seed.a.id, "admin_alert")), "42501"),
+      );
+      await inContext(world.appClient, as(world.seed.a.id), (c) =>
+        expectSqlState(c.query(insertJob(world.seed.b.id, "admin_alert")), "42501"),
+      );
     });
 
     it("el superadmin no lee ni escribe datos personales aunque tenga el tenant auditado (SEC-11)", async () => {
@@ -497,6 +533,383 @@ describe("exportacion de datos a pedido (M8-04)", () => {
           `INSERT INTO "DataExport" ("tenantId","datasets") VALUES ($1, ARRAY['users'])`,
           [world.seed.a.id],
         ),
+      ).rejects.toMatchObject({ code: "23514" });
+    });
+  });
+  describe("D25 · salvaguardas de la descarga: 2FA en cada una, 3 por pedido y un pedido activo por tenant", () => {
+    const readyExport = async (): Promise<string> => {
+      const exportId = await requestA();
+      await runWorker();
+      return exportId;
+    };
+    const countOf = async (exportId: string): Promise<number> =>
+      (
+        await q<{ downloadCount: number }>(
+          `SELECT "downloadCount" FROM "DataExport" WHERE "id" = $1`,
+          [exportId],
+        )
+      )[0]!.downloadCount;
+    const audits = (action: string) =>
+      q<{ userId: string; entityId: string; after: Record<string, unknown> }>(
+        `SELECT "userId","entityId","after" FROM "AuditLog" WHERE "action" = $1 ORDER BY "createdAt"`,
+        [action],
+      );
+    const download = (exportId: string, code: string = world.superadminTotp()) =>
+      downloadOf(world.seed.a.id, exportId, code);
+
+    it("sin codigo, con un codigo mal formado o incorrecto no hay descarga; el incorrecto se audita sin el codigo", async () => {
+      const exportId = await readyExport();
+      const url = `/api/v1/admin/tenants/${world.seed.a.id}/exports/${exportId}/download`;
+      for (const body of [{}, { code: "12345" }, { code: "abcdef" }, { code: "123456", x: 1 }]) {
+        const res = await request(world.app).post(url).set(admin()).send(body);
+        expect(res.status, JSON.stringify(body)).toBe(422);
+      }
+      const wrong = world.superadminTotp() === "000000" ? "000001" : "000000";
+      const denied = await download(exportId, wrong);
+      expect(denied.status).toBe(403);
+      expect(JSON.stringify(denied.body)).not.toMatch(/https?:/);
+      expect(await countOf(exportId)).toBe(0);
+      const [row] = await audits("export.download_denied");
+      expect(row).toMatchObject({ userId: world.seed.superadminId, entityId: exportId });
+      expect(row!.after).toEqual({ tenantId: world.seed.a.id, reason: "invalid_code" });
+      expect(JSON.stringify(row)).not.toContain(wrong);
+    });
+
+    it("un codigo ya usado no sirve otra vez (hay que esperar al siguiente) y el fallo no cuenta la descarga", async () => {
+      const exportId = await readyExport();
+      const code = world.superadminTotp();
+      await download(exportId, code).expect(200);
+      const reused = await download(exportId, code);
+      expect(reused.status).toBe(403);
+      expect((await audits("export.download_denied")).at(-1)!.after).toMatchObject({
+        reason: "code_reused",
+      });
+      nextTotpStep();
+      await download(exportId).expect(200);
+      expect(await countOf(exportId)).toBe(2);
+    });
+
+    it("el codigo de un paso anterior al ultimo usado tampoco sirve", async () => {
+      const exportId = await readyExport();
+      await download(exportId, world.superadminTotp(1)).expect(200);
+      // El paso actual es MENOR que el ultimo usado (+1): no avanza.
+      expect((await download(exportId, world.superadminTotp(0))).status).toBe(403);
+    });
+
+    it("maximo 3 descargas por pedido: la cuarta es 409 aunque el codigo sea valido; cada una deja auditoria y aviso", async () => {
+      const exportId = await readyExport();
+      for (let n = 1; n <= 3; n += 1) {
+        if (n > 1) nextTotpStep();
+        await download(exportId).expect(200);
+        expect(await countOf(exportId)).toBe(n);
+      }
+      nextTotpStep();
+      const fourth = await download(exportId);
+      expect(fourth.status).toBe(409);
+      expect(await countOf(exportId)).toBe(3);
+      const downloads = await audits("export.downloaded");
+      expect(downloads.map((row) => row.after)).toEqual([
+        { tenantId: world.seed.a.id, downloadNumber: 1 },
+        { tenantId: world.seed.a.id, downloadNumber: 2 },
+        { tenantId: world.seed.a.id, downloadNumber: 3 },
+      ]);
+      const alerts = await q<{ tenantId: string; payload: Record<string, unknown> }>(
+        `SELECT "tenantId","payload" FROM "OutboxJob"
+          WHERE "type" = 'admin_alert' AND "payload"->>'event' = 'export.downloaded'`,
+      );
+      expect(alerts).toHaveLength(3);
+      for (const alert of alerts) {
+        expect(alert.tenantId).toBe(world.seed.a.id);
+        expect(alert.payload).toEqual({ exportId, event: "export.downloaded" });
+      }
+    });
+
+    it("dos descargas simultaneas con la ultima descarga disponible: solo una cuenta", async () => {
+      const exportId = await readyExport();
+      await q(`UPDATE "DataExport" SET "downloadCount" = 2 WHERE "id" = $1`, [exportId]);
+      // Dos codigos validos distintos (pasos contiguos) para no chocar con la regla de un solo uso.
+      const [first, second] = await Promise.all([
+        download(exportId, world.superadminTotp(0)),
+        download(exportId, world.superadminTotp(1)),
+      ]);
+      expect([first.status, second.status].sort()).toEqual([200, 409]);
+      expect(await countOf(exportId)).toBe(3);
+    });
+
+    it("un fallo despues del 2FA (almacen caido) no cuenta la descarga ni consume el codigo", async () => {
+      const exportId = await readyExport();
+      world.exportStorage.unavailable = true;
+      expect((await download(exportId)).status).toBe(503);
+      world.exportStorage.unavailable = false;
+      expect(await countOf(exportId)).toBe(0);
+      await download(exportId).expect(200);
+    });
+
+    it("los intentos de 2FA estan limitados por superadmin: pasados los permitidos, 429 aunque el codigo sea valido", async () => {
+      const exportId = await readyExport();
+      const wrong = world.superadminTotp() === "000000" ? "000001" : "000000";
+      const statuses: number[] = [];
+      for (let i = 0; i < 7; i += 1) statuses.push((await download(exportId, wrong)).status);
+      expect(statuses.slice(0, 5)).toEqual([403, 403, 403, 403, 403]);
+      expect(statuses.slice(5)).toEqual([429, 429]);
+      expect((await download(exportId)).status).toBe(429);
+      expect(await countOf(exportId)).toBe(0);
+    });
+
+    it("la descarga de un owner o un admin del tenant no existe (solo el superadmin con 2FA)", async () => {
+      const exportId = await readyExport();
+      for (const role of ["owner", "admin"] as const) {
+        const res = await downloadOf(
+          world.seed.a.id,
+          exportId,
+          world.superadminTotp(),
+          world.panelToken("a", role),
+        );
+        expect([401, 403], role).toContain(res.status);
+      }
+      expect(await countOf(exportId)).toBe(0);
+    });
+
+    it("un pedido activo por tenant: la segunda solicitud es 409 (B no se ve afectado); al fallar, agotar las descargas o vencer se pide otro", async () => {
+      const first = await requestA();
+      expect((await post(world.seed.a.id)).status).toBe(409);
+      expect((await post(world.seed.b.id)).status).toBe(202);
+      // En proceso sigue activo.
+      await q(`UPDATE "DataExport" SET "status" = 'processing' WHERE "id" = $1`, [first]);
+      expect((await post(world.seed.a.id)).status).toBe(409);
+      // Fallido: se puede pedir otro.
+      await q(`UPDATE "DataExport" SET "status" = 'failed' WHERE "id" = $1`, [first]);
+      const second = await requestA();
+      await runWorker(3, [world.seed.a.id]);
+      expect((await post(world.seed.a.id)).status).toBe(409);
+      // Agotadas las 3 descargas: se puede pedir otro.
+      await q(`UPDATE "DataExport" SET "downloadCount" = 3 WHERE "id" = $1`, [second]);
+      const third = await requestA();
+      await runWorker(3, [world.seed.a.id]);
+      // Vencido (`expired`): se puede pedir otro.
+      await q(`UPDATE "DataExport" SET "status" = 'expired' WHERE "id" = $1`, [third]);
+      expect((await post(world.seed.a.id)).status).toBe(202);
+    });
+
+    it("dos solicitudes simultaneas del mismo tenant: una crea el pedido y la otra es 409 (indice unico parcial)", async () => {
+      const [one, two] = await Promise.all([post(world.seed.a.id), post(world.seed.a.id)]);
+      expect([one.status, two.status].sort()).toEqual([202, 409]);
+      expect(
+        await q(`SELECT 1 FROM "DataExport" WHERE "tenantId" = $1 AND "status" = 'requested'`, [
+          world.seed.a.id,
+        ]),
+      ).toHaveLength(1);
+      expect(await q(`SELECT 1 FROM "OutboxJob" WHERE "type" = 'export'`)).toHaveLength(1);
+    });
+
+    it("cada solicitud y cada descarga avisan a SmartProp (admin_alert del tenant, solo ids) y el email llega sin datos personales", async () => {
+      const exportId = await requestA();
+      const alerts = await q<{ tenantId: string; payload: Record<string, unknown> }>(
+        `SELECT "tenantId","payload" FROM "OutboxJob"
+          WHERE "type" = 'admin_alert' AND "payload"->>'event' = 'export.requested'`,
+      );
+      expect(alerts).toEqual([
+        { tenantId: world.seed.a.id, payload: { exportId, event: "export.requested" } },
+      ]);
+      await runWorker(3, [world.seed.a.id]);
+      await download(exportId).expect(200);
+      await runWorker(3, [world.seed.a.id]);
+      const alertMails = sender.sent.filter((mail) =>
+        mail.to.includes("alertas@smartprop.example.com"),
+      );
+      expect(alertMails.map((mail) => mail.subject).sort()).toEqual([
+        "[SmartProp] Se descargó una exportación de datos",
+        "[SmartProp] Se solicitó una exportación de datos",
+      ]);
+      for (const mail of alertMails) {
+        expect(mail.text).toContain(exportId);
+        for (const secret of [
+          world.seed.a.contactName,
+          world.seed.a.contactEmail,
+          world.seed.a.ownerEmail,
+          world.seed.a.leadMessage,
+        ]) {
+          expect(mail.text).not.toContain(secret);
+        }
+      }
+    });
+
+    it("el aviso export_ready al tenant no promete un enlace ni un envio que nadie hace", async () => {
+      await readyExport();
+      const mails = sender.sent.filter((mail) =>
+        mail.subject.includes("exportación de datos de SmartProp"),
+      );
+      expect(mails.length).toBeGreaterThan(0);
+      for (const mail of mails) {
+        expect(mail.text).not.toMatch(/te hará llegar|enlace seguro|15 minutos|https?:/);
+        expect(mail.text).toContain("7 días");
+      }
+    });
+  });
+
+  describe("D25 · borrado de archivos de pedidos fallidos o colgados", () => {
+    const keyOf = (exportId: string): string =>
+      `smartprop/${world.seed.a.id}/exports/${exportId}.zip`;
+    const stateOf = async (exportId: string) =>
+      (
+        await q<{ status: string; fileDeletedAt: Date | null }>(
+          `SELECT "status","fileDeletedAt" FROM "DataExport" WHERE "id" = $1`,
+          [exportId],
+        )
+      )[0]!;
+    const lifecycle = () =>
+      runBillingLifecycle(
+        { sequelize: world.sequelize, storage: world.exportStorage },
+        world.clock,
+        { tenantIds: [world.seed.a.id] },
+      );
+
+    it("el ultimo intento fallido borra el archivo de la clave deterministica y deja constancia", async () => {
+      const exportId = await requestA();
+      // Falla DESPUES de subir: el almacen conserva el archivo pero el pedido no llega a `ready`.
+      class UploadsThenFails extends FakeExportStorage {
+        override async put(input: Parameters<FakeExportStorage["put"]>[0]): Promise<void> {
+          await super.put(input);
+          throw new Error("cae despues de subir");
+        }
+      }
+      const flaky = new UploadsThenFails();
+      await runWorker(1, [world.seed.a.id], flaky);
+      expect((await stateOf(exportId)).status).toBe("failed");
+      expect(flaky.files.has(keyOf(exportId))).toBe(false);
+      expect(
+        flaky.calls.filter((call) => call.method === "delete").map((call) => call.key),
+      ).toEqual([keyOf(exportId)]);
+      expect((await stateOf(exportId)).fileDeletedAt).not.toBeNull();
+    });
+
+    it("si el borrado falla en ese intento, el cron lo reintenta hasta confirmarlo", async () => {
+      const exportId = await requestA();
+      world.exportStorage.unavailable = true;
+      await runWorker(1, [world.seed.a.id]);
+      expect(await stateOf(exportId)).toMatchObject({ status: "failed", fileDeletedAt: null });
+      // Un archivo huerfano en la clave del pedido fallido (una subida a medias).
+      world.exportStorage.unavailable = false;
+      await world.exportStorage.put({
+        key: keyOf(exportId),
+        body: Buffer.from("x"),
+        contentType: "application/zip",
+      });
+      expect((await lifecycle()).exportsCleaned).toBe(1);
+      expect(world.exportStorage.files.has(keyOf(exportId))).toBe(false);
+      expect((await stateOf(exportId)).fileDeletedAt).not.toBeNull();
+      // Idempotente: otra corrida no vuelve a borrar nada.
+      expect((await lifecycle()).exportsCleaned).toBe(0);
+    });
+
+    it("un pedido colgado (requested o processing hace mas de 24 h) pasa a failed y se borra su archivo; uno reciente no se toca", async () => {
+      const hung = await requestA();
+      await q(
+        `UPDATE "DataExport" SET "status" = 'processing', "requestedAt" = $2 WHERE "id" = $1`,
+        [hung, "2026-11-10T11:00:00Z"],
+      );
+      await world.exportStorage.put({
+        key: keyOf(hung),
+        body: Buffer.from("x"),
+        contentType: "application/zip",
+      });
+      await lifecycle();
+      expect(await stateOf(hung)).toMatchObject({ status: "failed" });
+      expect((await stateOf(hung)).fileDeletedAt).not.toBeNull();
+      expect(world.exportStorage.files.has(keyOf(hung))).toBe(false);
+      // Uno reciente (hace 1 hora) sigue en curso.
+      const fresh = await requestA();
+      await q(`UPDATE "DataExport" SET "requestedAt" = $2 WHERE "id" = $1`, [
+        fresh,
+        "2026-11-11T11:00:00Z",
+      ]);
+      await lifecycle();
+      expect(await stateOf(fresh)).toMatchObject({ status: "requested", fileDeletedAt: null });
+    });
+  });
+
+  describe("D25 · la base: el superadmin solo puede CONTAR una descarga (migracion 030)", () => {
+    const asSuperadmin = (auditTenantId?: string) => ({
+      role: "superadmin" as const,
+      userId: world.seed.superadminId,
+      ...(auditTenantId ? { auditTenantId } : {}),
+    });
+    const bump = `UPDATE "DataExport" SET "downloadCount" = "downloadCount" + 1 WHERE "id" = $1`;
+
+    it("con el tenant auditado suma exactamente 1 a `downloadCount` de un pedido listo", async () => {
+      await q(`UPDATE "DataExport" SET "downloadCount" = 1 WHERE "id" = $1`, [
+        world.seed.a.exportId,
+      ]);
+      await inContext(world.appClient, asSuperadmin(world.seed.a.id), async (c) => {
+        expect((await c.query(bump, [world.seed.a.exportId])).rowCount).toBe(1);
+      });
+      expect(
+        (
+          await q<{ downloadCount: number }>(
+            `SELECT "downloadCount" FROM "DataExport" WHERE "id" = $1`,
+            [world.seed.a.exportId],
+          )
+        )[0]!.downloadCount,
+      ).toBe(2);
+    });
+
+    it("cualquier otro cambio (estado, fechas, tenant, +2) o un pedido no listo lo rechaza el disparador", async () => {
+      await q(`UPDATE "DataExport" SET "downloadCount" = 0 WHERE "id" = $1`, [
+        world.seed.a.exportId,
+      ]);
+      for (const assignment of [
+        `"status" = 'expired'`,
+        `"expiresAt" = now() + interval '30 days'`,
+        `"downloadCount" = 2`,
+        `"downloadCount" = "downloadCount" + 1, "fileDeletedAt" = now()`,
+        `"downloadCount" = "downloadCount" + 1, "datasets" = ARRAY['leads']`,
+      ]) {
+        await inContext(world.appClient, asSuperadmin(world.seed.a.id), (c) =>
+          expectSqlState(
+            c.query(`UPDATE "DataExport" SET ${assignment} WHERE "id" = $1`, [
+              world.seed.a.exportId,
+            ]),
+            "42501",
+          ),
+        );
+      }
+      await q(`UPDATE "DataExport" SET "status" = 'failed' WHERE "id" = $1`, [
+        world.seed.a.exportId,
+      ]);
+      await inContext(world.appClient, asSuperadmin(world.seed.a.id), (c) =>
+        expectSqlState(c.query(bump, [world.seed.a.exportId]), "42501"),
+      );
+    });
+
+    it("sin el tenant auditado, o con otro tenant, no actualiza ninguna fila (RLS)", async () => {
+      await q(`UPDATE "DataExport" SET "downloadCount" = 0 WHERE "id" = $1`, [
+        world.seed.a.exportId,
+      ]);
+      for (const as of [asSuperadmin(), asSuperadmin(world.seed.b.id)]) {
+        await inContext(world.appClient, as, async (c) => {
+          expect((await c.query(bump, [world.seed.a.exportId])).rowCount).toBe(0);
+        });
+      }
+    });
+
+    it("el indice unico impide dos pedidos activos del mismo tenant aunque se salten la API; el contador va de 0 a 3", async () => {
+      await q(`INSERT INTO "DataExport" ("tenantId","datasets") VALUES ($1, ARRAY['leads'])`, [
+        world.seed.a.id,
+      ]);
+      await expect(
+        world.migrator.query(
+          `INSERT INTO "DataExport" ("tenantId","datasets") VALUES ($1, ARRAY['leads'])`,
+          [world.seed.a.id],
+        ),
+      ).rejects.toMatchObject({ code: "23505" });
+      // Otro tenant si.
+      await q(`INSERT INTO "DataExport" ("tenantId","datasets") VALUES ($1, ARRAY['leads'])`, [
+        world.seed.b.id,
+      ]);
+      await expect(
+        world.migrator.query(`UPDATE "DataExport" SET "downloadCount" = 4 WHERE "id" = $1`, [
+          world.seed.a.exportId,
+        ]),
       ).rejects.toMatchObject({ code: "23514" });
     });
   });

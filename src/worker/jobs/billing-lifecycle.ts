@@ -21,6 +21,8 @@ export interface BillingLifecycleSummary {
   steps: number;
   /** Archivos de exportacion vencidos que se borraron. */
   exportsExpired: number;
+  /** Archivos de pedidos fallidos o colgados que se borraron (D25). */
+  exportsCleaned: number;
   /** Tenants cuya pasada fallo (se registra y se sigue con el resto; se reintenta en la proxima corrida). */
   tenantErrors: number;
 }
@@ -45,6 +47,7 @@ export async function runBillingLifecycle(
     tenants: 0,
     steps: 0,
     exportsExpired: 0,
+    exportsCleaned: 0,
     tenantErrors: 0,
   };
   const service = createLifecycleService({ sequelize, clock });
@@ -68,6 +71,7 @@ export async function runBillingLifecycle(
     try {
       if (tenant.status !== "purged") summary.steps += (await service.runForTenant(tenant)).steps;
       summary.exportsExpired += await service.expireExports(tenant.id, storage);
+      summary.exportsCleaned += await service.cleanupFailedExports(tenant.id, storage);
     } catch (error) {
       summary.tenantErrors += 1;
       logger?.error(

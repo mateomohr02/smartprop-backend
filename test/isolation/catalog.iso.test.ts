@@ -310,6 +310,7 @@ describe("catalogo · politicas de superadmin y system (D20)", () => {
         entry.superadminRead ||
         entry.nullInsert ||
         entry.superadminAuditInsert ||
+        entry.superadminAuditUpdate ||
         entry.superadminSelf
       ) {
         allowed.add(table);

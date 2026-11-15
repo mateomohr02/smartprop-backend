@@ -7,8 +7,8 @@ import { tenantMarkers } from "../engine/routes-engine.js";
  * EXPORTACION A PEDIDO (M8-04, D24): SEC-01/SEC-11 con las rutas REALES del backoffice. El superadmin solicita la exportacion
  * de UN tenant, consulta el estado y pide la URL firmada; nunca recibe datos del tenant por la API (solo metadatos y la URL).
  *  - `POST /admin/tenants/:id/export`: crea el pedido y su job SOLO para el tenant de la ruta (A); B no cambia.
- *  - `GET .../exports/:exportId` y `.../download`: el pedido de B por la ruta de A (y al reves) responde 404 identico al de
- *    un id inexistente (caso propio).
+ *  - `GET .../exports/:exportId` y `POST .../download` (D25: lleva el codigo 2FA del superadmin): el pedido de B por la ruta de
+ *    A (y al reves) responde 404 identico al de un id inexistente (caso propio; el 404 se resuelve ANTES de mirar el codigo).
  */
 const forbidB = (world: Parameters<NonNullable<AdminCase["forbidMarkers"]>>[0]): string[] =>
   tenantMarkers(world, "b");
@@ -20,10 +20,25 @@ const crossTenantCase: CustomCase = {
     const out: string[] = [];
     const key = `${route.method.toUpperCase()} ${route.path}`;
     const token = world.superadminToken();
-    const get = (path: string) =>
-      request(world.app).get(path).set("Authorization", `Bearer ${token}`);
+    const isDownload = route.path.endsWith("/download");
+    const get = (path: string) => {
+      const call = isDownload ? request(world.app).post(path) : request(world.app).get(path);
+      const withAuth = call.set("Authorization", `Bearer ${token}`);
+      return isDownload ? withAuth.send({ code: world.superadminTotp() }) : withAuth;
+    };
     const base = (tenantId: string, exportId: string) =>
       route.path.replace(":id", tenantId).replace(":exportId", exportId);
+    if (isDownload) {
+      // El pedido sembrado de A ya tiene las 3 descargas (no bloquea la solicitud de otro): se deja descargable y sin otros
+      // pedidos activos de A (el indice unico parcial admite uno solo).
+      await world.migrator.query(`DELETE FROM "DataExport" WHERE "tenantId" = $1 AND "id" <> $2`, [
+        world.seed.a.id,
+        world.seed.a.exportId,
+      ]);
+      await world.migrator.query(`UPDATE "DataExport" SET "downloadCount" = 0 WHERE "id" = $1`, [
+        world.seed.a.exportId,
+      ]);
+    }
     const beforeB = await snapshotTenant(world.migrator, world.seed.b.id);
 
     const own = await get(base(world.seed.a.id, world.seed.a.exportId));
@@ -61,6 +76,11 @@ const crossTenantCase: CustomCase = {
       out.push(`${key}: un tenant inexistente respondio ${unknownTenant.status}`);
     const changed = diffSnapshots(beforeB, await snapshotTenant(world.migrator, world.seed.b.id));
     if (changed.length > 0) out.push(`${key}: el tenant B CAMBIO: ${changed.join(", ")}`);
+    if (isDownload) {
+      await world.migrator.query(`UPDATE "DataExport" SET "downloadCount" = 3 WHERE "id" = $1`, [
+        world.seed.a.exportId,
+      ]);
+    }
     return out;
   },
 };
@@ -76,5 +96,5 @@ export const EXPORT_CASES: Record<string, RouteCase> = {
     mayChange: ["DataExport", "OutboxJob"],
   } satisfies AdminCase,
   "GET /api/v1/admin/tenants/:id/exports/:exportId": crossTenantCase,
-  "GET /api/v1/admin/tenants/:id/exports/:exportId/download": crossTenantCase,
+  "POST /api/v1/admin/tenants/:id/exports/:exportId/download": crossTenantCase,
 };
