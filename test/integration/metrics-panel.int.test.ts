@@ -858,7 +858,7 @@ describe("panel de metricas (M6-03)", () => {
   });
 
   describe("GET /metrics/rejections", () => {
-    it("devuelve los descartes por dia UTC y motivo del tenant; los motivos del formulario de leads no se exponen (aun no estan en shared)", async () => {
+    it("devuelve los descartes por dia UTC y motivo del tenant, incluidos los motivos del formulario de leads", async () => {
       const day = "2026-11-11";
       await w.q(
         `INSERT INTO "MetricRejection" ("tenantId","day","reason","layer","count") VALUES
@@ -871,6 +871,7 @@ describe("panel de metricas (M6-03)", () => {
       expect(dto.rows).toEqual([
         { day, reason: "bot_user_agent", count: 7 },
         { day, reason: "duplicate", count: 2 },
+        { day, reason: "lead_honeypot", count: 4 },
       ]);
     });
 
