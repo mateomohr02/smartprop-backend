@@ -24,6 +24,7 @@ describe("loadWorkerEnv", () => {
       WORKER_CATALOG_REASSIGN_INTERVAL_MS: 300_000,
       WORKER_MEDIA_SWEEP_INTERVAL_MS: 86_400_000,
       WORKER_COMMERCIAL_RETENTION_INTERVAL_MS: 3_600_000,
+      WORKER_PREVIEW_SESSIONS_INTERVAL_MS: 86_400_000,
       MEDIA_ORPHAN_GRACE_HOURS: 24,
       WORKER_METRICS_HORIZON_CHECK_INTERVAL_MS: 86_400_000,
       WORKER_METRICS_SUMMARY_INTERVAL_MS: 900_000,
@@ -31,6 +32,9 @@ describe("loadWorkerEnv", () => {
       ADMIN_ALERT_EMAIL: [],
       LEAD_CONFIRMATION_PER_TENANT_PER_HOUR: 60,
       LEAD_CONFIRMATION_PER_RECIPIENT_PER_DAY: 3,
+      WORKER_BILLING_RECONCILE_INTERVAL_MS: 86_400_000,
+      BILLING_RECONCILE_LOOKBACK_DAYS: 40,
+      WORKER_BILLING_LIFECYCLE_INTERVAL_MS: 900_000,
     });
   });
 
@@ -64,6 +68,10 @@ describe("loadWorkerEnv · emails (M5-03)", () => {
     RESEND_API_KEY: "re_test",
     EMAIL_FALLBACK_FROM_ADDRESS: "avisos@smartprop.example.com",
     ADMIN_ALERT_EMAIL: "alertas@smartprop.example.com, otro@smartprop.example.com",
+    MP_ACCESS_TOKEN: ["TEST", "token", "de", "prueba", "falso"].join("-"),
+    CLOUDINARY_CLOUD_NAME: "nube-de-prueba",
+    CLOUDINARY_API_KEY: "1".repeat(15),
+    CLOUDINARY_API_SECRET: ["cs", "k".repeat(24)].join("-"),
   };
 
   it("separa ADMIN_ALERT_EMAIL en direcciones y valida cada una", () => {
@@ -124,5 +132,68 @@ describe("loadWorkerEnv · emails (M5-03)", () => {
       EnvError,
     );
     expect(() => loadWorkerEnv({ ...base, EMAIL_TIMEOUT_MS: "60000" })).toThrow(/EMAIL_TIMEOUT_MS/);
+  });
+});
+
+describe("loadWorkerEnv · Mercado Pago (M8-03)", () => {
+  const prod = {
+    ...base,
+    NODE_ENV: "production",
+    RESEND_API_KEY: "re_test",
+    EMAIL_FALLBACK_FROM_ADDRESS: "avisos@smartprop.example.com",
+    ADMIN_ALERT_EMAIL: "alertas@smartprop.example.com",
+    MP_ACCESS_TOKEN: ["TEST", "token", "de", "prueba", "falso"].join("-"),
+    CLOUDINARY_CLOUD_NAME: "nube-de-prueba",
+    CLOUDINARY_API_KEY: "1".repeat(15),
+    CLOUDINARY_API_SECRET: ["cs", "k".repeat(24)].join("-"),
+  };
+
+  it("fuera de produccion no exige nada (la conciliacion usa el cliente falso) y se configura el intervalo", () => {
+    const env = loadWorkerEnv(base);
+    expect(env.MP_ACCESS_TOKEN).toBeUndefined();
+    expect(env.WORKER_BILLING_RECONCILE_INTERVAL_MS).toBe(86_400_000);
+    expect(
+      loadWorkerEnv({ ...base, WORKER_BILLING_RECONCILE_INTERVAL_MS: "60000" })
+        .WORKER_BILLING_RECONCILE_INTERVAL_MS,
+    ).toBe(60_000);
+    expect(() => loadWorkerEnv({ ...base, BILLING_RECONCILE_LOOKBACK_DAYS: "0" })).toThrow(
+      EnvError,
+    );
+  });
+
+  it("en produccion exige el token, no admite el cliente falso y solo apunta a https://api.mercadopago.com", () => {
+    expect(() => loadWorkerEnv(prod)).not.toThrow();
+    const { MP_ACCESS_TOKEN: _removed, ...withoutToken } = prod;
+    expect(() => loadWorkerEnv(withoutToken)).toThrow(/MP_ACCESS_TOKEN/);
+    expect(() => loadWorkerEnv({ ...prod, MERCADOPAGO: "fake" })).toThrow(/MERCADOPAGO/);
+    for (const url of [
+      "http://api.mercadopago.com",
+      "https://evil.example.com",
+      "https://api.mercadopago.com:8443",
+      "https://api.mercadopago.com.evil.example.com",
+    ]) {
+      expect(() => loadWorkerEnv({ ...prod, MP_API_BASE_URL: url }), url).toThrow(
+        /MP_API_BASE_URL/,
+      );
+    }
+    expect(() =>
+      loadWorkerEnv({ ...prod, MP_API_BASE_URL: "https://api.mercadopago.com" }),
+    ).not.toThrow();
+    // Fuera de produccion si puede apuntar al servidor de fakes.
+    expect(() =>
+      loadWorkerEnv({ ...base, MP_ACCESS_TOKEN: "t", MP_API_BASE_URL: "http://localhost:4010/mp" }),
+    ).not.toThrow();
+  });
+
+  it("en produccion exige la cuenta de Cloudinary (almacen de las exportaciones, M8-04)", () => {
+    const {
+      CLOUDINARY_CLOUD_NAME: _a,
+      CLOUDINARY_API_KEY: _b,
+      CLOUDINARY_API_SECRET: _c,
+      ...none
+    } = prod;
+    expect(() => loadWorkerEnv(none)).toThrow(/CLOUDINARY_API_SECRET/);
+    expect(() => loadWorkerEnv(prod)).not.toThrow();
+    expect(loadWorkerEnv(prod).WORKER_BILLING_LIFECYCLE_INTERVAL_MS).toBe(900_000);
   });
 });

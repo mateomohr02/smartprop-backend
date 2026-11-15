@@ -29,6 +29,15 @@ export function runWithContext<T>(context: TenancyContext, fn: () => T): T {
   return storage.run(context, fn);
 }
 
+/**
+ * Ejecuta `fn` FUERA del contexto actual (otra cadena asincrona sin contexto), para abrir una transaccion INDEPENDIENTE
+ * (otra conexion) que se confirme aunque la del request haga rollback: p. ej. dejar la auditoria de un rechazo de 2FA en el
+ * backoffice, donde un 4xx revierte la transaccion del request. Solo para eso: los contextos siguen sin anidarse.
+ */
+export function runOutsideContext<T>(fn: () => T): T {
+  return storage.exit(fn);
+}
+
 /** Contexto actual o `undefined` si el codigo corre fuera de una transaccion de tenant/sistema. */
 export function getContext(): TenancyContext | undefined {
   return storage.getStore();

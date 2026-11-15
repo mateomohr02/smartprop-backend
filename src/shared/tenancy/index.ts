@@ -2,6 +2,7 @@ export {
   getContext,
   requireContext,
   requireTenantId,
+  runOutsideContext,
   runWithContext,
   TenancyError,
   type ContextKind,
@@ -10,6 +11,8 @@ export {
 export {
   isUuid,
   openContext,
+  withAuditTenant,
+  withProviderLookupContext,
   withSuperadminContext,
   withSystemContext,
   withTenantContext,

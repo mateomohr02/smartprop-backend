@@ -1,4 +1,4 @@
-import type { TenantStatus } from "@smartprop/shared";
+import type { BlockReason, TenantStatus } from "@smartprop/shared";
 import type { EmailDomainStatus } from "../../integrations/email/domain-status.js";
 import {
   type CreationOptional,
@@ -17,6 +17,8 @@ export class TenantModel extends Model<
   declare slug: string;
   declare timezone: string;
   declare status: CreationOptional<TenantStatus>;
+  /** Por que el panel esta bloqueado (M9-02): `admin_action` si lo decidio el superadmin. */
+  declare statusReason: CreationOptional<BlockReason | null>;
   declare domain: string | null;
   declare siteUrl: string | null;
   declare legalName: string | null;
@@ -41,6 +43,7 @@ export class TenantModel extends Model<
         slug: { type: DataTypes.TEXT, allowNull: false },
         timezone: { type: DataTypes.TEXT, allowNull: false },
         status: { type: DataTypes.TEXT, allowNull: false, defaultValue: "provisioning" },
+        statusReason: { type: DataTypes.TEXT, allowNull: true },
         domain: { type: DataTypes.TEXT, allowNull: true },
         siteUrl: { type: DataTypes.TEXT, allowNull: true },
         legalName: { type: DataTypes.TEXT, allowNull: true },

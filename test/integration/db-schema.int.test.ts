@@ -38,7 +38,9 @@ const EXPECTED_TABLES = [
   "Contact",
   "Country",
   "DailySalt",
+  "DataExport",
   "Department",
+  "Deployment",
   "ErrorLog",
   "Invitation",
   "Lead",
@@ -53,8 +55,12 @@ const EXPECTED_TABLES = [
   "MetricSummary",
   "MetricSummaryDay",
   "Neighborhood",
+  "OnboardingChecklistItem",
+  "OnboardingRun",
   "OutboxJob",
   "PasswordResetToken",
+  "Payment",
+  "Plan",
   "Post",
   "PostListing",
   "PostTranslation",
@@ -68,8 +74,13 @@ const EXPECTED_TABLES = [
   "RoomType",
   "SearchEvent",
   "SearchSummary",
+  "SitePreviewSession",
+  "SitePreviewUse",
+  "Subscription",
   "Tenant",
+  "TenantFeature",
   "TenantSite",
+  "TenantSiteVersion",
   "User",
   "Visit",
 ];
@@ -82,6 +93,8 @@ const EXPECTED_TENANT_ID_TABLES: Record<string, "NOT NULL" | "NULLABLE"> = {
   AuditLog: "NULLABLE",
   Consent: "NOT NULL",
   Contact: "NOT NULL",
+  DataExport: "NOT NULL",
+  Deployment: "NOT NULL",
   ErrorLog: "NULLABLE",
   Invitation: "NOT NULL",
   Lead: "NOT NULL",
@@ -93,8 +106,11 @@ const EXPECTED_TENANT_ID_TABLES: Record<string, "NOT NULL" | "NULLABLE"> = {
   MetricRejection: "NOT NULL",
   MetricSummary: "NOT NULL",
   MetricSummaryDay: "NOT NULL",
+  OnboardingChecklistItem: "NOT NULL",
+  OnboardingRun: "NOT NULL",
   OutboxJob: "NULLABLE",
   PasswordResetToken: "NOT NULL",
+  Payment: "NOT NULL",
   Post: "NOT NULL",
   PostListing: "NOT NULL",
   PostTranslation: "NOT NULL",
@@ -105,7 +121,12 @@ const EXPECTED_TENANT_ID_TABLES: Record<string, "NOT NULL" | "NULLABLE"> = {
   RefreshToken: "NULLABLE",
   SearchEvent: "NOT NULL",
   SearchSummary: "NOT NULL",
+  SitePreviewSession: "NOT NULL",
+  SitePreviewUse: "NOT NULL",
+  Subscription: "NOT NULL",
+  TenantFeature: "NOT NULL",
   TenantSite: "NOT NULL",
+  TenantSiteVersion: "NOT NULL",
   User: "NULLABLE",
   Visit: "NOT NULL",
 };
@@ -483,7 +504,7 @@ describe("esquema base · migraciones, CHECKs y modelos (Postgres real)", () => 
     const invitation = `INSERT INTO "Invitation" ("tenantId","emailNorm","role","tokenHash","expiresAt","name")
                         VALUES ($1,$2,$3,$4, now() + interval '7 days', 'Invitado')`;
 
-    it("Invitation: acepta los roles asignables y rechaza owner/superadmin", async () => {
+    it("Invitation: acepta los roles asignables y owner (lo invita el script onboard, 035) y rechaza superadmin", async () => {
       for (const [index, role] of ASSIGNABLE_ROLES.entries()) {
         await client.query(invitation, [
           tenantA,
@@ -492,7 +513,9 @@ describe("esquema base · migraciones, CHECKs y modelos (Postgres real)", () => 
           `inv-ok-${index}`,
         ]);
       }
-      for (const role of ["owner", "superadmin"]) {
+      // `owner`: lo invita solo el script `onboard` (migracion 047); la API del panel sigue sin poder.
+      await client.query(invitation, [tenantA, "inv-owner@example.com", "owner", "inv-ok-owner"]);
+      for (const role of ["superadmin"]) {
         await expectViolation(
           invitation,
           [tenantA, "x@example.com", role, `inv-${role}`],

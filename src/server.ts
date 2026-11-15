@@ -11,6 +11,9 @@ import {
   warmUpPasswordHashing,
 } from "./shared/crypto/index.js";
 import { createMediaStorage } from "./integrations/cloudinary/index.js";
+import { createExportStorage } from "./integrations/export-storage/index.js";
+import { createMercadoPagoClient } from "./integrations/mercadopago/index.js";
+import { derivePreviewKey } from "./modules/site-editor/site-preview.token.js";
 import { createTurnstileVerifier } from "./integrations/turnstile/index.js";
 import { createRejectionRecorder } from "./modules/metrics/metrics.rejections.js";
 import { createErrorLogService } from "./shared/errorlog/index.js";
@@ -41,6 +44,11 @@ function main(): void {
   if (!secrets.turnstileSecret) {
     logger.warn(
       "Turnstile sin configurar: se usa el verificador falso en memoria (solo desarrollo)",
+    );
+  }
+  if (!secrets.mercadoPago.credentials) {
+    logger.warn(
+      "Mercado Pago sin configurar: se usa el cliente falso en memoria (solo desarrollo); los cobros no salen a ningun lado",
     );
   }
   if (!secrets.cloudinary) {
@@ -147,8 +155,10 @@ function main(): void {
           heavyIpPerMinute: env.PUBLIC_HEAVY_RATE_LIMIT_IP_PER_MINUTE,
           heavyTenantPerMinute: env.PUBLIC_HEAVY_RATE_LIMIT_TENANT_PER_MINUTE,
         },
-        // TODO(M8): sin `Subscription`/`TenantFeature` el sitio se sirve sin features (falla cerrado).
+        // M8-02: sin `features` inyectadas, el sitio lee `Subscription.featuresSnapshot` + `TenantFeature` (falla cerrado).
       },
+      // Vista previa del sitio (M9-02): secreto PROPIO (SITE_PREVIEW_SECRET), del que se deriva la clave con HKDF.
+      sitePreview: { key: derivePreviewKey(secrets.sitePreviewSecret) },
       metrics: {
         rejections: rejectionRecorder,
         // Conexion aparte (la del rate limit): la sal se escribe fuera de la transaccion del request.
@@ -179,6 +189,16 @@ function main(): void {
           writePerTenantPerMinute: env.LEADS_WRITE_RATE_LIMIT_TENANT_PER_MINUTE,
           writePerUserPerMinute: env.LEADS_WRITE_RATE_LIMIT_USER_PER_MINUTE,
         },
+      },
+      // Exportacion a pedido (M8-04): archivos privados en la cuenta de Cloudinary (falso en memoria sin credenciales).
+      exports: { storage: createExportStorage(secrets.cloudinary) },
+      billing: {
+        // Sin credenciales solo con NODE_ENV=test o MERCADOPAGO=fake y base local (`requireSecurityEnv`): cliente falso.
+        provider: createMercadoPagoClient(secrets.mercadoPago.credentials),
+        webhookSecrets: secrets.mercadoPago.webhookSecrets,
+        ...(secrets.mercadoPago.backUrl
+          ? { config: { backUrl: secrets.mercadoPago.backUrl } }
+          : {}),
       },
       invitationTtlDays: env.INVITATION_TTL_DAYS,
       siteSignatureToleranceSeconds: env.SITE_SIGNATURE_TOLERANCE_SECONDS,

@@ -15,7 +15,7 @@ import { type Migration } from "../sql.js";
 const IN_BACKOFFICE_OR_SYSTEM = `${ROLE_EXPR} IN ('system', 'superadmin')`;
 
 export const migration: Migration = {
-  name: "042-commercial-inquiry-rls",
+  name: "050-commercial-inquiry-rls",
   async up(run) {
     await run(`
       ALTER TABLE "CommercialInquiry" ENABLE ROW LEVEL SECURITY;

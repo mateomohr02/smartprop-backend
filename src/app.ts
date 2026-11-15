@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import cors from "cors";
 import express, { type Express, type RequestHandler } from "express";
 import helmet from "helmet";
@@ -7,6 +8,13 @@ import type { Sequelize } from "sequelize";
 import type { Env } from "./config/env.js";
 import { registerAuthRoutes, type AuthModuleDeps } from "./modules/auth/auth.routes.js";
 import { observeClientIp, type AuthObservability } from "./modules/auth/observability.js";
+import { registerAdminRoutes } from "./modules/admin/admin.routes.js";
+import type { AdminConfig } from "./modules/admin/admin.config.js";
+import {
+  createSqlAdminBillingSource,
+  type AdminBillingSource,
+} from "./db/repositories/admin-billing.repository.js";
+import { registerSiteEditorRoutes } from "./modules/site-editor/site-editor.routes.js";
 import { registerCatalogAdminRoutes } from "./modules/catalog/catalog-admin.routes.js";
 import type { CatalogReferenceRegistry } from "./modules/catalog/catalog-references.js";
 import type { CatalogConfig } from "./modules/catalog/catalog.config.js";
@@ -28,9 +36,16 @@ import { registerLeadRoutes } from "./modules/leads/leads.routes.js";
 import type { InventoryConfig } from "./modules/listing/listing.config.js";
 import { registerListingRoutes } from "./modules/listing/listing.routes.js";
 import { registerPropertyRoutes } from "./modules/property/property.routes.js";
-import type {
-  PublicSiteConfig,
-  SiteFeatureSource,
+import type { ExportStorage } from "./integrations/export-storage/index.js";
+import type { MercadoPagoClient } from "./integrations/mercadopago/index.js";
+import { registerExportRoutes } from "./modules/export/export.routes.js";
+import type { BillingConfig } from "./modules/billing/billing.config.js";
+import { createBillingFeatureWiring } from "./modules/billing/billing.features.js";
+import { registerBillingRoutes } from "./modules/billing/billing.routes.js";
+import {
+  denyAllSiteFeatures,
+  type PublicSiteConfig,
+  type SiteFeatureSource,
 } from "./modules/public-site/public-site.config.js";
 import { registerPublicSiteRoutes } from "./modules/public-site/public-site.routes.js";
 import type { MetricsConfig } from "./modules/metrics/metrics.config.js";
@@ -89,11 +104,12 @@ export interface SecurityDeps {
   inventory?: Partial<InventoryConfig>;
   /**
    * Rutas publicas de lectura del sitio (M4-02): secreto de desplazamiento de la ubicacion aproximada
-   * (obligatorio), features del tenant (por defecto cerrado hasta M8) y limites. Sin esto las rutas
+   * (obligatorio), features del tenant (por defecto las reales de `Subscription` + `TenantFeature`, M8-02) y limites. Sin esto las rutas
    * `/public/site|listings|locations|sitemap` no se registran (arneses que no las prueban); `server.ts` siempre lo pasa.
    */
   publicSite?: {
     locationKey: Buffer | string;
+    /** SOLO PRUEBAS: por defecto, las features reales del tenant (M8-02). */
     features?: SiteFeatureSource;
     config?: Partial<PublicSiteConfig>;
   };
@@ -119,6 +135,16 @@ export interface SecurityDeps {
    */
   leads?: { turnstile: TurnstileVerifier; config?: Partial<LeadsConfig> };
   /**
+   * Facturacion (M8-03): rutas `/billing/*` del panel y el webhook de Mercado Pago. `provider` es Mercado Pago (real o
+   * falso) y `webhookSecrets` los secretos de la firma `x-signature`. Sin esto las rutas no se registran (arneses que
+   * no las prueban); `server.ts` siempre lo pasa.
+   */
+  billing?: {
+    provider: MercadoPagoClient;
+    webhookSecrets: readonly string[];
+    config?: Partial<BillingConfig>;
+  };
+  /**
    * Contacto comercial de SmartProp (M10-02): `POST /public/commercial-inquiries` y el backoffice. `turnstile` es el verificador de
    * Cloudflare (real o falso). Exige `smartpropServerSecrets` (el sitio comercial firma la IP del visitante con esa clave); sin
    * eso o sin esto las rutas no se registran (arneses que no las prueban); `server.ts` siempre lo pasa.
@@ -126,6 +152,19 @@ export interface SecurityDeps {
   commercial?: { turnstile: TurnstileVerifier; config?: Partial<CommercialConfig> };
   /** Ajustes del modulo `blog` (M7-02: limites de escritura y de firma de imagenes). Opcional: hay valores por defecto. */
   blog?: Partial<BlogConfig>;
+  /**
+   * Exportacion de datos a pedido (M8-04): rutas `/admin/tenants/:id/export*` del backoffice. `storage` es el almacen privado
+   * de los archivos (Cloudinary real o falso). Sin esto las rutas no se registran (arneses que no las prueban);
+   * `server.ts` siempre lo pasa.
+   */
+  exports?: { storage: ExportStorage };
+  /**
+   * Backoffice de inmobiliarias y editor del sitio (M9-02): `/admin/tenants/**` y `POST /public/site/preview`. `billing`
+   * es el puerto a planes y features (por defecto, el adaptador SQL sobre las tablas de M8); `sitePreview.key` firma el token
+   * de la vista previa (de SITE_PREVIEW_SECRET; obligatoria salvo `NODE_ENV=test`, que usa una aleatoria).
+   */
+  admin?: { billing?: AdminBillingSource; config?: Partial<AdminConfig> };
+  sitePreview?: { key: Buffer };
   /** Vida de las invitaciones (dias). */
   invitationTtlDays?: number;
   /**
@@ -135,7 +174,10 @@ export interface SecurityDeps {
   smartpropServerSecrets?: readonly string[];
   /** Tolerancia de reloj de la firma del sitio (segundos). */
   siteSignatureToleranceSeconds?: number;
-  /** Planes por tenant. Por defecto cerrado (ver `denyAllFeatureGate`, TODO M8). */
+  /**
+   * SOLO PRUEBAS / arnes: reemplaza la compuerta real de features (`Subscription` + `TenantFeature`, M8-02). En produccion
+   * no se pasa. Sin `security`, `denyAllFeatureGate` (todo cerrado).
+   */
   featureGate?: FeatureGate;
   /** SOLO PRUEBAS: reemplaza la busqueda de la clave del sitio. `createApp` lo rechaza en produccion. */
   siteKeyLookup?: Parameters<typeof validateSiteSignature>[0]["lookups"];
@@ -165,6 +207,12 @@ export interface AppDeps {
   registerRoutes?: (app: Express) => void;
 }
 
+/** Fuentes de features de la API: la compuerta de `requireFeature` y la del sitio publico. */
+export interface BillingFeatureSources {
+  gate: FeatureGate;
+  site: SiteFeatureSource;
+}
+
 /**
  * Punto unico donde cada modulo registra sus rutas. Cada hito agrega aca una linea
  * (`registerXRoutes(registry, ...)`); la suite de aislamiento (M1-09) enumera este mismo registro.
@@ -180,6 +228,10 @@ export function registerModuleRoutes(
     corsOrigins: readonly string[];
     nodeEnv: string;
     logger: Logger;
+    /** Features por tenant (M8-02): `Subscription` + `TenantFeature` reales, salvo que se inyecte otra fuente (pruebas). */
+    features: BillingFeatureSources;
+    /** Registro nativo de errores (alertas de facturacion sin datos personales). */
+    errorLog?: ErrorRecorder | undefined;
   },
 ): { observability: AuthObservability } | undefined {
   registerHealthRoutes(registry, createHealthService({ checks: deps.healthChecks ?? [] }));
@@ -218,6 +270,21 @@ export function registerModuleRoutes(
     ...(security.catalog ? { config: security.catalog } : {}),
     ...(security.catalogReferences ? { references: security.catalogReferences } : {}),
   });
+  const adminBilling = security.admin?.billing ?? createSqlAdminBillingSource(security.sequelize);
+  registerAdminRoutes(registry, {
+    sequelize: security.sequelize,
+    clock: deps.clock,
+    billing: adminBilling,
+    config: security.admin?.config,
+  });
+  registerSiteEditorRoutes(registry, {
+    sequelize: security.sequelize,
+    clock: deps.clock,
+    previewKey: resolvePreviewKey(security, deps.nodeEnv),
+    billing: adminBilling,
+    features: security.publicSite?.features,
+    config: security.admin?.config,
+  });
   if (security.media) {
     registerMediaRoutes(registry, {
       sequelize: security.sequelize,
@@ -240,14 +307,14 @@ export function registerModuleRoutes(
     registerPublicSiteRoutes(registry, {
       sequelize: security.sequelize,
       locationKey: security.publicSite.locationKey,
-      features: security.publicSite.features,
+      features: security.publicSite.features ?? deps.features.site,
       config: security.publicSite.config,
     });
     // Blog publico (M7-02): lista y detalle de notas, con la misma cadena firmada que el resto de `/public/*`.
     registerPublicPostRoutes(registry, {
       sequelize: security.sequelize,
       locationKey: security.publicSite.locationKey,
-      features: security.publicSite.features,
+      features: security.publicSite.features ?? deps.features.site,
       config: security.publicSite.config,
     });
   }
@@ -276,7 +343,7 @@ export function registerModuleRoutes(
       sequelize: security.sequelize,
       clock: deps.clock,
       limiter: rateLimiter,
-      featureGate: security.featureGate ?? denyAllFeatureGate,
+      featureGate: deps.features.gate,
       config: security.metrics.config,
     });
     // Metricas por nota (M7-02, P6).
@@ -297,6 +364,32 @@ export function registerModuleRoutes(
         }),
       ),
       config: security.metrics.config,
+    });
+  }
+  if (security.exports) {
+    registerExportRoutes(registry, {
+      sequelize: security.sequelize,
+      clock: deps.clock,
+      storage: security.exports.storage,
+      cipher: security.cipher,
+      limiter: rateLimiter,
+      reauth: {
+        maxAttempts: auth.config.twoFactorMaxAttempts,
+        windowMs: auth.config.twoFactorWindowMs,
+        totpWindow: auth.config.totpWindow,
+      },
+    });
+  }
+  if (security.billing) {
+    registerBillingRoutes(registry, {
+      sequelize: security.sequelize,
+      clock: deps.clock,
+      limiter: rateLimiter,
+      provider: security.billing.provider,
+      webhookSecrets: security.billing.webhookSecrets,
+      config: security.billing.config,
+      errorLog: deps.errorLog,
+      logger: deps.logger,
     });
   }
   if (security.leads) {
@@ -320,6 +413,16 @@ export function registerModuleRoutes(
     });
   }
   return { observability: auth.observability };
+}
+
+/**
+ * Clave de la vista previa: la de `security.sitePreview` (SITE_PREVIEW_SECRET). Sin ella solo `NODE_ENV=test` arma una
+ * efimera; en cualquier otro entorno no se arranca (no hay fallback derivado de otro secreto).
+ */
+function resolvePreviewKey(security: SecurityDeps, nodeEnv: string): Buffer {
+  if (security.sitePreview) return security.sitePreview.key;
+  if (nodeEnv === "test") return randomBytes(32);
+  throw new Error("SITE_PREVIEW_SECRET es obligatoria: falta `security.sitePreview`");
 }
 
 /** Cuenta (sin datos personales) las cabeceras de IP firmada presentes pero invalidas, si hay modulo de auth. */
@@ -365,6 +468,13 @@ export function createApp({
       "createApp: siteKeyLookup y registerRoutes son solo de pruebas y no se admiten en produccion",
     );
   }
+  // M8-02: las fuentes de features inyectadas (compuerta y sitio) reemplazan a `Subscription` + `TenantFeature`: una permisiva
+  // en produccion regalaria funcionalidades de pago. No hay uso legitimo: se rechaza al arrancar.
+  if (env.NODE_ENV === "production" && (security?.featureGate || security?.publicSite?.features)) {
+    throw new Error(
+      "createApp: featureGate y publicSite.features son solo de pruebas y no se admiten en produccion",
+    );
+  }
   const app = express();
   app.disable("x-powered-by");
   // Numero EXACTO de saltos de proxy (nunca `true`): de ahi sale `req.ip`, la clave del rate limit.
@@ -391,6 +501,13 @@ export function createApp({
   // Se conserva el cuerpo crudo: la firma HMAC del sitio cubre el hash de esos bytes.
   app.use(express.json({ limit: "100kb", verify: captureRawBody }));
 
+  // M8-02: sin una fuente inyectada, las features salen de la base (`Subscription.featuresSnapshot` + `TenantFeature`).
+  // Sin `security` (solo rutas internas) no hay base: se cierra todo.
+  const real = security ? createBillingFeatureWiring() : undefined;
+  const features: BillingFeatureSources = {
+    gate: security?.featureGate ?? real?.gate ?? denyAllFeatureGate,
+    site: real?.site ?? denyAllSiteFeatures,
+  };
   const moduleRoutes = registerModuleRoutes(registry, {
     healthChecks,
     security,
@@ -399,11 +516,13 @@ export function createApp({
     corsOrigins: env.CORS_ORIGINS,
     nodeEnv: env.NODE_ENV,
     logger,
+    features,
+    errorLog,
   });
   extraRoutes?.(registry);
   registry.mount(app, {
     rateLimiter,
-    featureGate: security?.featureGate ?? denyAllFeatureGate,
+    featureGate: features.gate,
     ...(security?.smartpropServerSecrets?.length
       ? {
           clientIp: observeIfAvailable(
