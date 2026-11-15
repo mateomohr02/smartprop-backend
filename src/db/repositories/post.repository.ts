@@ -1,0 +1,139 @@
+import type { ListingLocale, PostStatus } from "@smartprop/shared";
+import { QueryTypes, type Sequelize } from "sequelize";
+import { requireContext, requireTenantId } from "../../shared/tenancy/index.js";
+
+/**
+ * Acceso SQL de las notas del blog en el PANEL: el listado (con busqueda por titulo) y la asignacion de slugs. SQL crudo
+ * permitido solo aca. Todo corre en la transaccion del contexto (RLS filtra por tenant) y ademas lleva `tenantId = $1`
+ * explicito, con el del contexto (nunca el del request). Nada del usuario se interpola: el texto y los filtros viajan
+ * como parametros; lo unico que se compone son fragmentos fijos.
+ */
+
+export const POST_SORT_COLUMNS = {
+  createdAt: 'p."createdAt"',
+  updatedAt: 'p."updatedAt"',
+  publishedAt: 'p."publishedAt"',
+} as const;
+
+export interface PostSearchPlan {
+  q?: string | undefined;
+  status?: PostStatus | undefined;
+  locale?: ListingLocale | undefined;
+  sort: keyof typeof POST_SORT_COLUMNS;
+  order: "asc" | "desc";
+  limit: number;
+  offset: number;
+}
+
+export interface PostSearchRow {
+  id: string;
+  status: PostStatus;
+  coverCloudinaryId: string | null;
+  authorId: string | null;
+  /** Titulo del idioma principal (o el primero que exista). */
+  title: string | null;
+  publishedAt: Date | null;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+/** Arma el WHERE y los parametros del listado (pura, probable sin base). `$1` es siempre el tenant. */
+export function buildPostFilter(
+  tenantId: string,
+  plan: Pick<PostSearchPlan, "q" | "status" | "locale">,
+): { where: string; bind: unknown[] } {
+  const bind: unknown[] = [tenantId];
+  const param = (value: unknown, cast: string): string => {
+    bind.push(value);
+    return `$${String(bind.length)}::${cast}`;
+  };
+  const conditions = [`p."tenantId" = $1::uuid`];
+  if (plan.status) conditions.push(`p."status" = ${param(plan.status, "text")}`);
+  if (plan.locale) {
+    conditions.push(`EXISTS (
+      SELECT 1 FROM "PostTranslation" t
+      WHERE t."postId" = p."id" AND t."tenantId" = p."tenantId" AND t."locale" = ${param(plan.locale, "text")}
+    )`);
+  }
+  if (plan.q) {
+    const term = `catalog_norm(${param(plan.q, "text")})`;
+    conditions.push(`EXISTS (
+      SELECT 1 FROM "PostTranslation" t
+      WHERE t."postId" = p."id" AND t."tenantId" = p."tenantId"
+        AND strpos(catalog_norm(t."title"), ${term}) > 0
+    )`);
+  }
+  return { where: conditions.join(" AND "), bind };
+}
+
+export function createPostRepository(sequelize: Sequelize) {
+  const query = <T extends object>(sql: string, bind: unknown[]): Promise<T[]> =>
+    sequelize.query<T>(sql, {
+      bind,
+      type: QueryTypes.SELECT,
+      transaction: requireContext().transaction,
+    });
+
+  return {
+    /** Una pagina del listado del panel y el total con los mismos filtros. */
+    async search(plan: PostSearchPlan): Promise<{ rows: PostSearchRow[]; total: number }> {
+      const { where, bind } = buildPostFilter(requireTenantId(), plan);
+      const column = POST_SORT_COLUMNS[plan.sort];
+      const direction = plan.order === "asc" ? "ASC" : "DESC";
+      const total = await query<{ total: string }>(
+        `SELECT count(*)::text AS total FROM "Post" p WHERE ${where}`,
+        bind,
+      );
+      const rows = await query<PostSearchRow>(
+        `SELECT p."id", p."status", p."coverCloudinaryId", p."authorId", p."publishedAt", p."createdAt", p."updatedAt",
+                (SELECT t."title" FROM "PostTranslation" t
+                  WHERE t."postId" = p."id" AND t."tenantId" = p."tenantId"
+                  ORDER BY (t."locale" = 'es') DESC, t."locale" LIMIT 1) AS "title"
+         FROM "Post" p
+         WHERE ${where}
+         ORDER BY ${column} ${direction} NULLS LAST, p."id"
+         LIMIT ${String(Math.trunc(plan.limit))} OFFSET ${String(Math.trunc(plan.offset))}`,
+        bind,
+      );
+      return { rows, total: Number(total[0]?.total ?? 0) };
+    },
+
+    /**
+     * Fija `Post.updatedAt` con la hora del reloj inyectado. Sequelize trata `updatedAt` como solo lectura (la pisa con la hora
+     * del proceso), asi que esta es la unica via para que el `lastModified` del sitemap salga del `Clock`.
+     */
+    async touchPost(postId: string, at: Date): Promise<void> {
+      await query(
+        `UPDATE "Post" SET "updatedAt" = $3::timestamptz WHERE "tenantId" = $1::uuid AND "id" = $2::uuid`,
+        [requireTenantId(), postId, at],
+      );
+    },
+
+    /**
+     * Serializa la asignacion de slugs de un idioma dentro del tenant: dos altas simultaneas con el mismo titulo no
+     * calculan el mismo slug. Es un lock de transaccion (se libera con el commit o el rollback).
+     */
+    async lockSlugSpace(locale: ListingLocale): Promise<void> {
+      await query(`SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))`, [
+        `post-slug:${requireTenantId()}:${locale}`,
+      ]);
+    },
+
+    /** De los candidatos, los slugs que el tenant ya usa en ese idioma (sin contar la nota `excludePostId`). */
+    async findTakenSlugs(
+      locale: ListingLocale,
+      candidates: readonly string[],
+      excludePostId?: string,
+    ): Promise<Set<string>> {
+      const rows = await query<{ slug: string }>(
+        `SELECT "slug" FROM "PostTranslation"
+         WHERE "tenantId" = $1::uuid AND "locale" = $2::text AND "slug" = ANY($3::text[])
+           AND ($4::uuid IS NULL OR "postId" <> $4::uuid)`,
+        [requireTenantId(), locale, [...candidates], excludePostId ?? null],
+      );
+      return new Set(rows.map((row) => row.slug));
+    },
+  };
+}
+
+export type PostRepository = ReturnType<typeof createPostRepository>;
