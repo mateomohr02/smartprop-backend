@@ -1,6 +1,15 @@
 import { createHash } from "node:crypto";
+import {
+  PLAN_FEATURES,
+  PLAN_NAMES,
+  PLAN_SELLABLE_AT_LAUNCH,
+  PLAN_SLUGS,
+  buildFeaturesSnapshot,
+  paymentApplyIdempotencyKey,
+} from "@smartprop/shared";
 import type { Client } from "pg";
 import { defaultSiteConfig } from "../src/db/seeds/data/default-site-config.js";
+import { TEST_PLAN_PRICES } from "../src/db/seeds/seed-plans.js";
 
 export interface SeededTenant {
   id: string;
@@ -48,6 +57,100 @@ export interface SeededTenant {
   leadActivityId: string;
   leadMessage: string;
   visitId: string;
+  /**
+   * Plan y cobro sembrados (M8-02): A en Premium (ES+PT), B en Base (ES), como los tenants de los E2E. Una suscripcion
+   * activa con su snapshot, un pago aprobado y un add-on. Los ids del proveedor son UNICOS por tenant (marcadores de fuga).
+   */
+  planSlug: "premium" | "base";
+  subscriptionId: string;
+  providerSubscriptionId: string;
+  paymentId: string;
+  providerPaymentId: string;
+  tenantFeatureKey: string;
+}
+
+/** Ids de los planes sembrados por slug. */
+export type SeededPlans = Record<"base" | "premium" | "pro" | "full", string>;
+
+/**
+ * Catalogo de planes de D5 (idempotente: otras siembras pueden haberlo creado). Precios de PRUEBA (`TEST_PLAN_PRICES`);
+ * si el plan ya existe conserva el suyo. Los planes no se vacian entre pruebas: son un catalogo global.
+ */
+async function seedPlanCatalog(client: Client): Promise<SeededPlans> {
+  const ids: Partial<SeededPlans> = {};
+  for (const slug of PLAN_SLUGS) {
+    ids[slug] = await id(
+      client,
+      `INSERT INTO "Plan" ("slug","name","features","priceAmount","isSellable")
+       VALUES ($1,$2,$3::jsonb,$4,$5)
+       ON CONFLICT ("slug") DO UPDATE SET "name" = EXCLUDED."name" RETURNING "id"`,
+      [
+        slug,
+        PLAN_NAMES[slug],
+        JSON.stringify([...PLAN_FEATURES[slug]]),
+        TEST_PLAN_PRICES[slug],
+        PLAN_SELLABLE_AT_LAUNCH[slug],
+      ],
+    );
+  }
+  return ids as SeededPlans;
+}
+
+/** Suscripcion activa, un pago aprobado y un add-on de un tenant (M8-02). */
+async function seedBilling(
+  client: Client,
+  key: "a" | "b",
+  tenantId: string,
+  plans: SeededPlans,
+): Promise<
+  Pick<
+    SeededTenant,
+    | "planSlug"
+    | "subscriptionId"
+    | "providerSubscriptionId"
+    | "paymentId"
+    | "providerPaymentId"
+    | "tenantFeatureKey"
+  >
+> {
+  const planSlug = key === "a" ? "premium" : "base";
+  const providerSubscriptionId = `mp-sub-${key}-semilla`;
+  const providerPaymentId = `mp-pay-${key}-semilla`;
+  const price = TEST_PLAN_PRICES[planSlug];
+  const snapshot = buildFeaturesSnapshot(planSlug, PLAN_FEATURES[planSlug]);
+  const subscriptionId = await id(
+    client,
+    `INSERT INTO "Subscription" ("tenantId","planId","status","featuresSnapshot","priceSnapshot","currentPeriodEnd",
+       "providerSubscriptionId")
+     VALUES ($1,$2,'active',$3::jsonb,$4,(now() AT TIME ZONE 'UTC')::date + 20,$5) RETURNING "id"`,
+    [tenantId, plans[planSlug], JSON.stringify(snapshot), price, providerSubscriptionId],
+  );
+  const paymentId = await id(
+    client,
+    `INSERT INTO "Payment" ("tenantId","subscriptionId","providerPaymentId","status","amount","appliedKey","paidAt")
+     VALUES ($1,$2,$3,'approved',$4,$5,now()) RETURNING "id"`,
+    [
+      tenantId,
+      subscriptionId,
+      providerPaymentId,
+      price,
+      paymentApplyIdempotencyKey(providerPaymentId, "approved"),
+    ],
+  );
+  // Add-on sembrado: una clave reservada (sin verificacion en el MVP-A) distinta por tenant.
+  const tenantFeatureKey = key === "a" ? "custom.priority" : "market.report";
+  await client.query(
+    `INSERT INTO "TenantFeature" ("tenantId","featureKey","enabled","source") VALUES ($1,$2,true,$3)`,
+    [tenantId, tenantFeatureKey, key === "a" ? "custom" : "addon"],
+  );
+  return {
+    planSlug,
+    subscriptionId,
+    providerSubscriptionId,
+    paymentId,
+    providerPaymentId,
+    tenantFeatureKey,
+  };
 }
 
 /** CRM de un tenant (M5-02): contacto con consentimiento, lead asignado al agente sobre la publicacion sembrada, consulta y visita. */
@@ -123,6 +226,8 @@ export interface SeedResult {
   a: SeededTenant;
   b: SeededTenant;
   catalog: SeededCatalog;
+  /** Ids del catalogo de planes (M8-02). */
+  plans: SeededPlans;
   superadminId: string;
   superadminEmail: string;
   superadminRefreshHash: string;
@@ -221,6 +326,7 @@ async function seedTenant(
   client: Client,
   key: "a" | "b",
   catalog: SeededCatalog,
+  plans: SeededPlans,
 ): Promise<SeededTenant> {
   const slug = `inmo-${key}`;
   const siteKey = `enc:site-key-${key}`;
@@ -297,10 +403,12 @@ async function seedTenant(
   const inventory = await seedInventory(client, tenantId, agentId, catalog);
   const metrics = await seedMetrics(client, tenantId, key);
   const crm = await seedCrm(client, key, tenantId, agentId, inventory.listingId);
+  const billing = await seedBilling(client, key, tenantId, plans);
   return {
     ...inventory,
     ...metrics,
     ...crm,
+    ...billing,
     id: tenantId,
     slug,
     ownerId,
@@ -383,8 +491,9 @@ async function seedMetrics(
  */
 export async function seedTwoTenants(migrator: Client): Promise<SeedResult> {
   const catalog = await seedCatalog(migrator);
-  const a = await seedTenant(migrator, "a", catalog);
-  const b = await seedTenant(migrator, "b", catalog);
+  const plans = await seedPlanCatalog(migrator);
+  const a = await seedTenant(migrator, "a", catalog, plans);
+  const b = await seedTenant(migrator, "b", catalog, plans);
 
   const superadminEmail = "root@example.com";
   const superadminId = await id(
@@ -411,5 +520,5 @@ export async function seedTwoTenants(migrator: Client): Promise<SeedResult> {
   await migrator.query(
     `INSERT INTO "OutboxJob" ("type","idempotencyKey") VALUES ('admin_alert','seed:null')`,
   );
-  return { a, b, catalog, superadminId, superadminEmail, superadminRefreshHash };
+  return { a, b, catalog, plans, superadminId, superadminEmail, superadminRefreshHash };
 }

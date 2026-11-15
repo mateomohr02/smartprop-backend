@@ -23,6 +23,8 @@ import { MetricSummaryModel } from "./metric-summary.model.js";
 import { NeighborhoodModel } from "./neighborhood.model.js";
 import { OutboxJobModel } from "./outbox-job.model.js";
 import { PasswordResetTokenModel } from "./password-reset-token.model.js";
+import { PaymentModel } from "./payment.model.js";
+import { PlanModel } from "./plan.model.js";
 import { PropertyAmenityModel } from "./property-amenity.model.js";
 import { PropertyMediaModel } from "./property-media.model.js";
 import { PropertyModel } from "./property.model.js";
@@ -33,6 +35,8 @@ import { RefreshTokenModel } from "./refresh-token.model.js";
 import { RoomTypeModel } from "./room-type.model.js";
 import { SearchEventModel } from "./search-event.model.js";
 import { SearchSummaryModel } from "./search-summary.model.js";
+import { SubscriptionModel } from "./subscription.model.js";
+import { TenantFeatureModel } from "./tenant-feature.model.js";
 import { TenantModel } from "./tenant.model.js";
 import { TenantSiteModel } from "./tenant-site.model.js";
 import { UserModel } from "./user.model.js";
@@ -62,6 +66,8 @@ export {
   NeighborhoodModel,
   OutboxJobModel,
   PasswordResetTokenModel,
+  PaymentModel,
+  PlanModel,
   PropertyAmenityModel,
   PropertyMediaModel,
   PropertyModel,
@@ -72,6 +78,8 @@ export {
   RoomTypeModel,
   SearchEventModel,
   SearchSummaryModel,
+  SubscriptionModel,
+  TenantFeatureModel,
   TenantModel,
   TenantSiteModel,
   UserModel,
@@ -114,6 +122,11 @@ export function initModels(sequelize: Sequelize) {
     MetricSummaryModel,
     SearchSummaryModel,
     MetricSummaryDayModel,
+    // Planes, suscripcion, features y pagos (M8-02): de tenant con guard y RLS; `Plan` es catalogo global sin RLS.
+    PlanModel,
+    SubscriptionModel,
+    TenantFeatureModel,
+    PaymentModel,
     // Sal diaria del visitante (global, sin RLS): ver tenant-models.ts.
     DailySaltModel,
     // Catalogos globales (D9): sin tenantId, con RLS propia (ver tenant-models.ts y la migracion 013).

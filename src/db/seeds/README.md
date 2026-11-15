@@ -63,3 +63,7 @@ Quitar una provincia del snapshot **no** la borra de la base (puede tener inmueb
 ## Integración detrás de una interfaz
 
 `src/integrations/geo` define `GeoSource` (provincias/estados, departamentos/microrregiones, localidades/municipios en un formato neutro) con `GeorefSource`, `IbgeSource` y `FakeGeoSource` (en memoria). Las implementaciones reales se prueban contra el servidor de fakes de `infra/fakes` (rutas `/georef/api/*` y `/ibge/api/v1/localidades/*`), con reintento acotado ante 5xx, 429 y timeouts. El seed no las usa en runtime; quedan para ampliar el snapshot desde código si hiciera falta.
+
+## Planes (M8-02, D5 y D24)
+
+`pnpm --filter @smartprop/api run db:seed:plans` (rol `migrator`, `MIGRATOR_DATABASE_URL`) carga los 4 planes (`base`, `premium`, `pro`, `full`) con las features de D5 (`PLAN_FEATURES` de `packages/shared`) y marca como vendibles solo Base y Premium. **Los precios sembrados son de PRUEBA, claramente falsos** (múltiplos de 1111: `TEST_PLAN_PRICES`): los reales los carga el alumno en la tabla `Plan` antes de activar clientes (D14 sigue abierto). El seed es idempotente y **nunca pisa un precio ya cargado**; si D5 cambia las features de un plan las actualiza, pero los `featuresSnapshot` de las suscripciones existentes no cambian (solo un cambio de plan los regraba).

@@ -79,6 +79,23 @@ export const MODEL_REGISTRY = {
   MetricSummary: { scope: "tenant-column", appPrivileges: ["SELECT", "INSERT", "UPDATE"] },
   SearchSummary: { scope: "tenant-column", appPrivileges: ["SELECT", "INSERT", "UPDATE"] },
   MetricSummaryDay: { scope: "tenant-column", appPrivileges: ["SELECT", "INSERT", "UPDATE"] },
+  // Planes y suscripciones (M8-02, migraciones 026 y 027). `Subscription`, `TenantFeature` y `Payment` son de tenant; el
+  // superadmin las LEE (D20: el backoffice). `system` lee `Subscription` solo por id del proveedor (politica de la 027, D24).
+  // La escritura de `TenantFeature` es del superadmin (M9); `Payment` y `Subscription` no se borran.
+  Subscription: {
+    scope: "tenant-column",
+    superadminRead: true,
+    appPrivileges: ["SELECT", "INSERT", "UPDATE"],
+  },
+  TenantFeature: { scope: "tenant-column", superadminRead: true, appPrivileges: ["SELECT"] },
+  Payment: {
+    scope: "tenant-column",
+    superadminRead: true,
+    appPrivileges: ["SELECT", "INSERT", "UPDATE"],
+  },
+  // Catalogo de planes (M8-02, migracion 026): global SIN RLS, solo lectura para `app`. Excepcion justificada del catalogo
+  // de aislamiento (ver catalog.iso.test): sin tenantId ni datos personales; precios y features del catalogo comercial.
+  Plan: { scope: "global", appPrivileges: ["SELECT"] },
   // Sal diaria del hash del visitante (M6-02, migracion 021): global SIN RLS ni tenantId, solo la sal aleatoria
   // de cada dia (sin datos personales). Excepcion justificada del catalogo de aislamiento (ver catalog.iso.test).
   DailySalt: { scope: "global", appPrivileges: ["SELECT", "INSERT", "DELETE"] },

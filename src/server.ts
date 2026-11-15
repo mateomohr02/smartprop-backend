@@ -147,7 +147,7 @@ function main(): void {
           heavyIpPerMinute: env.PUBLIC_HEAVY_RATE_LIMIT_IP_PER_MINUTE,
           heavyTenantPerMinute: env.PUBLIC_HEAVY_RATE_LIMIT_TENANT_PER_MINUTE,
         },
-        // TODO(M8): sin `Subscription`/`TenantFeature` el sitio se sirve sin features (falla cerrado).
+        // M8-02: sin `features` inyectadas, el sitio lee `Subscription.featuresSnapshot` + `TenantFeature` (falla cerrado).
       },
       metrics: {
         rejections: rejectionRecorder,

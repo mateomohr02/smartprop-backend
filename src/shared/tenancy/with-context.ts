@@ -1,3 +1,4 @@
+import { PROVIDER_ID_REGEX } from "@smartprop/shared";
 import { QueryTypes, type Sequelize, type Transaction } from "sequelize";
 import {
   getContext,
@@ -38,16 +39,19 @@ async function applyContext(
   sequelize: Sequelize,
   transaction: Transaction,
   context: Omit<TenancyContext, "transaction">,
+  providerSubscriptionId: string | null,
 ): Promise<void> {
   await sequelize.query(
     `SELECT set_config('app.tenant_id', $1, true), set_config('app.role', $2, true),
-            set_config('app.user_id', $3, true), set_config('app.audit_tenant_id', $4, true)`,
+            set_config('app.user_id', $3, true), set_config('app.audit_tenant_id', $4, true),
+            set_config('app.provider_subscription_id', $5, true)`,
     {
       bind: [
         context.tenantId ?? "",
         ROLE_BY_KIND[context.kind],
         context.userId ?? "",
         context.auditTenantId ?? "",
+        providerSubscriptionId ?? "",
       ],
       type: QueryTypes.SELECT,
       transaction,
@@ -67,6 +71,11 @@ export interface ContextSpec {
   tenantId?: string;
   userId?: string;
   auditTenantId?: string;
+  /**
+   * Solo `system` (D24): id de la suscripcion en el proveedor de cobro. Habilita la lectura puntual de ESA fila de
+   * `Subscription` (politica `system_provider_lookup`) para ubicar al tenant de un webhook; nada mas.
+   */
+  providerSubscriptionId?: string;
 }
 
 /**
@@ -91,6 +100,14 @@ export async function openContext(sequelize: Sequelize, spec: ContextSpec): Prom
   if (kind !== "superadmin" && (spec.userId !== undefined || spec.auditTenantId !== undefined)) {
     throw new TenancyError("userId y auditTenantId son solo del contexto superadmin");
   }
+  if (spec.providerSubscriptionId !== undefined) {
+    if (kind !== "system") {
+      throw new TenancyError("providerSubscriptionId es solo del contexto system");
+    }
+    if (!PROVIDER_ID_REGEX.test(spec.providerSubscriptionId)) {
+      throw new TenancyError("identificador del proveedor invalido");
+    }
+  }
 
   const base = {
     kind,
@@ -100,7 +117,7 @@ export async function openContext(sequelize: Sequelize, spec: ContextSpec): Prom
   };
   const transaction = await sequelize.transaction();
   try {
-    await applyContext(sequelize, transaction, base);
+    await applyContext(sequelize, transaction, base, spec.providerSubscriptionId ?? null);
   } catch (error) {
     await transaction.rollback().catch(() => undefined);
     throw error;
@@ -143,6 +160,19 @@ export function withSystemContext<T>(
   fn: (context: TenancyContext) => Promise<T>,
 ): Promise<T> {
   return run(sequelize, { kind: "system" }, fn);
+}
+
+/**
+ * Webhook de cobro (D24, ampliacion de D20): `system` con permiso de lectura puntual sobre la `Subscription` cuyo id en el
+ * proveedor es `providerSubscriptionId`. Sirve para ubicar al tenant; apenas se conoce, el trabajo sigue en
+ * `withTenantContext`. Solo lo usa el modulo `billing`.
+ */
+export function withProviderLookupContext<T>(
+  sequelize: Sequelize,
+  providerSubscriptionId: string,
+  fn: (context: TenancyContext) => Promise<T>,
+): Promise<T> {
+  return run(sequelize, { kind: "system", providerSubscriptionId }, fn);
 }
 
 /**

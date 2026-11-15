@@ -20,9 +20,11 @@ import { registerLeadRoutes } from "./modules/leads/leads.routes.js";
 import type { InventoryConfig } from "./modules/listing/listing.config.js";
 import { registerListingRoutes } from "./modules/listing/listing.routes.js";
 import { registerPropertyRoutes } from "./modules/property/property.routes.js";
-import type {
-  PublicSiteConfig,
-  SiteFeatureSource,
+import { createBillingFeatureWiring } from "./modules/billing/billing.features.js";
+import {
+  denyAllSiteFeatures,
+  type PublicSiteConfig,
+  type SiteFeatureSource,
 } from "./modules/public-site/public-site.config.js";
 import { registerPublicSiteRoutes } from "./modules/public-site/public-site.routes.js";
 import type { MetricsConfig } from "./modules/metrics/metrics.config.js";
@@ -80,11 +82,12 @@ export interface SecurityDeps {
   inventory?: Partial<InventoryConfig>;
   /**
    * Rutas publicas de lectura del sitio (M4-02): secreto de desplazamiento de la ubicacion aproximada
-   * (obligatorio), features del tenant (por defecto cerrado hasta M8) y limites. Sin esto las rutas
+   * (obligatorio), features del tenant (por defecto las reales de `Subscription` + `TenantFeature`, M8-02) y limites. Sin esto las rutas
    * `/public/site|listings|locations|sitemap` no se registran (arneses que no las prueban); `server.ts` siempre lo pasa.
    */
   publicSite?: {
     locationKey: Buffer | string;
+    /** SOLO PRUEBAS: por defecto, las features reales del tenant (M8-02). */
     features?: SiteFeatureSource;
     config?: Partial<PublicSiteConfig>;
   };
@@ -118,7 +121,10 @@ export interface SecurityDeps {
   smartpropServerSecrets?: readonly string[];
   /** Tolerancia de reloj de la firma del sitio (segundos). */
   siteSignatureToleranceSeconds?: number;
-  /** Planes por tenant. Por defecto cerrado (ver `denyAllFeatureGate`, TODO M8). */
+  /**
+   * SOLO PRUEBAS / arnes: reemplaza la compuerta real de features (`Subscription` + `TenantFeature`, M8-02). En produccion
+   * no se pasa. Sin `security`, `denyAllFeatureGate` (todo cerrado).
+   */
   featureGate?: FeatureGate;
   /** SOLO PRUEBAS: reemplaza la busqueda de la clave del sitio. `createApp` lo rechaza en produccion. */
   siteKeyLookup?: Parameters<typeof validateSiteSignature>[0]["lookups"];
@@ -148,6 +154,12 @@ export interface AppDeps {
   registerRoutes?: (app: Express) => void;
 }
 
+/** Fuentes de features de la API: la compuerta de `requireFeature` y la del sitio publico. */
+export interface BillingFeatureSources {
+  gate: FeatureGate;
+  site: SiteFeatureSource;
+}
+
 /**
  * Punto unico donde cada modulo registra sus rutas. Cada hito agrega aca una linea
  * (`registerXRoutes(registry, ...)`); la suite de aislamiento (M1-09) enumera este mismo registro.
@@ -163,6 +175,8 @@ export function registerModuleRoutes(
     corsOrigins: readonly string[];
     nodeEnv: string;
     logger: Logger;
+    /** Features por tenant (M8-02): `Subscription` + `TenantFeature` reales, salvo que se inyecte otra fuente (pruebas). */
+    features: BillingFeatureSources;
   },
 ): { observability: AuthObservability } | undefined {
   registerHealthRoutes(registry, createHealthService({ checks: deps.healthChecks ?? [] }));
@@ -223,7 +237,7 @@ export function registerModuleRoutes(
     registerPublicSiteRoutes(registry, {
       sequelize: security.sequelize,
       locationKey: security.publicSite.locationKey,
-      features: security.publicSite.features,
+      features: security.publicSite.features ?? deps.features.site,
       config: security.publicSite.config,
     });
   }
@@ -242,7 +256,7 @@ export function registerModuleRoutes(
       sequelize: security.sequelize,
       clock: deps.clock,
       limiter: rateLimiter,
-      featureGate: security.featureGate ?? denyAllFeatureGate,
+      featureGate: deps.features.gate,
       config: security.metrics.config,
     });
     registerMetricsRoutes(registry, {
@@ -324,6 +338,13 @@ export function createApp({
   // Se conserva el cuerpo crudo: la firma HMAC del sitio cubre el hash de esos bytes.
   app.use(express.json({ limit: "100kb", verify: captureRawBody }));
 
+  // M8-02: sin una fuente inyectada, las features salen de la base (`Subscription.featuresSnapshot` + `TenantFeature`).
+  // Sin `security` (solo rutas internas) no hay base: se cierra todo.
+  const real = security ? createBillingFeatureWiring() : undefined;
+  const features: BillingFeatureSources = {
+    gate: security?.featureGate ?? real?.gate ?? denyAllFeatureGate,
+    site: real?.site ?? denyAllSiteFeatures,
+  };
   const moduleRoutes = registerModuleRoutes(registry, {
     healthChecks,
     security,
@@ -332,11 +353,12 @@ export function createApp({
     corsOrigins: env.CORS_ORIGINS,
     nodeEnv: env.NODE_ENV,
     logger,
+    features,
   });
   extraRoutes?.(registry);
   registry.mount(app, {
     rateLimiter,
-    featureGate: security?.featureGate ?? denyAllFeatureGate,
+    featureGate: features.gate,
     ...(security?.smartpropServerSecrets?.length
       ? {
           clientIp: observeIfAvailable(
