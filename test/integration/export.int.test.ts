@@ -480,11 +480,19 @@ describe("exportacion de datos a pedido (M8-04)", () => {
       await inContext(world.appClient, as(world.seed.a.id), (c) =>
         expectSqlState(c.query(insertJob(world.seed.b.id, "export")), "42501"),
       );
-      for (const type of ["email", "revalidate"]) {
-        await inContext(world.appClient, as(world.seed.a.id), (c) =>
-          expectSqlState(c.query(insertJob(world.seed.a.id, type)), "42501"),
-        );
-      }
+      await inContext(world.appClient, as(world.seed.a.id), (c) =>
+        expectSqlState(c.query(insertJob(world.seed.a.id, "email")), "42501"),
+      );
+      // M9-02 (043): `revalidate` solo del tenant auditado (publicar o revertir el sitio): sin el o de otro tenant, no.
+      await inContext(world.appClient, as(world.seed.a.id), async (c) => {
+        expect((await c.query(insertJob(world.seed.a.id, "revalidate"))).rowCount).toBe(1);
+      });
+      await inContext(world.appClient, as(), (c) =>
+        expectSqlState(c.query(insertJob(world.seed.a.id, "revalidate")), "42501"),
+      );
+      await inContext(world.appClient, as(world.seed.a.id), (c) =>
+        expectSqlState(c.query(insertJob(world.seed.b.id, "revalidate")), "42501"),
+      );
       // D25: `admin_alert` solo del tenant auditado (el aviso de cada solicitud y descarga); sin el o de otro tenant, no.
       await inContext(world.appClient, as(world.seed.a.id), async (c) => {
         expect((await c.query(insertJob(world.seed.a.id, "admin_alert"))).rowCount).toBe(1);

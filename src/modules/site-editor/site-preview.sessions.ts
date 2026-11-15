@@ -62,6 +62,7 @@ export function createPreviewSessions({
         tenantId,
         sessionHash: hashPreviewSessionId(sessionId),
         draft: draft as unknown as Record<string, unknown>,
+        createdAt: now,
         expiresAt,
       });
       return { sessionId, expiresAt };

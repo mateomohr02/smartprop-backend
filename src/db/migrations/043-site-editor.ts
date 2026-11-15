@@ -1,5 +1,10 @@
 import { SITE_VERSION_STATUSES } from "@smartprop/shared";
-import { ROLE_EXPR, tenantIsolationCondition, tenantIsolationPolicy } from "../rls.js";
+import {
+  AUDIT_TENANT_EXPR,
+  ROLE_EXPR,
+  tenantIsolationCondition,
+  tenantIsolationPolicy,
+} from "../rls.js";
 import { type Migration, sqlList } from "../sql.js";
 
 /** Estados con que se GUARDA una version (el borrador vive en `TenantSite.draftConfig`, no aca). */
@@ -20,7 +25,8 @@ const STORED_VERSION_STATUSES = SITE_VERSION_STATUSES;
  *    `TenantSite.publishedVersion`.
  * 3. `SitePreviewUse`: `jti` ya canjeados de la vista previa (un solo uso). El canje lo hace el sitio con su firma
  *    HMAC (contexto de tenant); las filas vencidas se borran en el mismo canje.
- * 4. `OutboxJob`: el superadmin puede ENCOLAR un `revalidate` de un tenant (solo ese tipo), en la misma
+ * 4. `OutboxJob`: el superadmin puede ENCOLAR un `revalidate` de UN tenant (solo ese tipo y solo con
+ *    `app.audit_tenant_id` = ese tenant, como el pedido de exportacion de la 029: `withAuditTenant`), en la misma
  *    transaccion que publica; el job lleva solo etiquetas, sin datos personales.
  *
  * Aislamiento (smartprop-aislamiento): tablas nuevas con `tenantId NOT NULL`, indices que empiezan por `tenantId`,
@@ -93,7 +99,7 @@ export const migration: Migration = {
 
     await run(`
       CREATE POLICY superadmin_revalidate_insert ON "OutboxJob" FOR INSERT
-        WITH CHECK (${ROLE_EXPR} = 'superadmin' AND "tenantId" IS NOT NULL AND "type" = 'revalidate');
+        WITH CHECK (${ROLE_EXPR} = 'superadmin' AND "tenantId" = ${AUDIT_TENANT_EXPR} AND "type" = 'revalidate');
     `);
   },
 

@@ -211,7 +211,7 @@ describe("modulo site-editor · borrador, publicacion, rollback y vista previa (
       expect((await send("patch", site(b, "/draft"), { config: current.config })).status).toBe(200);
     });
 
-    it("dos primeros guardados simultaneos de un tenant sin fila: uno crea y el otro recibe 409 (no 500)", async () => {
+    it("dos primeros guardados simultaneos de un tenant sin fila: uno crea y el otro recibe 409 o 422, nunca 500", async () => {
       const current = await draftOf(a);
       await w.q(`DELETE FROM "TenantSiteVersion" WHERE "tenantId" = $1`, [b]);
       await w.q(`DELETE FROM "TenantSite" WHERE "tenantId" = $1`, [b]);
@@ -222,7 +222,10 @@ describe("modulo site-editor · borrador, publicacion, rollback y vista previa (
           send("patch", site(b, "/draft"), { config: current.config }),
         ])
       ).map((r) => r.status);
-      expect(statuses.every((code) => code === 200 || code === 409)).toBe(true);
+      expect(
+        statuses.every((code) => [200, 409, 422].includes(code)), // 409: choco al insertar; 422: ya vio el borrador del otro
+        JSON.stringify(statuses),
+      ).toBe(true);
       expect(statuses).toContain(200);
       expect(await w.q(`SELECT 1 FROM "TenantSite" WHERE "tenantId" = $1`, [b])).toHaveLength(1);
     });
@@ -680,6 +683,7 @@ describe("modulo site-editor · borrador, publicacion, rollback y vista previa (
       expect((await w.siteGet(`${SESSION}/${ids[ids.length - 1]!}`)).status).toBe(200);
       // Todas vencen: la siguiente sesion limpia las vencidas.
       w.h.clock.advance(PREVIEW_SESSION_TTL_SECONDS * 1000 + 60_000);
+      await w.signInRoot(); // el access token (900 s) tambien vencio con el reloj falso
       const fresh = await newSession();
       const alive = await w.q<{ sessionHash: string }>(
         `SELECT "sessionHash" FROM "SitePreviewSession" WHERE "tenantId" = $1 AND "sessionHash" = ANY($2::text[])`,

@@ -2,7 +2,8 @@ import { randomUUID } from "node:crypto";
 import { OutboxJobModel } from "../../db/models/outbox-job.model.js";
 import type { Clock } from "../../shared/clock/index.js";
 import { IdempotencyKeySchema, OutboxPayloadSchema } from "../../shared/outbox/payload.js";
-import { requireContext } from "../../shared/tenancy/index.js";
+import type { Sequelize } from "sequelize";
+import { requireContext, withAuditTenant } from "../../shared/tenancy/index.js";
 
 /** Etiquetas del evento de sitio (el handler `revalidate` del worker arma los tags `tenant:<id>:*` con el tenant del job). */
 export const SITE_REVALIDATION_EVENTS = [
@@ -25,25 +26,28 @@ export type SiteRevalidationEvent = (typeof SITE_REVALIDATION_EVENTS)[number];
 export async function enqueueSiteRevalidation(
   input: { tenantId: string; event: SiteRevalidationEvent; idempotencyKey?: string },
   clock: Clock,
+  sequelize: Sequelize,
 ): Promise<void> {
-  const context = requireContext();
   const key = IdempotencyKeySchema.parse(
     input.idempotencyKey ?? `site:${input.tenantId.toLowerCase()}:${input.event}:${randomUUID()}`,
   );
   const payload = OutboxPayloadSchema.parse({ event: input.event });
-  await OutboxJobModel.bulkCreate(
-    [
-      {
-        tenantId: input.tenantId,
-        type: "revalidate",
-        payload,
-        idempotencyKey: `${input.tenantId}:${key}`,
-        status: "pending",
-        attempts: 0,
-        nextRunAt: clock.now(),
-        lastError: null,
-      },
-    ],
-    { ignoreDuplicates: true, returning: false, transaction: context.transaction },
+  const context = requireContext();
+  await withAuditTenant(sequelize, input.tenantId, () =>
+    OutboxJobModel.bulkCreate(
+      [
+        {
+          tenantId: input.tenantId,
+          type: "revalidate",
+          payload,
+          idempotencyKey: `${input.tenantId}:${key}`,
+          status: "pending",
+          attempts: 0,
+          nextRunAt: clock.now(),
+          lastError: null,
+        },
+      ],
+      { ignoreDuplicates: true, returning: false, transaction: context.transaction },
+    ),
   );
 }

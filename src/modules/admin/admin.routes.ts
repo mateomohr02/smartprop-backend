@@ -95,6 +95,7 @@ export function registerAdminRoutes(registry: RouteRegistry, deps: AdminModuleDe
   const config = resolveAdminConfig(deps.config);
   const billing = deps.billing ?? createSqlAdminBillingSource(deps.sequelize);
   const tenants = createAdminTenantService({
+    sequelize: deps.sequelize,
     tenants: createAdminTenantRepository(deps.sequelize),
     billing,
     clock: deps.clock,

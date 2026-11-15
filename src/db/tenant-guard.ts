@@ -223,7 +223,13 @@ function authorizeRow(
     // Backoffice (M9-02): filas de UN tenant en las tablas que D20 le abre al superadmin para escribir.
     if (!isNull && typeof rowTenant === "string" && UUID.test(rowTenant)) {
       if (entry.superadminWrite?.insert) return;
-      if (entry.superadminInsertTypes?.includes(String(readField(row, "type")))) return;
+      if (
+        entry.superadminInsertTypes?.includes(String(readField(row, "type"))) &&
+        context.auditTenantId !== null &&
+        rowTenant.toLowerCase() === context.auditTenantId.toLowerCase()
+      ) {
+        return;
+      }
     }
   }
   if (mode === "update" && !isNull && typeof rowTenant === "string" && UUID.test(rowTenant)) {

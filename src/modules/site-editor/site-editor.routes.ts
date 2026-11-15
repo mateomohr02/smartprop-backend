@@ -86,6 +86,7 @@ export function registerSiteEditorRoutes(
 ): void {
   const config = resolveAdminConfig(deps.config);
   const service = createSiteEditorService({
+    sequelize: deps.sequelize,
     billing: deps.billing ?? createSqlAdminBillingSource(deps.sequelize),
     clock: deps.clock,
     previewKey: deps.previewKey,

@@ -82,7 +82,7 @@ describe("worker · revalidacion del sitio al publicar (L07, M9-02)", () => {
     const saved = await request(w.app)
       .patch(`/api/v1/admin/tenants/${a}/site/draft`)
       .set(w.as(w.root))
-      .send({ config });
+      .send({ config, expectedUpdatedAt: draft.body.data.updatedAt });
     expect(saved.status).toBe(200);
     const res = await request(w.app)
       .post(`/api/v1/admin/tenants/${a}/site/publish`)
