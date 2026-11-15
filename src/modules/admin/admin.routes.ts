@@ -3,6 +3,10 @@ import {
   AdminTenantListQuerySchema,
   CreateAdminTenantSchema,
   DeploymentListQuerySchema,
+  ErrorLogActionSchema,
+  ErrorLogListQuerySchema,
+  OutboxFailedListQuerySchema,
+  RetryOutboxJobSchema,
   OnboardingChecklistItemSchema,
   RetryOnboardingRequestSchema,
   SetEmailDomainStatusSchema,
@@ -14,6 +18,10 @@ import {
   type AdminTenantListQuery,
   type CreateAdminTenant,
   type DeploymentListQuery,
+  type ErrorLogAction,
+  type ErrorLogListQuery,
+  type OutboxFailedListQuery,
+  type RetryOutboxJob,
   type OnboardingChecklistItem,
   type SetEmailDomainStatus,
   type UpdateAdminTenant,
@@ -29,6 +37,7 @@ import {
   type AdminBillingSource,
 } from "../../db/repositories/admin-billing.repository.js";
 import { createAdminDeploymentRepository } from "../../db/repositories/admin-deployment.repository.js";
+import { createAdminOpsRepository } from "../../db/repositories/admin-ops.repository.js";
 import { createAdminTenantRepository } from "../../db/repositories/admin-tenant.repository.js";
 import type { Clock } from "../../shared/clock/index.js";
 import { notFound } from "../../shared/http/errors.js";
@@ -49,6 +58,7 @@ import {
 } from "./admin.config.js";
 import { createAdminDeploymentService } from "./admin-deployment.service.js";
 import { createAdminOnboardingService } from "./admin-onboarding.service.js";
+import { createAdminOpsService } from "./admin-ops.service.js";
 import { createAdminTenantService } from "./admin-tenant.service.js";
 
 export interface AdminModuleDeps {
@@ -91,6 +101,10 @@ export function registerAdminRoutes(registry: RouteRegistry, deps: AdminModuleDe
   });
   const onboarding = createAdminOnboardingService({ clock: deps.clock });
   const deployments = createAdminDeploymentService(createAdminDeploymentRepository(deps.sequelize));
+  const ops = createAdminOpsService({
+    repository: createAdminOpsRepository(deps.sequelize),
+    clock: deps.clock,
+  });
   const idParam = requireUuidParam("id");
 
   const read: RouteRateLimit = {
@@ -333,6 +347,93 @@ export function registerAdminRoutes(registry: RouteRegistry, deps: AdminModuleDe
       middlewares: [idParam],
       handler: catchAsync(async (req, res) => {
         sendResponse(res, 200, await deployments.latestForTenant(String(req.params.id)));
+      }),
+    })
+    .defineRoute({
+      method: "get",
+      path: "/api/v1/admin/errors",
+      surface: "admin",
+      rateLimit: read,
+      middlewares: [validateQuery(ErrorLogListQuerySchema)],
+      handler: catchAsync(async (_req, res) => {
+        sendResponse(res, 200, await ops.listErrors(res.locals.query as ErrorLogListQuery));
+      }),
+    })
+    .defineRoute({
+      method: "get",
+      path: "/api/v1/admin/errors/:id",
+      surface: "admin",
+      rateLimit: read,
+      middlewares: [idParam],
+      handler: catchAsync(async (req, res) => {
+        sendResponse(res, 200, await ops.getError(String(req.params.id)));
+      }),
+    })
+    .defineRoute({
+      method: "post",
+      path: "/api/v1/admin/errors/:id/resolve",
+      surface: "admin",
+      rateLimit: write,
+      middlewares: [idParam, validateBody(ErrorLogActionSchema)],
+      handler: catchAsync(async (req, res) => {
+        sendResponse(
+          res,
+          200,
+          await ops.resolveError(
+            requireSession(res),
+            String(req.params.id),
+            req.body as ErrorLogAction,
+          ),
+          "Error resuelto.",
+        );
+      }),
+    })
+    .defineRoute({
+      method: "post",
+      path: "/api/v1/admin/errors/:id/reopen",
+      surface: "admin",
+      rateLimit: write,
+      middlewares: [idParam, validateBody(ErrorLogActionSchema)],
+      handler: catchAsync(async (req, res) => {
+        sendResponse(
+          res,
+          200,
+          await ops.reopenError(
+            requireSession(res),
+            String(req.params.id),
+            req.body as ErrorLogAction,
+          ),
+          "Error reabierto.",
+        );
+      }),
+    })
+    .defineRoute({
+      method: "get",
+      path: "/api/v1/admin/outbox",
+      surface: "admin",
+      rateLimit: read,
+      middlewares: [validateQuery(OutboxFailedListQuerySchema)],
+      handler: catchAsync(async (_req, res) => {
+        sendResponse(res, 200, await ops.listFailedJobs(res.locals.query as OutboxFailedListQuery));
+      }),
+    })
+    .defineRoute({
+      method: "post",
+      path: "/api/v1/admin/outbox/:id/retry",
+      surface: "admin",
+      rateLimit: write,
+      middlewares: [idParam, validateBody(RetryOutboxJobSchema)],
+      handler: catchAsync(async (req, res) => {
+        sendResponse(
+          res,
+          200,
+          await ops.retryJob(
+            requireSession(res),
+            String(req.params.id),
+            req.body as RetryOutboxJob,
+          ),
+          "Envio reintentado.",
+        );
       }),
     });
 }

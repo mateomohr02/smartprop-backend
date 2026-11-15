@@ -20,6 +20,9 @@
  * - `superadminWrite`: el superadmin INSERTA y/o ACTUALIZA filas de UN tenant (backoffice, M9-02: configuracion del
  *   sitio, versiones, checklist de onboarding). La fila o el `where` deben llevar el `tenantId` del tenant objetivo
  *   (el superadmin no fija `app.tenant_id`); la politica RLS correspondiente lo permite solo con `app.role`.
+ * - `superadminRowUpdate`: el superadmin ACTUALIZA UNA fila por `id` (con o sin tenant) en las tablas de operacion del
+ *   backoffice (B3: resolver un error, reintentar un envio fallido). Las columnas modificables y la transicion las
+ *   acotan un trigger y la politica RLS (migracion 034); aca solo se exige el `id` en el `where`.
  * - `superadminInsertTypes`: el superadmin INSERTA filas de un tenant solo de esos `type` (OutboxJob: `revalidate`).
  * - `superadminSelf`: el superadmin accede solo a SUS filas sin tenant (`column` = su `app.user_id`);
  *   `create` indica si puede insertarlas (RefreshToken si; User no).
@@ -34,6 +37,7 @@ export interface ModelRegistration {
   readonly superadminAuditInsert?: true;
   readonly superadminWrite?: { readonly insert?: true; readonly update?: true };
   readonly superadminInsertTypes?: readonly string[];
+  readonly superadminRowUpdate?: true;
   readonly superadminSelf?: { readonly column: "id" | "userId"; readonly create: boolean };
   readonly globalRls?: "read-all" | "neighborhood";
   /**
@@ -57,12 +61,18 @@ export const MODEL_REGISTRY = {
     superadminAuditInsert: true,
     appPrivileges: ["SELECT", "INSERT"],
   },
-  ErrorLog: { scope: "tenant-column", superadminRead: true, nullInsert: true },
+  ErrorLog: {
+    scope: "tenant-column",
+    superadminRead: true,
+    nullInsert: true,
+    superadminRowUpdate: true,
+  },
   OutboxJob: {
     scope: "tenant-column",
     superadminRead: true,
     nullInsert: true,
     superadminInsertTypes: ["revalidate"],
+    superadminRowUpdate: true,
   },
   // Inventario (M3-02, migracion 015). Sin acceso de superadmin ni de system: D20 no les da inventario.
   Property: { scope: "tenant-column" },
@@ -117,6 +127,11 @@ export const MODEL_REGISTRY = {
   MetricSummary: { scope: "tenant-column", appPrivileges: ["SELECT", "INSERT", "UPDATE"] },
   SearchSummary: { scope: "tenant-column", appPrivileges: ["SELECT", "INSERT", "UPDATE"] },
   MetricSummaryDay: { scope: "tenant-column", appPrivileges: ["SELECT", "INSERT", "UPDATE"] },
+  // Blog (M7-02, migracion 024). Sin acceso de superadmin ni de system: D20 no les da contenido del blog. Sin DELETE de
+  // notas ni traducciones (se archivan); la lista de menciones se reemplaza borrando e insertando (sin UPDATE).
+  Post: { scope: "tenant-column", appPrivileges: ["SELECT", "INSERT", "UPDATE"] },
+  PostTranslation: { scope: "tenant-column", appPrivileges: ["SELECT", "INSERT", "UPDATE"] },
+  PostListing: { scope: "tenant-column", appPrivileges: ["SELECT", "INSERT", "DELETE"] },
   // Sal diaria del hash del visitante (M6-02, migracion 021): global SIN RLS ni tenantId, solo la sal aleatoria
   // de cada dia (sin datos personales). Excepcion justificada del catalogo de aislamiento (ver catalog.iso.test).
   DailySalt: { scope: "global", appPrivileges: ["SELECT", "INSERT", "DELETE"] },

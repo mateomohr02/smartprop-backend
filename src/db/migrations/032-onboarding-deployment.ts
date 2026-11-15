@@ -2,7 +2,6 @@ import {
   CHECKLIST_ITEM_STATUSES,
   DEPLOYMENT_STATUSES,
   ONBOARDING_CHECKLIST_ITEMS,
-  ONBOARDING_RUN_STATUSES,
   RELEASE_BRANCHES,
 } from "@smartprop/shared";
 import { ROLE_EXPR, tenantIsolationCondition } from "../rls.js";
@@ -13,7 +12,8 @@ import { type Migration, sqlList } from "../sql.js";
  * que escribe solo lo que se indica); no llevan datos personales (ni el email del dueno: SEC-15).
  *
  * - `OnboardingRun`: una corrida de `onboard` por tenant (`UNIQUE (tenantId)`), con el progreso por paso en `steps`
- *   (idempotencia, FUN-12) y el resultado del smoke test de onboarding en `smoke`. LA ESCRIBE EL SCRIPT de platform
+ *   (idempotencia, FUN-12) y el resultado del smoke test de onboarding en `smoke` (columna opcional que el script puede
+ *   ignorar). SIN columna de estado: el estado de la corrida se DEDUCE de `steps` (`summarizeOnboarding`). LA ESCRIBE EL SCRIPT de platform
  *   con el rol `migrator` (no la API). El superadmin la lee y la actualiza solo para reintentar pasos fallidos.
  * - `OnboardingChecklistItem`: la checklist guiada de DNS, email y Search Console (RT-18). Un `(tenantId, item)` por
  *   fila; lo que no tiene fila esta pendiente. Solo el superadmin la escribe.
@@ -33,7 +33,6 @@ export const migration: Migration = {
       CREATE TABLE "OnboardingRun" (
         "id" uuid PRIMARY KEY DEFAULT gen_random_uuid(),
         "tenantId" uuid NOT NULL REFERENCES "Tenant" ("id"),
-        "status" text NOT NULL DEFAULT 'pending',
         "steps" jsonb NOT NULL DEFAULT '{}'::jsonb,
         "smoke" jsonb,
         "runs" integer NOT NULL DEFAULT 1,
@@ -42,7 +41,6 @@ export const migration: Migration = {
         "createdAt" timestamptz NOT NULL DEFAULT now(),
         "updatedAt" timestamptz NOT NULL DEFAULT now(),
         CONSTRAINT "OnboardingRun_tenantId_key" UNIQUE ("tenantId"),
-        CONSTRAINT "OnboardingRun_status_check" CHECK ("status" IN (${sqlList(ONBOARDING_RUN_STATUSES)})),
         CONSTRAINT "OnboardingRun_steps_check" CHECK (jsonb_typeof("steps") = 'object'),
         CONSTRAINT "OnboardingRun_smoke_check" CHECK ("smoke" IS NULL OR jsonb_typeof("smoke") = 'object'),
         CONSTRAINT "OnboardingRun_runs_check" CHECK ("runs" >= 1)
@@ -82,6 +80,8 @@ export const migration: Migration = {
         "rolledBackTo" text,
         "createdAt" timestamptz NOT NULL DEFAULT now(),
         "updatedAt" timestamptz NOT NULL DEFAULT now(),
+        -- Un despliegue por (tenant, version): el script lo escribe y lo retoma por esa clave.
+        CONSTRAINT "Deployment_tenantId_version_key" UNIQUE ("tenantId", "version"),
         CONSTRAINT "Deployment_version_check" CHECK ("version" ~ '^[0-9a-f]{7,40}$'),
         CONSTRAINT "Deployment_rolledBackTo_check" CHECK ("rolledBackTo" IS NULL OR "rolledBackTo" ~ '^[0-9a-f]{7,40}$'),
         CONSTRAINT "Deployment_branch_check" CHECK ("branch" IN (${sqlList(RELEASE_BRANCHES)})),
@@ -97,7 +97,6 @@ export const migration: Migration = {
         CONSTRAINT "Deployment_rolledBackTo_status_check" CHECK ("rolledBackTo" IS NULL OR "status" = 'rolled_back')
       );
       CREATE INDEX "Deployment_tenantId_startedAt_idx" ON "Deployment" ("tenantId", "startedAt" DESC);
-      CREATE INDEX "Deployment_tenantId_version_idx" ON "Deployment" ("tenantId", "version");
       GRANT SELECT ON "Deployment" TO app;
     `);
 

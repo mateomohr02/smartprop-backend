@@ -80,10 +80,13 @@ describe("aislamiento · SEC-02 · rutas publicas reales", () => {
     // Ingesta de metricas (M6-02).
     "POST /api/v1/public/events",
     "POST /api/v1/public/searches",
+    // Blog publico (M7-02): lista y detalle de notas.
+    "GET /api/v1/public/posts",
+    "GET /api/v1/public/posts/:locale/:slug",
     "POST /api/v1/public/site/preview",
   ].sort();
 
-  it("el registro tiene EXACTAMENTE las rutas publicas del sitio (las seis de lectura de M4-02, el formulario de M5-02 y la ingesta de metricas de M6-02) y ninguna ruta de /public/ con otra superficie", () => {
+  it("el registro tiene EXACTAMENTE las rutas publicas del sitio (las seis de lectura de M4-02, el formulario de M5-02, la ingesta de metricas de M6-02 y el blog de M7-02) y ninguna ruta de /public/ con otra superficie", () => {
     expect(publicRoutes.map(routeKey).sort()).toEqual(EXPECTED);
     const disguised = routes.filter(
       (route) => route.path.startsWith("/api/v1/public/") && route.surface !== "public",

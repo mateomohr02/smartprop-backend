@@ -2,8 +2,8 @@ import { SITE_VERSION_STATUSES } from "@smartprop/shared";
 import { ROLE_EXPR, tenantIsolationCondition, tenantIsolationPolicy } from "../rls.js";
 import { type Migration, sqlList } from "../sql.js";
 
-/** Estados con que se GUARDA una version: el borrador vive en `TenantSite.draftConfig`, no aca. */
-const STORED_VERSION_STATUSES = SITE_VERSION_STATUSES.filter((status) => status !== "draft");
+/** Estados con que se GUARDA una version (el borrador vive en `TenantSite.draftConfig`, no aca). */
+const STORED_VERSION_STATUSES = SITE_VERSION_STATUSES;
 
 /**
  * Editor del `TenantSite` (M9-02; D1.7, L07, D20).

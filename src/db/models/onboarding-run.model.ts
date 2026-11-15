@@ -1,4 +1,3 @@
-import type { OnboardingRunStatus } from "@smartprop/shared";
 import {
   type CreationOptional,
   DataTypes,
@@ -19,7 +18,6 @@ export class OnboardingRunModel extends Model<
 > {
   declare id: CreationOptional<string>;
   declare tenantId: string;
-  declare status: CreationOptional<OnboardingRunStatus>;
   declare steps: CreationOptional<Record<string, unknown>>;
   declare smoke: CreationOptional<Record<string, unknown> | null>;
   declare runs: CreationOptional<number>;
@@ -33,7 +31,6 @@ export class OnboardingRunModel extends Model<
       {
         id: { type: DataTypes.UUID, primaryKey: true, defaultValue: DataTypes.UUIDV4 },
         tenantId: { type: DataTypes.UUID, allowNull: false },
-        status: { type: DataTypes.TEXT, allowNull: false, defaultValue: "pending" },
         steps: { type: DataTypes.JSONB, allowNull: false, defaultValue: {} },
         smoke: { type: DataTypes.JSONB, allowNull: true },
         runs: { type: DataTypes.INTEGER, allowNull: false, defaultValue: 1 },

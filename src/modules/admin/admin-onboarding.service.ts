@@ -67,7 +67,6 @@ export function createAdminOnboardingService({ clock }: AdminOnboardingServiceDe
       const next = retryOnboardingSteps(steps, clock.now());
       const after = summarizeOnboarding(next);
       run.steps = next;
-      run.status = after.status;
       run.finishedAt = null;
       await run.save();
       await auditAdmin(actor, {

@@ -2,6 +2,7 @@ import {
   OnboardingStepsSchema,
   SmokeResultSchema,
   initialOnboardingSteps,
+  summarizeOnboarding,
   type DeploymentDto,
   type OnboardingChecklistItem,
   type OnboardingRunDto,
@@ -47,11 +48,12 @@ export function toDeploymentDto(row: DeploymentRow): DeploymentDto {
 }
 
 export function toOnboardingRunDto(run: OnboardingRunModel): OnboardingRunDto {
+  const steps = parseOnboardingSteps(run.steps);
   return {
     id: run.id,
     tenantId: run.tenantId,
-    status: run.status,
-    steps: parseOnboardingSteps(run.steps),
+    status: summarizeOnboarding(steps).status,
+    steps,
     runs: run.runs,
     startedAt: run.startedAt.toISOString(),
     finishedAt: run.finishedAt === null ? null : run.finishedAt.toISOString(),

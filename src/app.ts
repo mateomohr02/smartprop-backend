@@ -20,6 +20,12 @@ import type { CatalogReferenceRegistry } from "./modules/catalog/catalog-referen
 import type { CatalogConfig } from "./modules/catalog/catalog.config.js";
 import { registerCatalogRoutes } from "./modules/catalog/catalog.routes.js";
 import type { MediaStorage } from "./integrations/cloudinary/index.js";
+import {
+  registerBlogMetricsRoutes,
+  registerBlogRoutes,
+  registerPublicPostRoutes,
+  type BlogConfig,
+} from "./modules/blog/index.js";
 import type { TurnstileVerifier } from "./integrations/turnstile/index.js";
 import type { MediaConfig } from "./modules/media/media.config.js";
 import { registerMediaRoutes } from "./modules/media/media.routes.js";
@@ -117,6 +123,8 @@ export interface SecurityDeps {
    * `server.ts` siempre lo pasa.
    */
   leads?: { turnstile: TurnstileVerifier; config?: Partial<LeadsConfig> };
+  /** Ajustes del modulo `blog` (M7-02: limites de escritura y de firma de imagenes). Opcional: hay valores por defecto. */
+  blog?: Partial<BlogConfig>;
   /**
    * Backoffice de inmobiliarias y editor del sitio (M9-02): `/admin/tenants/**` y `POST /public/site/preview`. `billing`
    * es el puerto a planes y features (por defecto, el adaptador SQL sobre las tablas de M8); `previewKey` firma el token
@@ -256,6 +264,23 @@ export function registerModuleRoutes(
       features: security.publicSite.features,
       config: security.publicSite.config,
     });
+    // Blog publico (M7-02): lista y detalle de notas, con la misma cadena firmada que el resto de `/public/*`.
+    registerPublicPostRoutes(registry, {
+      sequelize: security.sequelize,
+      locationKey: security.publicSite.locationKey,
+      features: security.publicSite.features,
+      config: security.publicSite.config,
+    });
+  }
+  // Blog del panel (M7-02): notas, traducciones y firma de subida de imagenes (mismo almacen que los medios de inmuebles).
+  if (security.media) {
+    registerBlogRoutes(registry, {
+      sequelize: security.sequelize,
+      clock: deps.clock,
+      limiter: rateLimiter,
+      storage: security.media.storage,
+      config: security.blog,
+    });
   }
   // M6-03: rechazos del formulario de leads (honeypot, Turnstile, limites) -> `MetricRejection`, con descarga periodica.
   const leadRejections =
@@ -274,6 +299,14 @@ export function registerModuleRoutes(
       limiter: rateLimiter,
       featureGate: security.featureGate ?? denyAllFeatureGate,
       config: security.metrics.config,
+    });
+    // Metricas por nota (M7-02, P6).
+    registerBlogMetricsRoutes(registry, {
+      sequelize: security.sequelize,
+      clock: deps.clock,
+      limiter: rateLimiter,
+      config: security.metrics.config,
+      blog: security.blog,
     });
     registerMetricsRoutes(registry, {
       sequelize: security.sequelize,

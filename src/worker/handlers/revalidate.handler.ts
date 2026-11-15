@@ -1,4 +1,9 @@
-import { buildRevalidationTags, buildSiteRevalidationTags } from "@smartprop/shared";
+import {
+  PostRevalidatePayloadSchema,
+  buildRevalidationTags,
+  buildSiteRevalidationTags,
+  postRevalidateTags,
+} from "@smartprop/shared";
 import { Op, type Sequelize } from "sequelize";
 import { z } from "zod";
 import { ListingModel } from "../../db/models/listing.model.js";
@@ -36,11 +41,38 @@ const RevalidatePayload = z.strictObject({
 });
 
 /**
- * `revalidate` de SITIO (L07, M9-02): publicar o revertir la configuracion, o cambiar las features del tenant. Lo encola el
- * backoffice (superadmin) con solo la etiqueta del evento; el tenant es la columna `tenantId` del job. Invalida los tags
- * `tenant:<id>:site|sitemap|locations|listings` (`buildSiteRevalidationTags`).
+ * M7-02: el mismo tipo de job `revalidate` tambien lo encola el blog, con `{ postId, event }` (solo ids y la etiqueta del
+ * evento, estricto). Los distingue la clave `postId`: un payload con `propertyId` y `postId` juntos no es ninguno de los dos.
+ * Tags de una nota (`postRevalidateTags`): `tenant:<id>:posts`, `tenant:<id>:sitemap` y `post:<id>`. El detalle de una nota
+ * lleva ademas `tenant:<id>:listings`, que ya invalida cada cambio de una publicacion.
+ */
+/**
+ * M9-02 (L07): `revalidate` de SITIO: publicar o revertir la configuracion, o cambiar las features del tenant. Lo encola el
+ * backoffice (superadmin) con solo la etiqueta del evento (`{ event: "site.published" }`); el tenant es la columna `tenantId`
+ * del job. Invalida los tags `tenant:<id>:site|sitemap|locations|listings` (`buildSiteRevalidationTags`).
  */
 const SitePayload = z.strictObject({ event: z.enum(SITE_REVALIDATION_EVENTS) });
+
+type RevalidateTarget =
+  | { kind: "property"; propertyId: string; listingId: string | undefined }
+  | { kind: "post"; postId: string; payload: z.infer<typeof PostRevalidatePayloadSchema> }
+  | { kind: "site" };
+
+function parseTarget(payload: Readonly<Record<string, unknown>>): RevalidateTarget {
+  if (SitePayload.safeParse(payload).success) return { kind: "site" };
+  if ("postId" in payload) {
+    const post = PostRevalidatePayloadSchema.safeParse(payload);
+    if (!post.success) throw new RevalidateJobError("payload de revalidate invalido");
+    return { kind: "post", postId: post.data.postId, payload: post.data };
+  }
+  const property = RevalidatePayload.safeParse(payload);
+  if (!property.success) throw new RevalidateJobError("payload de revalidate invalido");
+  return {
+    kind: "property",
+    propertyId: property.data.propertyId,
+    listingId: property.data.listingId,
+  };
+}
 
 export interface RevalidateLogger {
   info(obj: Record<string, unknown>, msg: string): void;
@@ -75,7 +107,7 @@ export function createRevalidateHandler(deps: RevalidateHandlerDeps): JobHandler
   async function raiseAlert(
     job: JobContext,
     tenantId: string,
-    propertyId: string | undefined,
+    target: RevalidateTarget,
   ): Promise<void> {
     try {
       await withTenantContext(sequelize, tenantId, () =>
@@ -83,7 +115,14 @@ export function createRevalidateHandler(deps: RevalidateHandlerDeps): JobHandler
           {
             type: "admin_alert",
             idempotencyKey: `revalidation-failed:${job.id}`,
-            payload: { ...(propertyId ? { propertyId } : {}), event: "revalidation.failed" },
+            payload: {
+              ...(target.kind === "post"
+                ? { postId: target.postId }
+                : target.kind === "property"
+                  ? { propertyId: target.propertyId }
+                  : {}),
+              event: "revalidation.failed",
+            },
           },
           job.clock,
         ),
@@ -94,47 +133,10 @@ export function createRevalidateHandler(deps: RevalidateHandlerDeps): JobHandler
     }
   }
 
-  /** `revalidate` del sitio entero: sin inmueble que leer; mismo dominio, secreto, reintentos y aviso final. */
-  async function runSiteRevalidation(job: JobContext, tenantId: string): Promise<void> {
-    const { domain, secretEnc } = await withTenantContext(sequelize, tenantId, async () => {
-      const tenant = await TenantModel.findOne({
-        where: { id: tenantId },
-        attributes: ["id", "domain", "revalidateSecretEnc"],
-      });
-      return { domain: tenant?.domain ?? null, secretEnc: tenant?.revalidateSecretEnc ?? null };
-    });
-    if (!domain) {
-      logger.info(
-        { jobId: job.id, type: job.type },
-        "revalidate omitido: el tenant no tiene dominio",
-      );
-      return;
-    }
-    try {
-      if (!secretEnc) throw new RevalidateJobError("el tenant no tiene REVALIDATE_SECRET");
-      await revalidator.revalidate({
-        host: domain,
-        secret: cipher.decrypt(secretEnc, tenantId),
-        tags: buildSiteRevalidationTags(tenantId),
-        idempotencyKey: job.idempotencyKey,
-        signal: job.signal,
-      });
-    } catch (error) {
-      if (job.attempt >= deps.maxAttempts) await raiseAlert(job, tenantId, undefined);
-      throw error;
-    }
-  }
-
   return async (job) => {
     const tenantId = job.tenantId;
     if (tenantId === null) throw new RevalidateJobError("revalidate exige un job de tenant");
-    if (SitePayload.safeParse(job.payload).success) {
-      await runSiteRevalidation(job, tenantId);
-      return;
-    }
-    const parsed = RevalidatePayload.safeParse(job.payload);
-    if (!parsed.success) throw new RevalidateJobError("payload de revalidate invalido");
-    const { propertyId, listingId } = parsed.data;
+    const target = parseTarget(job.payload);
     const startedAt = job.clock.now();
 
     const { domain, secretEnc, listingIds } = await withTenantContext(
@@ -146,11 +148,15 @@ export function createRevalidateHandler(deps: RevalidateHandlerDeps): JobHandler
           attributes: ["id", "domain", "revalidateSecretEnc"],
           transaction,
         });
-        const listings = await ListingModel.findAll({
-          where: { tenantId, propertyId },
-          attributes: ["id"],
-          transaction,
-        });
+        // Una nota no necesita leer publicaciones: sus tags salen solo de su id.
+        const listings =
+          target.kind === "property"
+            ? await ListingModel.findAll({
+                where: { tenantId, propertyId: target.propertyId },
+                attributes: ["id"],
+                transaction,
+              })
+            : [];
         return {
           domain: tenant?.domain ?? null,
           secretEnc: tenant?.revalidateSecretEnc ?? null,
@@ -172,14 +178,25 @@ export function createRevalidateHandler(deps: RevalidateHandlerDeps): JobHandler
       await revalidator.revalidate({
         host: domain,
         secret,
-        tags: buildRevalidationTags(tenantId, listingId ? [...listingIds, listingId] : listingIds),
+        tags:
+          target.kind === "post"
+            ? postRevalidateTags(tenantId, target.payload)
+            : target.kind === "site"
+              ? buildSiteRevalidationTags(tenantId)
+              : buildRevalidationTags(
+                  tenantId,
+                  target.listingId ? [...listingIds, target.listingId] : listingIds,
+                ),
         idempotencyKey: job.idempotencyKey,
         signal: job.signal,
       });
     } catch (error) {
-      if (job.attempt >= deps.maxAttempts) await raiseAlert(job, tenantId, propertyId);
+      if (job.attempt >= deps.maxAttempts) await raiseAlert(job, tenantId, target);
       throw error;
     }
+
+    // Los jobs de sitio no se consolidan (cada publicacion es su propia version: una clave por version).
+    if (target.kind === "site") return;
 
     await withTenantContext(sequelize, tenantId, async ({ transaction }) => {
       const [consolidated] = await OutboxJobModel.update(
@@ -192,7 +209,9 @@ export function createRevalidateHandler(deps: RevalidateHandlerDeps): JobHandler
             id: { [Op.ne]: job.id },
             // Encolados antes de empezar (su `nextRunAt` sale del reloj al encolar) y ya vencidos.
             nextRunAt: { [Op.lt]: startedAt },
-            "payload.propertyId": propertyId,
+            ...(target.kind === "post"
+              ? { "payload.postId": target.postId }
+              : { "payload.propertyId": target.propertyId }),
           },
           transaction,
         },

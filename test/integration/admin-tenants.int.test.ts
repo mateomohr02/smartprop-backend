@@ -55,11 +55,12 @@ describe("modulo admin · backoffice de inmobiliarias (B1)", () => {
   });
 
   const get = (path: string, token = w.root) => request(w.app).get(path).set(w.as(token));
-  const send = (method: "post" | "put" | "patch", path: string, body: unknown, token = w.root) =>
-    request(w.app)
-      [method](path)
+  const send = (method: "post" | "put" | "patch", path: string, body: unknown, token = w.root) => {
+    const agent = request(w.app);
+    return agent[method](path)
       .set(w.as(token))
       .send(body as object);
+  };
   const errorOf = (res: request.Response): ErrorBody => {
     ApiErrorResponseSchema.parse(res.body);
     return res.body as ErrorBody;
@@ -104,7 +105,7 @@ describe("modulo admin · backoffice de inmobiliarias (B1)", () => {
       new Date(done),
     );
     await w.q(
-      `INSERT INTO "OnboardingRun" ("tenantId","status","steps","smoke") VALUES ($1,'succeeded',$2::jsonb,$3::jsonb)`,
+      `INSERT INTO "OnboardingRun" ("tenantId","steps","smoke") VALUES ($1,$2::jsonb,$3::jsonb)`,
       [tenantId, JSON.stringify(steps), JSON.stringify(smoke)],
     );
     for (const item of ONBOARDING_CHECKLIST_ITEMS) {
@@ -652,10 +653,10 @@ describe("modulo admin · backoffice de inmobiliarias (B1)", () => {
         errorCode: "CLOUDINARY_ERROR",
         errorMessage: "No se pudo subir el logo",
       };
-      await w.q(
-        `UPDATE "OnboardingRun" SET "status" = 'failed', "steps" = $2::jsonb WHERE "tenantId" = $1`,
-        [a, JSON.stringify(steps)],
-      );
+      await w.q(`UPDATE "OnboardingRun" SET "steps" = $2::jsonb WHERE "tenantId" = $1`, [
+        a,
+        JSON.stringify(steps),
+      ]);
       const run = OnboardingRunResponseSchema.parse(
         (await get(`${TENANTS}/${a}/onboarding`)).body,
       ).data;
@@ -741,8 +742,8 @@ describe("modulo admin · backoffice de inmobiliarias (B1)", () => {
 
     it("no hay endpoints de escritura de despliegues (la escritura es del script de platform)", async () => {
       for (const method of ["post", "put", "patch", "delete"] as const) {
-        const res = await request(w.app)
-          [method]("/api/v1/admin/deployments")
+        const agent = request(w.app);
+        const res = await agent[method]("/api/v1/admin/deployments")
           .set(w.as(w.root))
           .send({ version: "abc1234" });
         expect(res.status, method).toBe(404);

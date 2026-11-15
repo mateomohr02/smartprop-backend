@@ -69,6 +69,13 @@ function whereIsBoundTo(where: unknown, column: string, expected: string): boole
   );
 }
 
+/** El `where` restringe `id` por igualdad exacta a un UUID (una sola fila). */
+function whereNamesId(where: unknown): boolean {
+  const found: unknown[] = [];
+  collectConstraints(where, "id", found);
+  return found.length > 0 && found.every((value) => typeof value === "string" && UUID.test(value));
+}
+
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /** El `where` restringe `tenantId` por igualdad exacta a un UUID (el tenant objetivo del superadmin). */
@@ -119,6 +126,8 @@ function authorizeWhere(
     if (mode === "read" && entry.superadminRead) return;
     // Backoffice: escribe filas de UN tenant (M9-02); el where debe nombrar el tenant objetivo.
     if (mode === "update" && entry.superadminWrite?.update && whereNamesTenant(where)) return;
+    // B3: una fila por `id` (el estado y las columnas permitidas las acota la base).
+    if (mode === "update" && entry.superadminRowUpdate && whereNamesId(where)) return;
     const self = entry.superadminSelf;
     if (
       self &&
@@ -211,6 +220,7 @@ function authorizeRow(
   if (mode === "update" && !isNull && typeof rowTenant === "string" && UUID.test(rowTenant)) {
     if (entry.superadminWrite?.update) return;
   }
+  if (mode === "update" && entry.superadminRowUpdate) return;
   if (mode === "update" && isOwnRow) return;
   fail(model, "el superadmin sin tenant no puede escribir esta tabla (D20)");
 }
