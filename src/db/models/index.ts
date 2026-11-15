@@ -5,6 +5,7 @@ import { AuditLogModel } from "./audit-log.model.js";
 import { ConsentModel } from "./consent.model.js";
 import { ContactModel } from "./contact.model.js";
 import { CountryModel } from "./country.model.js";
+import { DataExportModel } from "./data-export.model.js";
 import { DailySaltModel } from "./daily-salt.model.js";
 import { DepartmentModel } from "./department.model.js";
 import { ErrorLogModel } from "./error-log.model.js";
@@ -52,6 +53,7 @@ export {
   ContactModel,
   CountryModel,
   DailySaltModel,
+  DataExportModel,
   DepartmentModel,
   ErrorLogModel,
   InvitationModel,
@@ -133,6 +135,8 @@ export function initModels(sequelize: Sequelize) {
     SubscriptionModel,
     TenantFeatureModel,
     PaymentModel,
+    // Exportacion a pedido (M8-04): de tenant con guard y RLS; el superadmin la crea y la lee.
+    DataExportModel,
     // Blog (M7-02): notas, traducciones y menciones; modelos de tenant con guard y RLS.
     PostModel,
     PostTranslationModel,

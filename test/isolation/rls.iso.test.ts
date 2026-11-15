@@ -12,6 +12,7 @@ const PII_TABLES = ["Contact", "Lead", "LeadActivity", "Visit", "Consent"];
 /** Unicas tablas donde D20 da acceso a superadmin (lectura; escritura solo en Tenant; TenantSite solo lectura hasta M9). */
 const SUPERADMIN_TABLES = [
   "AuditLog",
+  "DataExport",
   "ErrorLog",
   "OutboxJob",
   "Payment",
@@ -210,6 +211,7 @@ describe("aislamiento · roles, RLS y privilegios (Postgres real, rol app)", () 
           "AuditLog",
           "Consent",
           "Contact",
+          "DataExport",
           "ErrorLog",
           "Invitation",
           "Lead",
@@ -482,7 +484,10 @@ describe("aislamiento · roles, RLS y privilegios (Postgres real, rol app)", () 
           ...CATALOG_ADMIN_TABLES.map((table) => `${table}:ALL`), // superadmin_write / superadmin_all (D9)
           "AuditLog:INSERT", // superadmin_audit_insert
           "AuditLog:SELECT",
+          "DataExport:INSERT", // superadmin_audit_insert (M8-04: el pedido de exportacion, con app.audit_tenant_id)
+          "DataExport:SELECT",
           "ErrorLog:SELECT",
+          "OutboxJob:INSERT", // superadmin_export_insert (M8-04: solo el job `export`)
           "OutboxJob:SELECT",
           "Payment:SELECT", // superadmin_read (D20: el backoffice lee pagos; M8-02)
           "RefreshToken:INSERT",

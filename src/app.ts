@@ -26,7 +26,9 @@ import { registerLeadRoutes } from "./modules/leads/leads.routes.js";
 import type { InventoryConfig } from "./modules/listing/listing.config.js";
 import { registerListingRoutes } from "./modules/listing/listing.routes.js";
 import { registerPropertyRoutes } from "./modules/property/property.routes.js";
+import type { ExportStorage } from "./integrations/export-storage/index.js";
 import type { MercadoPagoClient } from "./integrations/mercadopago/index.js";
+import { registerExportRoutes } from "./modules/export/export.routes.js";
 import type { BillingConfig } from "./modules/billing/billing.config.js";
 import { createBillingFeatureWiring } from "./modules/billing/billing.features.js";
 import { registerBillingRoutes } from "./modules/billing/billing.routes.js";
@@ -133,6 +135,12 @@ export interface SecurityDeps {
   };
   /** Ajustes del modulo `blog` (M7-02: limites de escritura y de firma de imagenes). Opcional: hay valores por defecto. */
   blog?: Partial<BlogConfig>;
+  /**
+   * Exportacion de datos a pedido (M8-04): rutas `/admin/tenants/:id/export*` del backoffice. `storage` es el almacen privado
+   * de los archivos (Cloudinary real o falso). Sin esto las rutas no se registran (arneses que no las prueban);
+   * `server.ts` siempre lo pasa.
+   */
+  exports?: { storage: ExportStorage };
   /** Vida de las invitaciones (dias). */
   invitationTtlDays?: number;
   /**
@@ -317,6 +325,13 @@ export function registerModuleRoutes(
         }),
       ),
       config: security.metrics.config,
+    });
+  }
+  if (security.exports) {
+    registerExportRoutes(registry, {
+      sequelize: security.sequelize,
+      clock: deps.clock,
+      storage: security.exports.storage,
     });
   }
   if (security.billing) {

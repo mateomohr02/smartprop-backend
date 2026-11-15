@@ -1,6 +1,6 @@
 import {
   addDays,
-  checkSubscriptionTransition,
+  checkReactivation,
   daysSinceOverdue,
   lifecycleEventForPayment,
   paymentApplyIdempotencyKey,
@@ -22,6 +22,7 @@ import type { Clock } from "../../shared/clock/index.js";
 import type { ErrorRecorder } from "../../shared/errorlog/index.js";
 import type { RunnerLogger } from "../../shared/outbox/index.js";
 import { requireContext, withTenantContext } from "../../shared/tenancy/index.js";
+import { createLifecycleService } from "./billing.lifecycle.service.js";
 import { subscriptionFieldsFor } from "./billing.plans.js";
 
 /**
@@ -124,6 +125,7 @@ export function createPaymentsService(deps: PaymentsServiceDeps) {
   const { sequelize, clock, provider, errorLog, logger } = deps;
   const lookup = createSubscriptionLookupRepository(sequelize);
   const tenantStatus = createTenantStatusRepository(sequelize);
+  const lifecycle = createLifecycleService({ sequelize, clock });
 
   /** Alerta sin datos personales ni del pago. Se llama SIEMPRE fuera de un contexto de tenant. */
   async function raise(anomaly: BillingAnomaly, tenantId: string | undefined): Promise<void> {
@@ -322,12 +324,29 @@ export function createPaymentsService(deps: PaymentsServiceDeps) {
       if (result.approved && result.coveredThrough) {
         const covered = result.coveredThrough;
         const now = clock.now();
-        await tenantStatus.transition(ref.tenantId, (tenant) => {
-          const event = lifecycleEventForPayment("approved", tenant.status);
-          if (event === null) return null;
+        const changed = await tenantStatus.transition(ref.tenantId, (tenant) => {
+          if (lifecycleEventForPayment("approved", tenant.status) === null) return null;
           if (daysSinceOverdue(covered, now, tenant.timezone) >= 0) return null;
-          const check = checkSubscriptionTransition(tenant.status, event);
-          return check.ok ? check.next : null;
+          // L11: un tenant en mora (past_due, blocked, site_suspended) vuelve a `active` por un pago registrado.
+          const check = checkReactivation({
+            status: tenant.status,
+            currentPeriodEnd: covered,
+            now,
+            timezone: tenant.timezone,
+          });
+          return check.ok && check.event === "payment_registered" ? check.next : null;
+        });
+        // Aviso de reactivacion por outbox (uno por dia); un fallo del aviso no revierte la reactivacion.
+        if (changed === "active") {
+          await lifecycle.noticeReactivated(ref.tenantId).catch(() => {
+            logger?.warn({}, "billing: no se pudo encolar el aviso de reactivacion");
+          });
+        }
+      }
+      // Cobro rechazado con la suscripcion ya vencida: aviso de cobro fallido (una vez por ciclo de impago, D24).
+      if (payment.status === "rejected" && result.outcome === "applied") {
+        await lifecycle.noticePastDueIfOverdue(ref.tenantId).catch(() => {
+          logger?.warn({}, "billing: no se pudo encolar el aviso de cobro rechazado");
         });
       }
 

@@ -52,7 +52,13 @@ export const MODEL_REGISTRY = {
     appPrivileges: ["SELECT", "INSERT"],
   },
   ErrorLog: { scope: "tenant-column", superadminRead: true, nullInsert: true },
-  OutboxJob: { scope: "tenant-column", superadminRead: true, nullInsert: true },
+  // M8-04: el superadmin tambien inserta el job `export` de un tenant con `app.audit_tenant_id` (politica de la 029).
+  OutboxJob: {
+    scope: "tenant-column",
+    superadminRead: true,
+    nullInsert: true,
+    superadminAuditInsert: true,
+  },
   // Inventario (M3-02, migracion 015). Sin acceso de superadmin ni de system: D20 no les da inventario.
   Property: { scope: "tenant-column" },
   PropertyMedia: { scope: "tenant-column" },
@@ -91,6 +97,13 @@ export const MODEL_REGISTRY = {
   Payment: {
     scope: "tenant-column",
     superadminRead: true,
+    appPrivileges: ["SELECT", "INSERT", "UPDATE"],
+  },
+  // Exportacion a pedido (M8-04, migraciones 028 y 029): el superadmin la LEE y la CREA con `app.audit_tenant_id`.
+  DataExport: {
+    scope: "tenant-column",
+    superadminRead: true,
+    superadminAuditInsert: true,
     appPrivileges: ["SELECT", "INSERT", "UPDATE"],
   },
   // Catalogo de planes (M8-02, migracion 026): global SIN RLS, solo lectura para `app`. Excepcion justificada del catalogo

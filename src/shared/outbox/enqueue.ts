@@ -54,6 +54,13 @@ export async function enqueue(
   if (context.kind === "tenant") {
     tenantId = context.tenantId;
     if (tenantId === null) throw new TenancyError("El contexto de tenant no tiene tenantId");
+  } else if (context.kind === "superadmin" && type === "export") {
+    // M8-04: el superadmin solicita la exportacion de UN tenant. Solo con `app.audit_tenant_id` (`withAuditTenant`); la base
+    // lo exige tambien (politica de la 029). El job se ejecuta despues en el contexto de ese tenant.
+    tenantId = context.auditTenantId;
+    if (tenantId === null) {
+      throw new OutboxEnqueueError("el job export del superadmin exige el tenant auditado");
+    }
   } else {
     if (type !== "admin_alert") {
       throw new OutboxEnqueueError(

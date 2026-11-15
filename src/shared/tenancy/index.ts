@@ -10,6 +10,7 @@ export {
 export {
   isUuid,
   openContext,
+  withAuditTenant,
   withProviderLookupContext,
   withSuperadminContext,
   withSystemContext,

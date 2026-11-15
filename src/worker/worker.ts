@@ -6,6 +6,7 @@ import {
   ResendEmailSender,
   type EmailSender,
 } from "../integrations/email/index.js";
+import { createExportStorage } from "../integrations/export-storage/index.js";
 import { createMercadoPagoClient } from "../integrations/mercadopago/index.js";
 import { HttpSiteRevalidator } from "../integrations/revalidate/index.js";
 import { createDefaultCatalogReferenceRegistry } from "../modules/catalog/catalog-references.js";
@@ -20,6 +21,7 @@ import { registerEmailHandlers } from "./handlers/index.js";
 import { createRevalidateHandler } from "./handlers/revalidate.handler.js";
 import { checkMetricPartitionHorizon } from "./jobs/check-metric-partition-horizon.js";
 import { reassignMergedNeighborhoods } from "./jobs/reassign-neighborhoods.js";
+import { runBillingLifecycle } from "./jobs/billing-lifecycle.js";
 import { reconcilePayments } from "./jobs/reconcile-payments.js";
 import { summarizeMetrics } from "./jobs/summarize-metrics.js";
 import { sweepMediaOrphans } from "./jobs/sweep-media-orphans.js";
@@ -88,6 +90,17 @@ async function main(): Promise<void> {
     sender = new FakeEmailSender();
     logger.warn({}, "Resend no configurado: los emails usan el envio falso en memoria");
   }
+  // M8-04: archivos privados de las exportaciones a pedido (falso en memoria sin credenciales; en produccion `loadWorkerEnv` exige Cloudinary).
+  const exportStorage = createExportStorage(
+    env.CLOUDINARY_CLOUD_NAME && env.CLOUDINARY_API_KEY && env.CLOUDINARY_API_SECRET
+      ? {
+          cloudName: env.CLOUDINARY_CLOUD_NAME,
+          apiKey: env.CLOUDINARY_API_KEY,
+          apiSecret: env.CLOUDINARY_API_SECRET,
+          ...(env.CLOUDINARY_API_BASE_URL ? { apiBaseUrl: env.CLOUDINARY_API_BASE_URL } : {}),
+        }
+      : undefined,
+  );
   registerEmailHandlers(registry, {
     sequelize,
     sender,
@@ -97,6 +110,7 @@ async function main(): Promise<void> {
     confirmationPerTenantPerHour: env.LEAD_CONFIRMATION_PER_TENANT_PER_HOUR,
     confirmationPerRecipientPerDay: env.LEAD_CONFIRMATION_PER_RECIPIENT_PER_DAY,
     adminAlertRecipients: env.ADMIN_ALERT_EMAIL,
+    exportStorage,
   });
   const runner = createOutboxRunner({
     sequelize,
@@ -189,6 +203,24 @@ async function main(): Promise<void> {
   if (!env.MP_ACCESS_TOKEN || env.MERCADOPAGO === "fake") {
     logger.warn({}, "Mercado Pago no configurado: la conciliacion usa el cliente falso en memoria");
   }
+  // L11 (M8-04): ciclo de vida del tenant por suscripcion (gracia, bloqueo, suspension, baja, purga) y retencion de las
+  // exportaciones, con el reloj inyectado. Idempotente; aplica todos los pasos pendientes si estuvo caido.
+  tasks.push(
+    cronTask(
+      "billing-lifecycle",
+      env.WORKER_BILLING_LIFECYCLE_INTERVAL_MS,
+      clock,
+      async (now) => {
+        const summary = await runBillingLifecycle(
+          { sequelize, storage: exportStorage, errorLog, logger },
+          now,
+        );
+        if (summary.steps > 0 || summary.exportsExpired > 0 || summary.tenantErrors > 0)
+          logger.info(summary, "billing lifecycle pass");
+      },
+      { locker, logger },
+    ),
+  );
   tasks.push(
     cronTask(
       "billing-reconcile",

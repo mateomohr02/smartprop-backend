@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   PLAN_FEATURES,
   PLAN_NAMES,
@@ -67,6 +67,9 @@ export interface SeededTenant {
   paymentId: string;
   providerPaymentId: string;
   tenantFeatureKey: string;
+  /** Exportacion a pedido sembrada (M8-04): un pedido `ready` con su archivo (clave unica por tenant). */
+  exportId: string;
+  exportKey: string;
   /**
    * Blog sembrado (M7-02): una nota PUBLICADA con su traduccion en espanol y una mencion a la publicacion sembrada. Titulo y
    * slug son UNICOS por tenant y largos: `tenantMarkers` los busca como marcadores de fuga entre tenants.
@@ -461,12 +464,21 @@ async function seedTenant(
   const metrics = await seedMetrics(client, tenantId, key);
   const crm = await seedCrm(client, key, tenantId, agentId, inventory.listingId);
   const billing = await seedBilling(client, key, tenantId, plans);
+  const exportId = randomUUID();
+  const exportKey = `smartprop/${tenantId}/exports/${exportId}.zip`;
+  await client.query(
+    `INSERT INTO "DataExport" ("id","tenantId","status","datasets","storageKey","readyAt","expiresAt")
+     VALUES ($1,$2,'ready',ARRAY['properties','leads'],$3, now(), now() + interval '7 days')`,
+    [exportId, tenantId, exportKey],
+  );
   const blog = await seedBlog(client, key, tenantId, ownerId, inventory.listingId);
   return {
     ...inventory,
     ...metrics,
     ...crm,
     ...billing,
+    exportId,
+    exportKey,
     ...blog,
     id: tenantId,
     slug,

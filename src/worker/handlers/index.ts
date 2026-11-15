@@ -2,6 +2,10 @@ import type { Sequelize } from "sequelize";
 import type { HandlerRegistry } from "../../shared/outbox/index.js";
 import type { EmailSender } from "../../integrations/email/index.js";
 import { createAdminAlertHandler, type AdminAlertLogger } from "./admin-alert.handler.js";
+import { BillingEmailPayloadSchema } from "@smartprop/shared";
+import { createBillingEmailHandler } from "./billing-email.handler.js";
+import { createExportHandler } from "./export.handler.js";
+import type { ExportStorage } from "../../integrations/export-storage/index.js";
 import { createEmailHandler } from "./email.handler.js";
 
 export interface EmailHandlersDeps {
@@ -18,24 +22,44 @@ export interface EmailHandlersDeps {
   confirmationPerRecipientPerDay?: number;
   /** `ADMIN_ALERT_EMAIL` ya separado en direcciones. */
   adminAlertRecipients: readonly string[];
+  /** Almacen de las exportaciones a pedido (M8-04): real con Cloudinary, falso en memoria sin credenciales. */
+  exportStorage?: ExportStorage | undefined;
 }
 
 /** Registra los handlers de `email` (leads, L03) y `admin_alert` (D21.1) en el registro del worker. */
 export function registerEmailHandlers(registry: HandlerRegistry, deps: EmailHandlersDeps): void {
-  registry.register(
-    "email",
-    createEmailHandler({
-      sequelize: deps.sequelize,
-      sender: deps.sender,
-      logger: deps.logger,
-      maxAttempts: deps.maxAttempts,
-      fallbackFromAddress: deps.fallbackFromAddress,
-      confirmationPerTenantPerHour: deps.confirmationPerTenantPerHour,
-      ...(deps.confirmationPerRecipientPerDay !== undefined
-        ? { confirmationPerRecipientPerDay: deps.confirmationPerRecipientPerDay }
-        : {}),
-    }),
+  const leadEmail = createEmailHandler({
+    sequelize: deps.sequelize,
+    sender: deps.sender,
+    logger: deps.logger,
+    maxAttempts: deps.maxAttempts,
+    fallbackFromAddress: deps.fallbackFromAddress,
+    confirmationPerTenantPerHour: deps.confirmationPerTenantPerHour,
+    ...(deps.confirmationPerRecipientPerDay !== undefined
+      ? { confirmationPerRecipientPerDay: deps.confirmationPerRecipientPerDay }
+      : {}),
+  });
+  // M8-04: el job `email` lleva tambien los avisos de facturacion (L11); se distinguen por la forma del payload.
+  const billingEmail = createBillingEmailHandler({
+    sequelize: deps.sequelize,
+    sender: deps.sender,
+    logger: deps.logger,
+    fromAddress: deps.fallbackFromAddress,
+  });
+  registry.register("email", (job) =>
+    BillingEmailPayloadSchema.safeParse(job.payload).success ? billingEmail(job) : leadEmail(job),
   );
+  if (deps.exportStorage) {
+    registry.register(
+      "export",
+      createExportHandler({
+        sequelize: deps.sequelize,
+        storage: deps.exportStorage,
+        logger: deps.logger,
+        maxAttempts: deps.maxAttempts,
+      }),
+    );
+  }
   registry.register(
     "admin_alert",
     createAdminAlertHandler({

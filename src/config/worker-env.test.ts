@@ -32,6 +32,7 @@ describe("loadWorkerEnv", () => {
       LEAD_CONFIRMATION_PER_RECIPIENT_PER_DAY: 3,
       WORKER_BILLING_RECONCILE_INTERVAL_MS: 86_400_000,
       BILLING_RECONCILE_LOOKBACK_DAYS: 40,
+      WORKER_BILLING_LIFECYCLE_INTERVAL_MS: 900_000,
     });
   });
 
@@ -66,6 +67,9 @@ describe("loadWorkerEnv · emails (M5-03)", () => {
     EMAIL_FALLBACK_FROM_ADDRESS: "avisos@smartprop.example.com",
     ADMIN_ALERT_EMAIL: "alertas@smartprop.example.com, otro@smartprop.example.com",
     MP_ACCESS_TOKEN: ["TEST", "token", "de", "prueba", "falso"].join("-"),
+    CLOUDINARY_CLOUD_NAME: "nube-de-prueba",
+    CLOUDINARY_API_KEY: "1".repeat(15),
+    CLOUDINARY_API_SECRET: ["cs", "k".repeat(24)].join("-"),
   };
 
   it("separa ADMIN_ALERT_EMAIL en direcciones y valida cada una", () => {
@@ -137,6 +141,9 @@ describe("loadWorkerEnv · Mercado Pago (M8-03)", () => {
     EMAIL_FALLBACK_FROM_ADDRESS: "avisos@smartprop.example.com",
     ADMIN_ALERT_EMAIL: "alertas@smartprop.example.com",
     MP_ACCESS_TOKEN: ["TEST", "token", "de", "prueba", "falso"].join("-"),
+    CLOUDINARY_CLOUD_NAME: "nube-de-prueba",
+    CLOUDINARY_API_KEY: "1".repeat(15),
+    CLOUDINARY_API_SECRET: ["cs", "k".repeat(24)].join("-"),
   };
 
   it("fuera de produccion no exige nada (la conciliacion usa el cliente falso) y se configura el intervalo", () => {
@@ -174,5 +181,17 @@ describe("loadWorkerEnv · Mercado Pago (M8-03)", () => {
     expect(() =>
       loadWorkerEnv({ ...base, MP_ACCESS_TOKEN: "t", MP_API_BASE_URL: "http://localhost:4010/mp" }),
     ).not.toThrow();
+  });
+
+  it("en produccion exige la cuenta de Cloudinary (almacen de las exportaciones, M8-04)", () => {
+    const {
+      CLOUDINARY_CLOUD_NAME: _a,
+      CLOUDINARY_API_KEY: _b,
+      CLOUDINARY_API_SECRET: _c,
+      ...none
+    } = prod;
+    expect(() => loadWorkerEnv(none)).toThrow(/CLOUDINARY_API_SECRET/);
+    expect(() => loadWorkerEnv(prod)).not.toThrow();
+    expect(loadWorkerEnv(prod).WORKER_BILLING_LIFECYCLE_INTERVAL_MS).toBe(900_000);
   });
 });

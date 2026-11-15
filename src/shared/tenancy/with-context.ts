@@ -176,6 +176,35 @@ export function withProviderLookupContext<T>(
 }
 
 /**
+ * Dentro del contexto de un SUPERADMIN ya abierto (el de su request), fija `app.audit_tenant_id` mientras corre `fn` (D20,
+ * M8-04). Habilita solo los INSERT que las politicas de la 029 y de `AuditLog` condicionan a ese valor (pedido de
+ * exportacion y su job); el superadmin sigue sin leer ni escribir datos del tenant. Se restablece al terminar.
+ */
+export async function withAuditTenant<T>(
+  sequelize: Sequelize,
+  tenantId: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const context = getContext();
+  if (!context || context.kind !== "superadmin") {
+    throw new TenancyError("withAuditTenant exige un contexto de superadmin");
+  }
+  if (!isUuid(tenantId)) throw new TenancyError("identificador invalido");
+  const set = (value: string) =>
+    sequelize.query(`SELECT set_config('app.audit_tenant_id', $1, true)`, {
+      bind: [value],
+      type: QueryTypes.SELECT,
+      transaction: context.transaction,
+    });
+  await set(tenantId);
+  try {
+    return await runWithContext({ ...context, auditTenantId: tenantId }, fn);
+  } finally {
+    await set(context.auditTenantId ?? "");
+  }
+}
+
+/**
  * Backoffice (D20). Llamar SOLO despues de autenticar al superadmin con 2FA. El superadmin NUNCA fija
  * `app.tenant_id`: no hereda el aislamiento de ningun tenant ni lee sus datos de usuarios ni personales.
  * Para registrar la auditoria de una accion sobre un tenant usa `auditTenantId` (solo INSERT de AuditLog).

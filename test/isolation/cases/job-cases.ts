@@ -13,7 +13,11 @@ import { reassignMergedNeighborhoods } from "../../../src/worker/jobs/reassign-n
 import { checkMetricPartitionHorizon } from "../../../src/worker/jobs/check-metric-partition-horizon.js";
 import { createErrorLogService } from "../../../src/shared/errorlog/index.js";
 import { summarizeMetrics } from "../../../src/worker/jobs/summarize-metrics.js";
+import { FakeExportStorage, exportKeyFor } from "../../../src/integrations/export-storage/index.js";
+import { runBillingLifecycle } from "../../../src/worker/jobs/billing-lifecycle.js";
+import { createExportHandler } from "../../../src/worker/handlers/export.handler.js";
 import { reconcilePayments } from "../../../src/worker/jobs/reconcile-payments.js";
+import { readZip } from "../../../test-utils/zip.js";
 import { sweepMediaOrphans } from "../../../src/worker/jobs/sweep-media-orphans.js";
 import { tenantColumnTables } from "../../../src/db/tenant-models.js";
 import type { JobContext, JobHandler } from "../../../src/shared/outbox/index.js";
@@ -217,6 +221,67 @@ export const OUTBOX_JOB_CASES: Record<OutboxJobType, JobCase> = {
       };
     },
   },
+  export: {
+    description:
+      "Exportacion a pedido (M8-04, D24): handler REAL con el almacen falso; el archivo de A lleva solo datos de A (los leads, propiedades y notas de B no aparecen) y se guarda en la carpeta de A.",
+    async prepare(world) {
+      for (const tenant of [world.seed.a, world.seed.b]) {
+        await world.migrator.query(
+          `INSERT INTO "DataExport" ("tenantId","datasets") VALUES ($1, ARRAY['properties','listings','leads','posts'])`,
+          [tenant.id],
+        );
+      }
+    },
+    async payloadFor(world, tenantId) {
+      const { rows } = await world.migrator.query<{ id: string }>(
+        `SELECT "id" FROM "DataExport" WHERE "tenantId" = $1 AND "status" = 'requested'
+          ORDER BY "requestedAt" DESC, "id" LIMIT 1`,
+        [tenantId],
+      );
+      return { exportId: rows[0]!.id };
+    },
+    handler: (world, observe) => {
+      const storage = new FakeExportStorage();
+      const handler = createExportHandler({
+        sequelize: world.sequelize,
+        storage,
+        logger: { info() {}, warn() {} },
+        maxAttempts: 3,
+      });
+      return async (job: JobContext) => {
+        await handler(job);
+        // El job encola el aviso `export_ready` (otro job `email`, con su propio handler): se retira para que la corrida de la suite
+        // cuente solo el job `export`; el aviso se prueba en `export.int.test.ts`.
+        const notices = await world.migrator.query(
+          `DELETE FROM "OutboxJob" WHERE "tenantId" = $1 AND "type" = 'email' AND "idempotencyKey" LIKE '%:billing:export:%'`,
+          [job.tenantId],
+        );
+        expect(notices.rowCount, "el job encola el aviso de exportacion lista").toBe(1);
+        const key = exportKeyFor(job.tenantId!, String(job.payload.exportId));
+        const stored = storage.files.get(key);
+        expect(stored, "el job guarda el archivo en la carpeta del tenant del job").toBeDefined();
+        const files = readZip(stored!.body);
+        const text = Object.values(files)
+          .map((buffer) => buffer.toString("utf8"))
+          .join("\n");
+        // El contenido de cada tenant se reconoce por sus marcadores sembrados (contacto, nota del blog).
+        const seen = new Set<string>();
+        for (const tenant of [world.seed.a, world.seed.b]) {
+          if (text.includes(tenant.contactName) || text.includes(tenant.postTitle))
+            seen.add(tenant.id);
+        }
+        expect(text, "el archivo lleva los datos del tenant del job").toContain(
+          world.seed.a.id === job.tenantId ? world.seed.a.contactName : world.seed.b.contactName,
+        );
+        observe({
+          jobId: job.id,
+          jobTenantId: job.tenantId,
+          seenTenantIds: [...seen],
+          crossTenantWrites: 0,
+        });
+      };
+    },
+  },
   admin_alert: {
     description:
       "Alerta por email al equipo de SmartProp (M5-03, D21.1): handler REAL con el envio falso; el aviso de un tenant lleva solo el slug de SU tenant y el global no lleva ninguno.",
@@ -312,6 +377,22 @@ async function summaryDays(world: IsolationWorld, tenantId: string): Promise<str
 const START_ISO = "2026-11-11T12:00:00.000Z";
 const RECONCILE_PAYMENT = (key: "a" | "b"): string => `mp-pay-iso-cron-${key}`;
 
+async function lifecycleState(world: IsolationWorld, tenantId: string) {
+  const { rows } = await world.migrator.query<{
+    status: string;
+    subscription: string;
+    notices: string;
+  }>(
+    `SELECT t."status", s."status" AS subscription,
+            (SELECT count(*) FROM "OutboxJob" o WHERE o."tenantId" = t."id" AND o."type" = 'email'
+                AND o."idempotencyKey" LIKE '%:billing:%')::text AS notices
+       FROM "Tenant" t JOIN "Subscription" s ON s."tenantId" = t."id" WHERE t."id" = $1`,
+    [tenantId],
+  );
+  const row = rows[0]!;
+  return { status: row.status, subscription: row.subscription, notices: Number(row.notices) };
+}
+
 async function billingState(world: IsolationWorld, tenantId: string) {
   const { rows } = await world.migrator.query<{
     status: string;
@@ -327,6 +408,61 @@ async function billingState(world: IsolationWorld, tenantId: string) {
 }
 
 export const CRON_CASES: Record<string, CronCase> = {
+  "billing-lifecycle": {
+    description:
+      "Ciclo de vida por suscripcion (L11, M8-04): `system` solo lista tenants; cada uno avanza SUS plazos en SU transaccion. A (vencido hace 21 dias) llega a `site_suspended` con sus avisos; B no se toca hasta que le toque.",
+    async prepare(world) {
+      const { migrator } = world;
+      await migrator.query(`DELETE FROM "OutboxJob" WHERE "idempotencyKey" LIKE '%:billing:%'`);
+      await migrator.query("BEGIN");
+      try {
+        await migrator.query(`SELECT set_config('app.role', 'superadmin', true)`);
+        await migrator.query(
+          `UPDATE "Tenant" SET "status" = 'active' WHERE "id" = ANY($1::uuid[])`,
+          [[world.seed.a.id, world.seed.b.id]],
+        );
+        await migrator.query("COMMIT");
+      } catch (error) {
+        await migrator.query("ROLLBACK");
+        throw error;
+      }
+      // Dia 0 = 2026-10-21; al reloj de la suite (2026-11-11) pasaron 21 dias: vencen los plazos de 0, 7 y 15.
+      await migrator.query(
+        `UPDATE "Subscription" SET "status" = 'active', "currentPeriodEnd" = '2026-10-20'`,
+      );
+    },
+    async run(world, clock, tenantIds) {
+      const summary = await runBillingLifecycle(
+        { sequelize: world.sequelize, storage: world.exportStorage },
+        clock,
+        { tenantIds },
+      );
+      if (summary.tenantErrors > 0) throw new Error("billing-lifecycle fallo");
+    },
+    async verify(world) {
+      expect(
+        await lifecycleState(world, world.seed.a.id),
+        "A avanzo hasta la suspension del sitio",
+      ).toEqual({
+        status: "site_suspended",
+        subscription: "past_due",
+        notices: 3,
+      });
+      expect(await lifecycleState(world, world.seed.b.id), "B no se toco").toEqual({
+        status: "active",
+        subscription: "active",
+        notices: 0,
+      });
+    },
+    async verifyAll(world) {
+      for (const key of ["a", "b"] as const) {
+        expect(
+          await lifecycleState(world, world.seed[key].id),
+          `${key}: cada tenant avanza en SU transaccion, con sus propios avisos`,
+        ).toEqual({ status: "site_suspended", subscription: "past_due", notices: 3 });
+      }
+    },
+  },
   "billing-reconcile": {
     description:
       "Conciliacion diaria de pagos con Mercado Pago (D16, M8-03): `system` solo lista tenants; cada uno se concilia en SU transaccion por el camino del webhook. El pago perdido de A reactiva solo a A; el de B espera a su turno.",

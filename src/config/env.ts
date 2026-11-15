@@ -671,6 +671,8 @@ const WorkerEnvSchema = z
     /** Cada cuanto corre la conciliacion de pagos (ms; por defecto una vez al dia) y cuantos dias hacia atras compara. */
     WORKER_BILLING_RECONCILE_INTERVAL_MS: PositiveInt(86_400_000),
     BILLING_RECONCILE_LOOKBACK_DAYS: PositiveInt(40),
+    /** Cada cuanto corre el ciclo de vida por suscripcion (L11, M8-04) y la retencion de exportaciones (ms; por defecto 15 minutos). */
+    WORKER_BILLING_LIFECYCLE_INTERVAL_MS: PositiveInt(900_000),
   })
   .refine((env) => env.WORKER_BACKOFF_MAX_MS >= env.WORKER_BACKOFF_BASE_MS, {
     message: "WORKER_BACKOFF_MAX_MS debe ser >= WORKER_BACKOFF_BASE_MS",
@@ -698,6 +700,13 @@ const WorkerEnvSchema = z
     }
     if (env.EMAIL_SENDER) missing("EMAIL_SENDER", "no se admite en produccion (usa Resend real)");
     if (!env.MP_ACCESS_TOKEN) missing("MP_ACCESS_TOKEN", "es obligatoria en produccion");
+    // Las exportaciones a pedido (M8-04) guardan sus archivos en Cloudinary: sin la cuenta no hay donde dejarlos.
+    if (!env.CLOUDINARY_API_SECRET) {
+      missing(
+        "CLOUDINARY_API_SECRET",
+        "es obligatoria en produccion (almacen de las exportaciones)",
+      );
+    }
     if (env.MERCADOPAGO) {
       missing("MERCADOPAGO", "no se admite en produccion (usa Mercado Pago real)");
     }

@@ -11,6 +11,7 @@ import {
   warmUpPasswordHashing,
 } from "./shared/crypto/index.js";
 import { createMediaStorage } from "./integrations/cloudinary/index.js";
+import { createExportStorage } from "./integrations/export-storage/index.js";
 import { createMercadoPagoClient } from "./integrations/mercadopago/index.js";
 import { createTurnstileVerifier } from "./integrations/turnstile/index.js";
 import { createRejectionRecorder } from "./modules/metrics/metrics.rejections.js";
@@ -178,6 +179,8 @@ function main(): void {
           writePerUserPerMinute: env.LEADS_WRITE_RATE_LIMIT_USER_PER_MINUTE,
         },
       },
+      // Exportacion a pedido (M8-04): archivos privados en la cuenta de Cloudinary (falso en memoria sin credenciales).
+      exports: { storage: createExportStorage(secrets.cloudinary) },
       billing: {
         // Sin credenciales solo con NODE_ENV=test o MERCADOPAGO=fake y base local (`requireSecurityEnv`): cliente falso.
         provider: createMercadoPagoClient(secrets.mercadoPago.credentials),

@@ -6,6 +6,7 @@ import { pino } from "pino";
 import type { Sequelize } from "sequelize";
 import { createApp } from "../src/app.js";
 import { MODEL_REGISTRY, tenantColumnTables } from "../src/db/tenant-models.js";
+import { FakeExportStorage } from "../src/integrations/export-storage/index.js";
 import { FakeMercadoPagoClient } from "../src/integrations/mercadopago/index.js";
 import { FakeTurnstileVerifier } from "../src/integrations/turnstile/index.js";
 import type { SiteFeatureSource } from "../src/modules/public-site/public-site.config.js";
@@ -81,6 +82,8 @@ export interface IsolationWorld {
   readonly siteKeys: Record<TenantKey, string>;
   /** Mercado Pago FALSO que usa la app (M8-03) y el secreto con que se firman sus webhooks de prueba. */
   readonly billing: { provider: FakeMercadoPagoClient; webhookSecret: string };
+  /** Almacen FALSO de las exportaciones a pedido (M8-04). */
+  readonly exportStorage: FakeExportStorage;
   /** Contrasenas en claro de los usuarios sembrados (owner y agent de A y B, y el superadmin). */
   readonly passwords: AuthHarness["passwords"];
   /** La app de produccion (sin rutas extra). */
@@ -115,6 +118,7 @@ export async function startIsolationWorld(): Promise<IsolationWorld> {
     provider: new FakeMercadoPagoClient(),
     webhookSecret: randomBytes(24).toString("hex"),
   };
+  const exportStorage = new FakeExportStorage();
   const adminIds = {} as Record<TenantKey, string>;
   const adminEmails = {} as Record<TenantKey, string>;
   let sessions = new Map<string, string>();
@@ -153,6 +157,8 @@ export async function startIsolationWorld(): Promise<IsolationWorld> {
         metrics: {},
         // Facturacion (M8-03): rutas del panel y webhook con Mercado Pago FALSO (nunca se llama a Mercado Pago).
         billing: { provider: billing.provider, webhookSecrets: [billing.webhookSecret] },
+        // Exportacion a pedido (M8-04): rutas del backoffice con el almacen FALSO.
+        exports: { storage: exportStorage },
       },
       ...(extraRoutes ? { extraRoutes } : {}),
     });
@@ -219,6 +225,7 @@ export async function startIsolationWorld(): Promise<IsolationWorld> {
     adminEmails,
     siteKeys,
     billing,
+    exportStorage,
     get passwords() {
       return harness.passwords;
     },
@@ -268,6 +275,7 @@ export async function startIsolationWorld(): Promise<IsolationWorld> {
     async reset() {
       await harness.reset();
       billing.provider.reset();
+      exportStorage.reset();
       await prepare();
     },
     async createUser(tenant, role) {
