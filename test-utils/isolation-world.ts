@@ -30,9 +30,7 @@ import { ensureSessions } from "./sessions.js";
 export type TenantKey = "a" | "b";
 
 /** Clave del servidor del sitio comercial (`SMARTPROP_SERVER_SECRET`) de la suite: firma la IP del visitante (M10-02). */
-export const ISO_SERVER_SECRET = ["iso", "smartprop", "server", "key", "0123456789abcdef"].join(
-  "-",
-);
+export const ISO_SERVER_SECRET = "i".repeat(40);
 export type PanelRole = Extract<UserRole, "owner" | "admin" | "agent">;
 
 /** Plan de prueba: todas las features habilitadas (la suite prueba aislamiento, no planes). */
