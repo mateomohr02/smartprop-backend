@@ -522,7 +522,8 @@ describe("modulo commercial (M10-02)", () => {
       const act = (name: "read" | "archive" | "unarchive", body: object = {}) =>
         w.admin.post(`${ADMIN}/${id}/${name}`, body);
       // Una accion devuelve SOLO el estado (nunca datos personales); el detalle (con PII y auditoria) es GET /:id.
-      const result = (res: request.Response) => CommercialInquiryActionResultSchema.parse(res.body);
+      const result = (res: request.Response) =>
+        CommercialInquiryActionResultSchema.parse(res.body.data);
       const last = async () =>
         CommercialInquiryDetailResponseSchema.parse((await w.admin.get(`${ADMIN}/${id}`)).body)
           .data;
@@ -581,7 +582,7 @@ describe("modulo commercial (M10-02)", () => {
       const res = await w.admin.post(`${ADMIN}/${id}/archive`, {
         note: "Archivada directo sin leer",
       });
-      const detail = CommercialInquiryActionResultSchema.parse(res.body);
+      const detail = CommercialInquiryActionResultSchema.parse(res.body.data);
       expect(detail.readAt).not.toBeNull();
       expect(detail.archivedAt).not.toBeNull();
       expect(

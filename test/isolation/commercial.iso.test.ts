@@ -252,6 +252,7 @@ describe("CommercialInquiry · ningun endpoint ni codigo de tenant la lee", () =
     "db/tenant-models.ts",
     "db/migrations/040-commercial-inquiry.ts",
     "db/migrations/041-commercial-inquiry-indexes.ts",
+    "db/migrations/050-commercial-inquiry-rls.ts",
     "worker/jobs/anonymize-commercial-inquiries.ts",
     "worker/handlers/admin-alert.handler.ts",
     "worker/handlers/email-content.ts",
