@@ -34,23 +34,7 @@ export function validatePostBody(kind: "create" | "update"): RequestHandler {
       );
       return;
     }
-    req.body = kind === "update" ? keepOmittedStatus(req.body, result.data) : result.data;
+    req.body = result.data;
     next();
   };
-}
-
-/**
- * `UpdatePostSchema` de shared aplica `status: "draft"` por defecto a cada traduccion, y en una EDICION eso pisaria una traduccion
- * `approved` cuando el cliente no manda `status`. Aca se vuelve a quitar el valor por defecto de las traducciones cuyo `status` NO
- * viajo en el pedido (se conserva el actual). Pedido para contracts: `status` opcional sin default en el schema de actualizacion.
- */
-function keepOmittedStatus(raw: unknown, parsed: unknown): unknown {
-  const rawList = (raw as { translations?: unknown })?.translations;
-  const out = parsed as { translations?: Array<Record<string, unknown>> };
-  if (!Array.isArray(rawList) || !Array.isArray(out.translations)) return parsed;
-  out.translations.forEach((translation, index) => {
-    const sent = (rawList[index] as { status?: unknown } | undefined)?.status;
-    if (sent === undefined) delete translation.status;
-  });
-  return parsed;
 }

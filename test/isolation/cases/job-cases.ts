@@ -12,6 +12,7 @@ import { createRevalidateHandler } from "../../../src/worker/handlers/revalidate
 import { reassignMergedNeighborhoods } from "../../../src/worker/jobs/reassign-neighborhoods.js";
 import { checkMetricPartitionHorizon } from "../../../src/worker/jobs/check-metric-partition-horizon.js";
 import { createErrorLogService } from "../../../src/shared/errorlog/index.js";
+import { anonymizeCommercialInquiries } from "../../../src/worker/jobs/anonymize-commercial-inquiries.js";
 import { summarizeMetrics } from "../../../src/worker/jobs/summarize-metrics.js";
 import { FakeExportStorage, exportKeyFor } from "../../../src/integrations/export-storage/index.js";
 import { runBillingLifecycle } from "../../../src/worker/jobs/billing-lifecycle.js";
@@ -372,6 +373,24 @@ async function summaryDays(world: IsolationWorld, tenantId: string): Promise<str
   return rows.map((row) => row.day);
 }
 
+/** Ids fijos de las consultas comerciales de la suite (la tabla es global: la siembra es idempotente). */
+const OLD_INQUIRY = "c0c0c0c0-0000-4000-8000-0000000000a1";
+const RECENT_INQUIRY = "c0c0c0c0-0000-4000-8000-0000000000a2";
+
+async function verifyCommercialRetention(world: IsolationWorld): Promise<void> {
+  const { rows } = await world.migrator.query<{
+    id: string;
+    name: string | null;
+    anonymizedAt: Date | null;
+  }>(`SELECT "id","name","anonymizedAt" FROM "CommercialInquiry" WHERE "id" = ANY($1::uuid[])`, [
+    [OLD_INQUIRY, RECENT_INQUIRY],
+  ]);
+  const byId = Object.fromEntries(rows.map((row) => [row.id, row]));
+  expect(byId[OLD_INQUIRY]?.anonymizedAt, "la de mas de 90 dias se anonimiza").not.toBeNull();
+  expect(byId[OLD_INQUIRY]?.name).toBeNull();
+  expect(byId[RECENT_INQUIRY]?.anonymizedAt, "la reciente no se toca").toBeNull();
+}
+
 /** Pagos que `billing-reconcile` ve en el proveedor falso: uno aprobado por tenant (A y B), con ids propios de la suite. */
 /** Instante de la suite de crons (el mismo reloj que `jobs.iso.test.ts`). */
 const START_ISO = "2026-11-11T12:00:00.000Z";
@@ -543,6 +562,37 @@ export const CRON_CASES: Record<string, CronCase> = {
         ).toEqual({ status: "active", periodEnd: "2026-12-09", payments: "1" });
       }
     },
+  },
+  "commercial-retention": {
+    description:
+      "Retencion de consultas comerciales (M10-02, D6): tabla GLOBAL, una transaccion `system` y sin recorrer tenants; anonimiza solo las de 90 dias o mas y no toca ningun dato de A ni de B.",
+    async prepare(world) {
+      const m = world.migrator;
+      await m.query("BEGIN");
+      try {
+        await m.query(`SELECT set_config('app.role', 'system', true)`);
+        for (const [id, createdAt] of [
+          [OLD_INQUIRY, "2026-01-01T12:00:00Z"],
+          [RECENT_INQUIRY, "2026-11-10T12:00:00Z"],
+        ] as const) {
+          await m.query(
+            `INSERT INTO "CommercialInquiry" ("id","name","email","message","consentTextVersion","createdAt","updatedAt")
+             VALUES ($1,'Persona de retencion','retencion@example.com','Mensaje de retencion',1,$2,$2) ON CONFLICT DO NOTHING`,
+            [id, createdAt],
+          );
+        }
+        await m.query("COMMIT");
+      } catch (error) {
+        await m.query("ROLLBACK");
+        throw error;
+      }
+    },
+    async run(world, clock) {
+      // La tabla es global: el cron no recibe ni usa tenantes.
+      await anonymizeCommercialInquiries({ sequelize: world.sequelize }, clock);
+    },
+    verify: verifyCommercialRetention,
+    verifyAll: verifyCommercialRetention,
   },
   "metrics-summary": {
     description:

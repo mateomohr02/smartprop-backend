@@ -33,6 +33,8 @@ const READ_ALL_TABLES = Object.keys(GLOBAL_TABLES).filter((table) => table !== "
  */
 const GLOBAL_WITHOUT_RLS: Record<string, string> = {
   LoginRateLimit: "solo hashes de claves de rate limit; sin tenantId ni datos personales",
+  CommercialInquiry:
+    "consultas comerciales dirigidas a SmartProp desde smartbusiness.ar (M10-02): NO son datos de ningun tenant (sin tenantId); con datos personales anonimizados a los 90 dias. Solo `system` inserta y anonimiza y solo el superadmin gestiona (trigger commercial_inquiry_guard); ninguna ruta ni modelo de tenant la lee (prueba en commercial.iso.test.ts)",
   DailySalt:
     "sal aleatoria diaria del hash del visitante (D3, M6-02): sin tenantId ni datos personales, la misma para todos los tenants del dia (el hash ya incluye el tenantId); ningun endpoint la expone y se borra pasadas 48 h",
   Plan: "catalogo comercial de planes (D5, D14, M8-02): slug, features y precio de lista, sin tenantId ni datos personales; es el mismo para todos los tenants y el rol app solo tiene SELECT (lo carga el seed con el rol migrator)",

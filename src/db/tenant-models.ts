@@ -117,6 +117,9 @@ export const MODEL_REGISTRY = {
   // Sal diaria del hash del visitante (M6-02, migracion 021): global SIN RLS ni tenantId, solo la sal aleatoria
   // de cada dia (sin datos personales). Excepcion justificada del catalogo de aislamiento (ver catalog.iso.test).
   DailySalt: { scope: "global", appPrivileges: ["SELECT", "INSERT", "DELETE"] },
+  // Consultas comerciales a SmartProp (M10-02, migracion 040): GLOBAL sin tenant ni RLS (excepcion justificada en catalog.iso.test.ts).
+  // El rol `app` tiene SELECT e INSERT y UPDATE solo de columnas; el trigger `commercial_inquiry_guard` acota quien escribe segun `app.role`.
+  CommercialInquiry: { scope: "global", appPrivileges: ["SELECT", "INSERT"] },
   LoginRateLimit: { scope: "global" },
   Country: { scope: "global", globalRls: "read-all" },
   Province: { scope: "global", globalRls: "read-all" },

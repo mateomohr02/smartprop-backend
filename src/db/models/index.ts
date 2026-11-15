@@ -2,6 +2,7 @@ import type { Sequelize } from "sequelize";
 import { installTenantGuard } from "../tenant-guard.js";
 import { AmenityModel } from "./amenity.model.js";
 import { AuditLogModel } from "./audit-log.model.js";
+import { CommercialInquiryModel } from "./commercial-inquiry.model.js";
 import { ConsentModel } from "./consent.model.js";
 import { ContactModel } from "./contact.model.js";
 import { CountryModel } from "./country.model.js";
@@ -49,6 +50,7 @@ import { VisitModel } from "./visit.model.js";
 export {
   AmenityModel,
   AuditLogModel,
+  CommercialInquiryModel,
   ConsentModel,
   ContactModel,
   CountryModel,
@@ -141,6 +143,8 @@ export function initModels(sequelize: Sequelize) {
     PostModel,
     PostTranslationModel,
     PostListingModel,
+    // Consultas comerciales a SmartProp (M10-02): GLOBAL, sin tenant ni RLS (migracion 040); el guard no aplica.
+    CommercialInquiryModel,
     // Sal diaria del visitante (global, sin RLS): ver tenant-models.ts.
     DailySaltModel,
     // Catalogos globales (D9): sin tenantId, con RLS propia (ver tenant-models.ts y la migracion 013).

@@ -27,6 +27,8 @@ import { migration as m026 } from "./026-plans-subscriptions-features.js";
 import { migration as m027 } from "./027-payment-and-subscription-lookup.js";
 import { migration as m028 } from "./028-data-export.js";
 import { migration as m029 } from "./029-data-export-superadmin.js";
+import { migration as m040 } from "./040-commercial-inquiry.js";
+import { migration as m041 } from "./041-commercial-inquiry-indexes.js";
 
 /** Registro explicito y ordenado: funciona igual con `tsx` y con `dist/` (sin globs de archivos). */
 export const MIGRATIONS: readonly Migration[] = [
@@ -58,4 +60,6 @@ export const MIGRATIONS: readonly Migration[] = [
   m027,
   m028,
   m029,
+  m040,
+  m041,
 ];

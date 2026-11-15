@@ -30,9 +30,20 @@ import { validateTenant } from "../middlewares/validateTenant.js";
  * - `panel`:   `/api/v1/**`          JWT -> rol -> suscripcion -> feature -> body.
  * - `admin`:   `/api/v1/admin/**`    JWT de superadmin (2FA); sin suscripcion.
  * - `webhook`: `/api/v1/webhooks/**` verificacion propia del origen (obligatoria); sin tenant.
+ * - `commercial`: `/api/v1/public/commercial-*` formulario del sitio comercial de SmartProp (M10-02): sin tenant. Solo lo llama
+ *                                    el SERVIDOR de `apps/smartprop`: exige la IP del visitante firmada con
+ *                                    `SMARTPROP_SERVER_SECRET` (401 si falta o es invalida). Rate limit obligatorio por esa IP.
  * - `internal`: el resto (`/health`): infraestructura sin tenant ni sesion.
  */
-export const SURFACES = ["public", "auth", "panel", "admin", "webhook", "internal"] as const;
+export const SURFACES = [
+  "public",
+  "auth",
+  "panel",
+  "admin",
+  "webhook",
+  "commercial",
+  "internal",
+] as const;
 export type Surface = (typeof SURFACES)[number];
 
 export type HttpMethod = "get" | "post" | "put" | "patch" | "delete";
@@ -44,6 +55,7 @@ const PREFIX = {
   auth: "/api/v1/auth/",
   admin: "/api/v1/admin/",
   webhook: "/api/v1/webhooks/",
+  commercial: "/api/v1/public/commercial-",
   panel: "/api/v1/",
 } as const;
 
@@ -179,6 +191,7 @@ function describeRoute(spec: RouteSpec): RouteMeta {
   const isAuthPath = spec.path.startsWith(PREFIX.auth);
   const isAdminPath = spec.path.startsWith(PREFIX.admin);
   const isWebhookPath = spec.path.startsWith(PREFIX.webhook);
+  const isCommercialPath = spec.path.startsWith(PREFIX.commercial);
   const isApiPath = spec.path.startsWith(PREFIX.panel);
   switch (spec.surface) {
     case "public":
@@ -192,6 +205,9 @@ function describeRoute(spec: RouteSpec): RouteMeta {
       break;
     case "webhook":
       if (!isWebhookPath) fail(`un webhook debe estar bajo ${PREFIX.webhook}`);
+      break;
+    case "commercial":
+      if (!isCommercialPath) fail(`una ruta comercial debe estar bajo ${PREFIX.commercial}`);
       break;
     case "panel":
       if (!isApiPath || isPublicPath || isAuthPath || isAdminPath || isWebhookPath) {
@@ -218,7 +234,10 @@ function describeRoute(spec: RouteSpec): RouteMeta {
   // (es decir, al arrancar), no al primer abuso.
   const limits = normalizeLimits(spec);
   if (
-    (spec.surface === "public" || spec.surface === "auth" || spec.surface === "webhook") &&
+    (spec.surface === "public" ||
+      spec.surface === "auth" ||
+      spec.surface === "webhook" ||
+      spec.surface === "commercial") &&
     limits.length === 0
   ) {
     fail(`una ruta ${spec.surface} exige rateLimit`);
@@ -293,6 +312,8 @@ export interface MountContext {
   /** Cadena publica: firma HMAC (`validateSiteSignature`) y apertura de la transaccion de tenant. */
   validateSiteSignature?: RequestHandler;
   tenantTransaction?: RequestHandler;
+  /** Comercial (M10-02): exige la IP del visitante firmada por el servidor de SmartProp y la deja en `res.locals.verifiedClientIp`. */
+  verifySmartpropServer?: RequestHandler;
   /** Panel y admin: JWT + transaccion + revalidacion. */
   authenticatePanel?: RequestHandler;
   authenticateAdmin?: RequestHandler;
@@ -352,12 +373,21 @@ function buildChain(spec: RouteSpec, meta: RouteMeta, context: MountContext): Re
   const where = `${spec.method.toUpperCase()} ${spec.path}`;
   const chain: RequestHandler[] = [];
 
+  // Comercial: primero se autentica al servidor de SmartProp (sin eso no hay IP verificada que limitar).
+  if (spec.surface === "commercial") {
+    chain.push(noStore, need(context.verifySmartpropServer, "verifySmartpropServer", where));
+  }
   const limits = normalizeLimits(spec);
   if (limits.length > 0) {
     const limiter = need(context.rateLimiter, "el rate limiter", where);
     const fromSmartpropServer =
       spec.surface === "auth" || spec.surface === "panel" || spec.surface === "admin";
-    const resolveIp = fromSmartpropServer ? context.clientIp : undefined;
+    const resolveIp =
+      spec.surface === "commercial"
+        ? (req: Request) => req.res?.locals.verifiedClientIp
+        : fromSmartpropServer
+          ? context.clientIp
+          : undefined;
     for (const limit of limits) {
       chain.push(
         rateLimit({
@@ -418,6 +448,7 @@ function buildChain(spec: RouteSpec, meta: RouteMeta, context: MountContext): Re
     case "webhook":
       chain.push(spec.verify as RequestHandler);
       break;
+    case "commercial":
     case "internal":
       break;
   }

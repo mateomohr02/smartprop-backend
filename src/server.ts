@@ -167,6 +167,8 @@ function main(): void {
           duplicateWindowMs: env.METRICS_DUPLICATE_WINDOW_MS,
         },
       },
+      // M10-02: contacto comercial de SmartProp (sin tenant). Misma verificacion de Turnstile que el formulario de leads.
+      commercial: { turnstile: createTurnstileVerifier(secrets.turnstileSecret) },
       leads: {
         // Sin clave solo con NODE_ENV=test o TURNSTILE_VERIFIER=fake y base local (`requireSecurityEnv`): verificador falso.
         turnstile: createTurnstileVerifier(secrets.turnstileSecret),

@@ -35,6 +35,7 @@ const KINDS_BY_SURFACE: Record<RouteMeta["surface"], readonly RouteCase["kind"][
   public: ["public", "custom"],
   auth: ["custom"],
   webhook: ["webhook", "custom"],
+  commercial: ["custom"],
   internal: ["custom"],
 };
 

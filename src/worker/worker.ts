@@ -19,6 +19,7 @@ import { createOutboxRunner, HandlerRegistry } from "../shared/outbox/index.js";
 import { PgAdvisoryLocker } from "./advisory-lock.js";
 import { registerEmailHandlers } from "./handlers/index.js";
 import { createRevalidateHandler } from "./handlers/revalidate.handler.js";
+import { anonymizeCommercialInquiries } from "./jobs/anonymize-commercial-inquiries.js";
 import { checkMetricPartitionHorizon } from "./jobs/check-metric-partition-horizon.js";
 import { reassignMergedNeighborhoods } from "./jobs/reassign-neighborhoods.js";
 import { runBillingLifecycle } from "./jobs/billing-lifecycle.js";
@@ -239,6 +240,18 @@ async function main(): Promise<void> {
         );
         if (summary.repaired > 0 || summary.unmatched > 0 || summary.tenantErrors > 0)
           logger.info(summary, "billing reconcile pass");
+      },
+      { locker, logger },
+    ),
+  );
+  // M10-02: retencion de consultas comerciales (90 dias desde `createdAt`). Tabla global: una transaccion `system`, sin recorrer tenants.
+  tasks.push(
+    cronTask(
+      "commercial-retention",
+      env.WORKER_COMMERCIAL_RETENTION_INTERVAL_MS,
+      clock,
+      async (now) => {
+        await anonymizeCommercialInquiries({ sequelize, logger }, now);
       },
       { locker, logger },
     ),
