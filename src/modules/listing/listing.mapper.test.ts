@@ -105,6 +105,27 @@ describe("toListingListItemDto", () => {
     updatedAt: new Date("2026-11-11T12:00:00Z"),
   };
 
+  it("sin conteos (API sin resumenes) leadCount y visits30d salen null: el panel muestra '-', nunca 0", () => {
+    const dto = toListingListItemDto(base, time, () => "https://x.test/t.jpg");
+    expect(dto.leadCount).toBeNull();
+    expect(dto.visits30d).toBeNull();
+    expect(ListingListItemDtoSchema.parse(dto)).toEqual(dto);
+  });
+
+  it("con conteos los copia tal cual (0 es un valor, null es 'no disponible')", () => {
+    const withStats = toListingListItemDto(base, time, () => "https://x.test/t.jpg", {
+      leadCount: 0,
+      visits30d: 12,
+    });
+    expect(withStats).toMatchObject({ leadCount: 0, visits30d: 12 });
+    expect(ListingListItemDtoSchema.parse(withStats)).toEqual(withStats);
+    const noVisits = toListingListItemDto(base, time, () => "https://x.test/t.jpg", {
+      leadCount: 3,
+      visits30d: null,
+    });
+    expect(noVisits).toMatchObject({ leadCount: 3, visits30d: null });
+  });
+
   it("un borrador sin datos cumple el contrato (todo null)", () => {
     const dto = toListingListItemDto(base, time, () => "https://x.test/t.jpg");
     expect(ListingListItemDtoSchema.parse(dto)).toEqual(dto);

@@ -90,6 +90,10 @@ export function toListingListItemDto(
   row: ListingSearchRow,
   time: TimeContext,
   buildThumbnail: (cloudinaryId: string) => string,
+  stats: { leadCount: number | null; visits30d: number | null } = {
+    leadCount: null,
+    visits30d: null,
+  },
 ): ListingListItemDto {
   return {
     id: row.id,
@@ -107,6 +111,8 @@ export function toListingListItemDto(
     locality:
       row.localityId && row.localityName ? { id: row.localityId, name: row.localityName } : null,
     daysOnMarket: daysOnMarket(row.publishedAt, row.closedAt, time.now, time.timeZone),
+    leadCount: stats.leadCount,
+    visits30d: stats.visits30d,
     updatedAt: row.updatedAt.toISOString(),
   };
 }

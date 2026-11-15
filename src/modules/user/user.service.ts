@@ -1,6 +1,13 @@
-import type { InviteUserInput, UpdateUserInput, UserDto } from "@smartprop/shared";
+import type {
+  InviteUserInput,
+  PanelSessionDto,
+  UpdateUserInput,
+  UserDto,
+  UserLookupDto,
+} from "@smartprop/shared";
 import { Op } from "sequelize";
 import { InvitationModel } from "../../db/models/invitation.model.js";
+import { TenantModel } from "../../db/models/tenant.model.js";
 import { UserModel } from "../../db/models/user.model.js";
 import type { Clock } from "../../shared/clock/index.js";
 import { generateOpaqueToken, hashToken, verifyPassword } from "../../shared/crypto/index.js";
@@ -18,6 +25,9 @@ import type { InvitationDto, TransferOwnershipInput } from "./user.schemas.js";
 const DAY_MS = 86_400_000;
 /** Tope defensivo del listado (las inmobiliarias de este segmento tienen pocos usuarios). */
 const MAX_LISTED_USERS = 500;
+
+/** Tope del `lookup` (reasignar un lead): las inmobiliarias de este segmento tienen pocos usuarios. */
+export const MAX_LOOKUP_USERS = 200;
 
 const conflict = (message: string): CodedError => new CodedError(message, 409, "CONFLICT");
 
@@ -74,6 +84,44 @@ export function createUserService({
   });
 
   return {
+    /**
+     * `GET /session` (panel): lo minimo para operar la UI. Todo sale de la sesion verificada y del tenant del contexto
+     * (nunca del request): ids, rol y zona horaria; sin email ni nombre. El panel no admite al superadmin, asi que la
+     * sesion siempre tiene tenant.
+     */
+    async panelSession(session: SessionLocals): Promise<PanelSessionDto> {
+      const tenantId = requireTenantId();
+      const tenant = await TenantModel.findOne({
+        where: { id: tenantId },
+        attributes: ["id", "timezone"],
+      });
+      if (!tenant) throw notFound();
+      return {
+        userId: session.userId,
+        role: session.role,
+        tenantId,
+        tenant: { timezone: tenant.timezone },
+      };
+    },
+
+    /**
+     * `GET /users/lookup`: usuarios ACTIVOS del tenant con solo `id` y `name` (sin email, rol ni estado), para reasignar
+     * leads y elegir agente. Lo leen los tres roles; `GET /users` (con email y rol) sigue siendo de gestion. Orden estable
+     * (nombre, id) y tope `MAX_LOOKUP_USERS`.
+     */
+    async lookup(): Promise<UserLookupDto[]> {
+      const users = await UserModel.findAll({
+        where: { tenantId: requireTenantId(), isActive: true },
+        attributes: ["id", "name"],
+        order: [
+          ["name", "ASC"],
+          ["id", "ASC"],
+        ],
+        limit: MAX_LOOKUP_USERS,
+      });
+      return users.map((user) => ({ id: user.id, name: user.name }));
+    },
+
     /**
      * D21.4 · invitaciones PENDIENTES del tenant (sin aceptar ni vencer; las reemplazadas por una nueva al
      * reinvitar ya vencieron). El panel las muestra como "pendientes". Nunca el token ni su hash.

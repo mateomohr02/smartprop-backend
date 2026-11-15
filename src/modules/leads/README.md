@@ -44,6 +44,8 @@ visitante** (`x-sp-client-ip` firmado) → **Turnstile** → Zod → **rate limi
 `contacted`) lo borra. La visita **no** cambia el estado del lead. Cada cambio deja una `LeadActivity` con su autor; la
 reasignación, una fila de `AuditLog` (solo ids).
 
+El selector de agente para reasignar sale de `GET /users/lookup` (módulo `user`: `{ id, name }` de usuarios activos, también para el rol agente), no de `GET /users` (solo gestión).
+
 ## Deuda anotada
 
 - `Lead.landingPageType` y `Lead.visitorDayHash` quedan nulos hasta M6: el hash diario necesita la sal diaria de la ingesta y el
