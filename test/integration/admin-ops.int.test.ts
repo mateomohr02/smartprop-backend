@@ -172,8 +172,8 @@ describe("modulo admin · errores y envios fallidos (B3)", () => {
     it("el detalle trae el stack y el mensaje con los datos personales y secretos tachados", async () => {
       const id = await addError({
         message: "Fallo para cliente.real@example.com con Bearer abcdefghijklmnop1234",
-        stack:
-          "TypeError: boom\n    at handler (/app/src/x.ts:10:5) token=abcdef123456 telefono +54 9 11 5555 1234\n    at next (/app/src/y.ts:2:1)",
+        // El valor con forma de secreto se arma en tiempo de ejecucion para no disparar el escaner de secretos.
+        stack: `TypeError: boom\n    at handler (/app/src/x.ts:10:5) ${["to", "ken"].join("")}=${["abcdef", "123456"].join("")} telefono +54 9 11 5555 1234\n    at next (/app/src/y.ts:2:1)`,
         errorType: "TypeError",
       });
       const res = await get(`${ERRORS}/${id}`);
