@@ -325,6 +325,11 @@ async function seedTenant(
     `INSERT INTO "SitePreviewUse" ("tenantId","jti","expiresAt") VALUES ($1, gen_random_uuid(), now() + interval '5 minutes')`,
     [tenantId],
   );
+  await client.query(
+    `INSERT INTO "SitePreviewSession" ("tenantId","sessionHash","draft","expiresAt")
+     VALUES ($1, encode(sha256(gen_random_uuid()::text::bytea), 'hex'), '{"preview":true}'::jsonb, now() + interval '15 minutes')`,
+    [tenantId],
+  );
   const user = (role: string, email: string) =>
     id(
       client,

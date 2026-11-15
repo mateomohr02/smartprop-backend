@@ -244,6 +244,7 @@ describe("aislamiento · roles, RLS y privilegios (Postgres real, rol app)", () 
           "RefreshToken",
           "SearchEvent",
           "SearchSummary",
+          "SitePreviewSession",
           "SitePreviewUse",
           "Subscription",
           "Tenant",

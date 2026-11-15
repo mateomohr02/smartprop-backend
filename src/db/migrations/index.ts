@@ -29,6 +29,7 @@ import { migration as m032 } from "./032-onboarding-deployment.js";
 import { migration as m033 } from "./033-admin-features-policies.js";
 import { migration as m034 } from "./034-admin-errors-outbox.js";
 import { migration as m035 } from "./035-invitation-owner.js";
+import { migration as m036 } from "./036-site-preview-session.js";
 import { migration as m040 } from "./040-commercial-inquiry.js";
 import { migration as m041 } from "./041-commercial-inquiry-indexes.js";
 
@@ -64,6 +65,7 @@ export const MIGRATIONS: readonly Migration[] = [
   m033,
   m034,
   m035,
+  m036,
   m040,
   m041,
 ];

@@ -98,6 +98,8 @@ export const MODEL_REGISTRY = {
     appPrivileges: ["SELECT", "INSERT"],
   },
   SitePreviewUse: { scope: "tenant-column", appPrivileges: ["SELECT", "INSERT", "DELETE"] },
+  // Sesion de la vista previa (M9-02, migracion 036): solo el contexto de tenant de la firma del sitio; nadie fuera del tenant.
+  SitePreviewSession: { scope: "tenant-column", appPrivileges: ["SELECT", "INSERT", "DELETE"] },
   OnboardingRun: {
     scope: "tenant-column",
     superadminRead: true,

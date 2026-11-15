@@ -40,6 +40,7 @@ import { RefreshTokenModel } from "./refresh-token.model.js";
 import { RoomTypeModel } from "./room-type.model.js";
 import { SearchEventModel } from "./search-event.model.js";
 import { SearchSummaryModel } from "./search-summary.model.js";
+import { SitePreviewSessionModel } from "./site-preview-session.model.js";
 import { SitePreviewUseModel } from "./site-preview-use.model.js";
 import { TenantModel } from "./tenant.model.js";
 import { TenantSiteModel } from "./tenant-site.model.js";
@@ -88,6 +89,7 @@ export {
   RoomTypeModel,
   SearchEventModel,
   SearchSummaryModel,
+  SitePreviewSessionModel,
   SitePreviewUseModel,
   TenantModel,
   TenantSiteModel,
@@ -121,6 +123,7 @@ export function initModels(sequelize: Sequelize) {
     // Backoffice y editor del sitio (M9-02): versiones, vista previa, onboarding, checklist y despliegues.
     TenantSiteVersionModel,
     SitePreviewUseModel,
+    SitePreviewSessionModel,
     OnboardingRunModel,
     OnboardingChecklistItemModel,
     DeploymentModel,
