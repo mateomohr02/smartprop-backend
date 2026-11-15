@@ -2,6 +2,7 @@ export {
   getContext,
   requireContext,
   requireTenantId,
+  runOutsideContext,
   runWithContext,
   TenancyError,
   type ContextKind,

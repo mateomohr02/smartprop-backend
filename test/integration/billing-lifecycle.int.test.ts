@@ -169,7 +169,7 @@ describe("job billing-lifecycle (M8-04, L11)", () => {
     const waitUntilBlocked = async (): Promise<void> => {
       for (let i = 0; i < 100; i += 1) {
         const rows = await w.q<{ n: string }>(
-          `SELECT count(*)::text AS n FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND pid <> pg_backend_pid()`,
+          `SELECT count(*)::text AS n FROM pg_locks WHERE NOT granted`,
         );
         if (rows[0]!.n !== "0") return;
         await new Promise((resolve) => setTimeout(resolve, 50));
@@ -187,6 +187,8 @@ describe("job billing-lifecycle (M8-04, L11)", () => {
           w.tenantId.a,
         ]);
         const job = run([w.tenantId.a]);
+        // Si algo falla antes de liberar el bloqueo, el job no puede quedar colgado.
+        job.catch(() => undefined);
         await waitUntilBlocked();
         await m.query(
           `UPDATE "Subscription" SET "currentPeriodEnd" = '2026-12-20', "status" = 'active' WHERE "tenantId" = $1`,

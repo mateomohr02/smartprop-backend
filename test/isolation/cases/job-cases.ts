@@ -227,6 +227,11 @@ export const OUTBOX_JOB_CASES: Record<OutboxJobType, JobCase> = {
       "Exportacion a pedido (M8-04, D24): handler REAL con el almacen falso; el archivo de A lleva solo datos de A (los leads, propiedades y notas de B no aparecen) y se guarda en la carpeta de A.",
     async prepare(world) {
       for (const tenant of [world.seed.a, world.seed.b]) {
+        // Un pedido activo por tenant (D25): se quitan los pedidos de corridas anteriores (queda el sembrado, ya sin descargas).
+        await world.migrator.query(
+          `DELETE FROM "DataExport" WHERE "tenantId" = $1 AND "id" <> $2`,
+          [tenant.id, tenant.exportId],
+        );
         await world.migrator.query(
           `INSERT INTO "DataExport" ("tenantId","datasets") VALUES ($1, ARRAY['properties','listings','leads','posts'])`,
           [tenant.id],

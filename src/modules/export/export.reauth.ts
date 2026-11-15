@@ -4,7 +4,11 @@ import type { Clock } from "../../shared/clock/index.js";
 import { decodeBase32, matchTotp, totpAad, type Cipher } from "../../shared/crypto/index.js";
 import { CodedError } from "../../shared/http/errors.js";
 import { RateLimitedError, type RateLimiter } from "../../shared/ratelimit/index.js";
-import { advanceTotpStep, withSuperadminContext } from "../../shared/tenancy/index.js";
+import {
+  advanceTotpStep,
+  runOutsideContext,
+  withSuperadminContext,
+} from "../../shared/tenancy/index.js";
 import { writeAudit } from "../auth/audit.js";
 
 /** Intentos de reautenticacion por superadmin y ventana (los mismos limites que el 2FA del login). */
@@ -38,17 +42,20 @@ export function createTotpReauth(deps: ReauthDeps) {
   const { sequelize, clock, cipher, limiter, config } = deps;
 
   async function denied(userId: string, tenantId: string, exportId: string, reason: string) {
-    await withSuperadminContext(
-      sequelize,
-      () =>
-        writeAudit({
-          userId,
-          entity: "DataExport",
-          entityId: exportId,
-          action: "export.download_denied",
-          after: { tenantId, reason },
-        }),
-      { userId },
+    // FUERA del contexto del request: transaccion y conexion propias, que se confirman aunque la del request (un 4xx) revierta.
+    await runOutsideContext(() =>
+      withSuperadminContext(
+        sequelize,
+        () =>
+          writeAudit({
+            userId,
+            entity: "DataExport",
+            entityId: exportId,
+            action: "export.download_denied",
+            after: { tenantId, reason },
+          }),
+        { userId },
+      ),
     );
     return new CodedError("Codigo de verificacion invalido", 403, "FORBIDDEN");
   }

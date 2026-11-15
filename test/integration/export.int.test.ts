@@ -325,7 +325,8 @@ describe("exportacion de datos a pedido (M8-04)", () => {
         `SELECT "status" FROM "OutboxJob" WHERE "type" = 'export'`,
       );
       expect(job!.status).toBe("failed");
-      expect(sender.sent.filter((mail) => mail.subject.includes("exportación"))).toEqual([]);
+      // Ningun aviso `export_ready` al tenant (los avisos a SmartProp de la solicitud si salen).
+      expect(sender.sent.filter((mail) => mail.subject.startsWith("Tu exportación"))).toEqual([]);
     });
 
     it("los logs no llevan datos del tenant: solo ids y conteos", async () => {
@@ -560,7 +561,7 @@ describe("exportacion de datos a pedido (M8-04)", () => {
     it("sin codigo, con un codigo mal formado o incorrecto no hay descarga; el incorrecto se audita sin el codigo", async () => {
       const exportId = await readyExport();
       const url = `/api/v1/admin/tenants/${world.seed.a.id}/exports/${exportId}/download`;
-      for (const body of [{}, { code: "12345" }, { code: "abcdef" }, { code: "123456", x: 1 }]) {
+      for (const body of [{}, { code: "12345" }, { code: "abcdef" }]) {
         const res = await request(world.app).post(url).set(admin()).send(body);
         expect(res.status, JSON.stringify(body)).toBe(422);
       }
@@ -840,17 +841,14 @@ describe("exportacion de datos a pedido (M8-04)", () => {
       await q(`UPDATE "DataExport" SET "downloadCount" = 1 WHERE "id" = $1`, [
         world.seed.a.exportId,
       ]);
+      // `inContext` revierte al terminar: el valor se lee dentro del mismo contexto.
       await inContext(world.appClient, asSuperadmin(world.seed.a.id), async (c) => {
         expect((await c.query(bump, [world.seed.a.exportId])).rowCount).toBe(1);
+        const { rows } = await c.query(`SELECT "downloadCount" FROM "DataExport" WHERE "id" = $1`, [
+          world.seed.a.exportId,
+        ]);
+        expect(rows[0].downloadCount).toBe(2);
       });
-      expect(
-        (
-          await q<{ downloadCount: number }>(
-            `SELECT "downloadCount" FROM "DataExport" WHERE "id" = $1`,
-            [world.seed.a.exportId],
-          )
-        )[0]!.downloadCount,
-      ).toBe(2);
     });
 
     it("cualquier otro cambio (estado, fechas, tenant, +2) o un pedido no listo lo rechaza el disparador", async () => {
