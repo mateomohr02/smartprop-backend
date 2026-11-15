@@ -3,6 +3,7 @@ import type { RouteCase } from "../engine/cases.js";
 import { ADMIN_CASES, ADMIN_PUBLIC_CASES } from "./admin-cases.js";
 import { AUTH_CASES } from "./auth-cases.js";
 import { BLOG_CASES } from "./blog-cases.js";
+import { COMMERCIAL_CASES } from "./commercial-cases.js";
 import { CATALOG_ADMIN_CASES, CATALOG_CASES } from "./catalog-cases.js";
 import { MEDIA_CASES } from "./media-cases.js";
 import { INVENTORY_CASES } from "./inventory-cases.js";
@@ -52,6 +53,7 @@ export const ROUTE_CASES: Record<string, RouteCase> = {
   ...METRICS_PANEL_CASES,
   ...PANEL_CLOSURE_CASES,
   ...BLOG_CASES,
+  ...COMMERCIAL_CASES,
   "GET /api/v1/users": {
     kind: "panel",
     expectOwnMarkers: (world) => [world.seed.a.ownerEmail],

@@ -35,6 +35,7 @@ const KINDS_BY_SURFACE: Record<RouteMeta["surface"], readonly RouteCase["kind"][
   public: ["public", "custom"],
   auth: ["custom"],
   webhook: ["webhook", "custom"],
+  commercial: ["custom"],
   internal: ["custom"],
 };
 
@@ -437,8 +438,14 @@ export async function runAdminCase(
       out.push(`${key} [superadmin]: la respuesta no contiene ${marker}; el control es vacuo`);
     }
   }
-  const allowed = new Set(entry.mayChange ?? []);
+  // `mayChange` vale solo para el tenant OBJETIVO; el otro no puede cambiar nada.
+  const target =
+    entry.target ??
+    (["a", "b"] as const).find((tenant) => Object.values(values).includes(world.seed[tenant].id)) ??
+    null;
+  const mayChange = new Set(entry.mayChange ?? []);
   for (const tenant of ["a", "b"] as const) {
+    const allowed = tenant === target ? mayChange : new Set<string>();
     const after = await snapshotTenant(world.migrator, world.seed[tenant].id);
     const changed = diffSnapshots(before[tenant], after).filter(
       (item) => !allowed.has(item.split(" ")[0]!),

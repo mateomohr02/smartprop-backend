@@ -126,8 +126,7 @@ export const ADMIN_CASES: Record<string, AdminCase> = {
     kind: "admin",
     params: idOfA,
     body: { features: [] },
-    // 503 mientras las tablas de planes (M8) no existan en la base; 200 con ellas.
-    ownStatus: [200, 503],
+    ownStatus: [200],
     mayChange: ["OutboxJob", "TenantFeature"],
   },
   "PUT /api/v1/admin/tenants/:id/email-sender": {
@@ -184,6 +183,7 @@ export const ADMIN_CASES: Record<string, AdminCase> = {
   },
   "POST /api/v1/admin/errors/:id/resolve": {
     kind: "admin",
+    target: "a",
     params: async (world) => ({ id: await errorOfA(world, "open") }),
     body: { note: "Resuelto en la prueba de aislamiento" },
     mayChange: ["ErrorLog"],
@@ -191,6 +191,7 @@ export const ADMIN_CASES: Record<string, AdminCase> = {
   },
   "POST /api/v1/admin/errors/:id/reopen": {
     kind: "admin",
+    target: "a",
     params: async (world) => ({ id: await errorOfA(world, "resolved") }),
     body: { note: "Reabierto en la prueba de aislamiento" },
     mayChange: ["ErrorLog"],
@@ -207,6 +208,7 @@ export const ADMIN_CASES: Record<string, AdminCase> = {
   },
   "POST /api/v1/admin/outbox/:id/retry": {
     kind: "admin",
+    target: "a",
     params: async (world) => ({ id: await failedJobOfA(world) }),
     body: { note: "Reintento de la prueba de aislamiento" },
     mayChange: ["OutboxJob"],
@@ -228,8 +230,18 @@ export const ADMIN_CASES: Record<string, AdminCase> = {
   },
   "PATCH /api/v1/admin/tenants/:id/site/draft": {
     kind: "admin",
-    params: idOfA,
-    body: { config: defaultSiteConfig({ brandName: "Borrador del caso de aislamiento" }) },
+    params: async (world) => {
+      await world.migrator.query(
+        `UPDATE "TenantSite" SET "draftUpdatedAt" = '2026-11-10T12:00:00Z' WHERE "tenantId" = $1`,
+        [world.seed.a.id],
+      );
+      return idOfA(world);
+    },
+    // La semilla publica en 2026-11-10T12:00:00Z y `params` fija `draftUpdatedAt` a esa fecha: es la que lleva `expectedUpdatedAt`.
+    body: {
+      config: defaultSiteConfig({ brandName: "Borrador del caso de aislamiento" }),
+      expectedUpdatedAt: "2026-11-10T12:00:00.000Z",
+    },
     mayChange: ["TenantSite"],
     expectMarkers: () => ["Borrador del caso de aislamiento"],
   },

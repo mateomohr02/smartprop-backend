@@ -21,7 +21,10 @@ const SUPERADMIN_TABLES = [
   "OnboardingChecklistItem",
   "OnboardingRun",
   "OutboxJob",
+  // M8 (026) + M9-02 (033): el backoffice lee suscripciones y features; escribe solo `TenantFeature`.
+  "Subscription",
   "Tenant",
+  "TenantFeature",
   "TenantSite",
   "TenantSiteVersion",
 ];
@@ -242,7 +245,9 @@ describe("aislamiento · roles, RLS y privilegios (Postgres real, rol app)", () 
           "SearchEvent",
           "SearchSummary",
           "SitePreviewUse",
+          "Subscription",
           "Tenant",
+          "TenantFeature",
           "TenantSite",
           "TenantSiteVersion",
           "User",
@@ -478,7 +483,7 @@ describe("aislamiento · roles, RLS y privilegios (Postgres real, rol app)", () 
       }
     });
 
-    it("las politicas de superadmin: lectura, su AuditLog, sus propias filas y Tenant; nunca DELETE", async () => {
+    it("las politicas de superadmin: lectura, su AuditLog, sus propias filas y Tenant; DELETE solo de TenantFeature", async () => {
       const { rows } = await migrator.query<{ tablename: string; cmd: string }>(
         `SELECT tablename, cmd FROM pg_policies
          WHERE schemaname = 'public' AND policyname LIKE 'superadmin_%' ORDER BY tablename`,
@@ -505,6 +510,12 @@ describe("aislamiento · roles, RLS y privilegios (Postgres real, rol app)", () 
           "RefreshToken:SELECT",
           "RefreshToken:UPDATE",
           "Tenant:ALL",
+          "Subscription:SELECT", // M8 (026): superadmin_read
+          // M9-02 (033): el superadmin administra add-ons y features a medida; un tenant no.
+          "TenantFeature:DELETE",
+          "TenantFeature:INSERT",
+          "TenantFeature:SELECT",
+          "TenantFeature:UPDATE",
           "TenantSite:INSERT", // M9-02: el editor del sitio (D1.7)
           "TenantSite:SELECT",
           "TenantSite:UPDATE",

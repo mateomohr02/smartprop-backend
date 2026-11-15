@@ -33,6 +33,7 @@ import { startPostgres, type TestPostgres } from "../../test-utils/postgres.js";
 const EXPECTED_TABLES = [
   "Amenity",
   "AuditLog",
+  "CommercialInquiry",
   "Consent",
   "Contact",
   "Country",

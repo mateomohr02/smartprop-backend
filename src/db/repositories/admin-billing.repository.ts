@@ -27,8 +27,9 @@ export interface AdminBillingSource {
   findSubscription(tenantId: string): Promise<SubscriptionInfo | null>;
   listFeatureOverrides(tenantId: string): Promise<TenantFeatureDto[]>;
   /**
-   * Reemplaza los add-ons y features a medida del tenant por la lista dada (las filas `source = 'plan'` no se
-   * tocan). Devuelve `false` si el backoffice no puede escribirlas (M8 todavia no esta desplegado).
+   * Reemplaza los add-ons y features a medida del tenant por la lista dada. Las filas `source = 'plan'` NO se tocan
+   * (ni se borran ni se pisan: el `DO UPDATE` lleva `WHERE source <> 'plan'`); el servicio ademas rechaza con 409 las
+   * claves que el plan ya otorga.
    */
   replaceFeatureOverrides(
     tenantId: string,
@@ -38,28 +39,15 @@ export interface AdminBillingSource {
       source: "addon" | "custom";
       config: Record<string, string | number | boolean | null>;
     }>,
-  ): Promise<boolean>;
+  ): Promise<void>;
 }
 
 /**
- * Sin M8 (tablas ausentes) el backoffice funciona igual: nadie tiene plan ni features y no se pueden escribir
- * add-ons. Es la tolerancia de *expand/contract* (D4) frente a una base que todavia no tiene las tablas.
+ * Adaptador SQL sobre `Plan`, `Subscription` y `TenantFeature` (migracion 026 de M8, que siempre corre antes que las de M9:
+ * orden numerico). La migracion 033 falla si falta alguna. Politicas: `Plan` es global (solo SELECT para `app`);
+ * `Subscription` y `TenantFeature` tienen `superadmin_read` (026) y la escritura de `TenantFeature` es de la 033.
  */
 export function createSqlAdminBillingSource(sequelize: Sequelize): AdminBillingSource {
-  let tablesPresent = false;
-
-  async function present(): Promise<boolean> {
-    if (tablesPresent) return true;
-    const rows = await query<{ ok: boolean }>(
-      `SELECT (to_regclass('public."Plan"') IS NOT NULL
-               AND to_regclass('public."Subscription"') IS NOT NULL
-               AND to_regclass('public."TenantFeature"') IS NOT NULL) AS ok`,
-      [],
-    );
-    tablesPresent = rows[0]?.ok === true;
-    return tablesPresent;
-  }
-
   function query<T extends object>(sql: string, bind: unknown[]): Promise<T[]> {
     const { transaction } = requireContext();
     return sequelize.query<T>(sql, { bind, type: QueryTypes.SELECT, transaction });
@@ -68,7 +56,7 @@ export function createSqlAdminBillingSource(sequelize: Sequelize): AdminBillingS
   return {
     async planSlugs(tenantIds) {
       const out = new Map<string, PlanSlug>();
-      if (tenantIds.length === 0 || !(await present())) return out;
+      if (tenantIds.length === 0) return out;
       const rows = await query<{ tenantId: string; slug: PlanSlug }>(
         `SELECT s."tenantId", p."slug" FROM "Subscription" s JOIN "Plan" p ON p."id" = s."planId"
          WHERE s."tenantId" = ANY($1::uuid[])`,
@@ -79,7 +67,6 @@ export function createSqlAdminBillingSource(sequelize: Sequelize): AdminBillingS
     },
 
     async tenantIdsWithPlan(planSlug) {
-      if (!(await present())) return [];
       const rows = await query<{ tenantId: string }>(
         `SELECT s."tenantId" FROM "Subscription" s JOIN "Plan" p ON p."id" = s."planId" WHERE p."slug" = $1`,
         [planSlug],
@@ -88,7 +75,6 @@ export function createSqlAdminBillingSource(sequelize: Sequelize): AdminBillingS
     },
 
     async findSubscription(tenantId) {
-      if (!(await present())) return null;
       const rows = await query<{
         planSlug: PlanSlug;
         status: AdminSubscriptionSummaryDto["status"];
@@ -121,7 +107,6 @@ export function createSqlAdminBillingSource(sequelize: Sequelize): AdminBillingS
     },
 
     async listFeatureOverrides(tenantId) {
-      if (!(await present())) return [];
       return query<TenantFeatureDto>(
         `SELECT "featureKey", "enabled", "source", "config" FROM "TenantFeature"
          WHERE "tenantId" = $1 ORDER BY "featureKey"`,
@@ -130,7 +115,6 @@ export function createSqlAdminBillingSource(sequelize: Sequelize): AdminBillingS
     },
 
     async replaceFeatureOverrides(tenantId, rows) {
-      if (!(await present())) return false;
       const keys = rows.map((row) => row.featureKey);
       const { transaction } = requireContext();
       await sequelize.query(
@@ -143,14 +127,14 @@ export function createSqlAdminBillingSource(sequelize: Sequelize): AdminBillingS
            VALUES ($1, $2, $3, $4, $5::jsonb)
            ON CONFLICT ("tenantId", "featureKey")
            DO UPDATE SET "enabled" = EXCLUDED."enabled", "source" = EXCLUDED."source",
-                         "config" = EXCLUDED."config", "updatedAt" = now()`,
+                         "config" = EXCLUDED."config", "updatedAt" = now()
+           WHERE "TenantFeature"."source" <> 'plan'`,
           {
             bind: [tenantId, row.featureKey, row.enabled, row.source, JSON.stringify(row.config)],
             transaction,
           },
         );
       }
-      return true;
     },
   };
 }

@@ -77,7 +77,12 @@ describe("modulo site-editor · borrador, publicacion, rollback y vista previa (
     const current = await draftOf(id);
     const config = { ...structuredClone(current.config), ...extra };
     config.brand = { ...config.brand, name: brandName };
-    const res = await send("patch", site(id, "/draft"), { config });
+    const res = await send("patch", site(id, "/draft"), {
+      config,
+      ...(current.hasUnpublishedChanges || current.publishedVersion !== null
+        ? { expectedUpdatedAt: current.updatedAt }
+        : {}),
+    });
     expect(res.status, JSON.stringify(res.body)).toBe(200);
     return SiteDraftResponseSchema.parse(res.body).data;
   }
@@ -159,7 +164,10 @@ describe("modulo site-editor · borrador, publicacion, rollback y vista previa (
         props: { title: { es: "Del blog" }, maxItems: 3 },
       };
       const config = { ...current.config, sections: [...current.config.sections, blog] };
-      const denied = await send("patch", site(a, "/draft"), { config });
+      const denied = await send("patch", site(a, "/draft"), {
+        config,
+        expectedUpdatedAt: current.updatedAt,
+      });
       expect(denied.status).toBe(422);
       expect(errorOf(denied).errors?.[0]).toMatchObject({
         field: "sections.2.enabled",
@@ -167,7 +175,10 @@ describe("modulo site-editor · borrador, publicacion, rollback y vista previa (
       });
 
       w.billing.setPlan(a, "premium", ["i18n", "blog"]);
-      const allowed = await send("patch", site(a, "/draft"), { config });
+      const allowed = await send("patch", site(a, "/draft"), {
+        config,
+        expectedUpdatedAt: current.updatedAt,
+      });
       expect(allowed.status, JSON.stringify(allowed.body)).toBe(200);
       expect(SiteDraftResponseSchema.parse(allowed.body).data.featureIssues).toEqual([]);
 
@@ -180,6 +191,35 @@ describe("modulo site-editor · borrador, publicacion, rollback y vista previa (
       ]);
       // ...y publicar ese borrador se rechaza hasta que se corrija.
       expect((await send("post", site(a, "/publish"), {})).status).toBe(422);
+    });
+
+    it("con un borrador ya guardado, expectedUpdatedAt es obligatorio (422); sin borrador previo no hace falta", async () => {
+      const current = await draftOf(a);
+      const missing = await send("patch", site(a, "/draft"), { config: current.config });
+      expect(missing.status).toBe(422);
+      expect(errorOf(missing).errors?.[0]).toMatchObject({ field: "expectedUpdatedAt" });
+      expect((await row("TenantSite", a)).draftUpdatedBy).toBeNull();
+      // Sin fila ni borrador (tenant en provisioning) el primer guardado no lo exige.
+      await w.q(`DELETE FROM "TenantSiteVersion" WHERE "tenantId" = $1`, [b]);
+      await w.q(`DELETE FROM "TenantSite" WHERE "tenantId" = $1`, [b]);
+      w.billing.setPlan(b, "premium", ["i18n"]);
+      expect((await send("patch", site(b, "/draft"), { config: current.config })).status).toBe(200);
+    });
+
+    it("dos primeros guardados simultaneos de un tenant sin fila: uno crea y el otro recibe 409 (no 500)", async () => {
+      const current = await draftOf(a);
+      await w.q(`DELETE FROM "TenantSiteVersion" WHERE "tenantId" = $1`, [b]);
+      await w.q(`DELETE FROM "TenantSite" WHERE "tenantId" = $1`, [b]);
+      w.billing.setPlan(b, "premium", ["i18n"]);
+      const statuses = (
+        await Promise.all([
+          send("patch", site(b, "/draft"), { config: current.config }),
+          send("patch", site(b, "/draft"), { config: current.config }),
+        ])
+      ).map((r) => r.status);
+      expect(statuses.every((code) => code === 200 || code === 409)).toBe(true);
+      expect(statuses).toContain(200);
+      expect(await w.q(`SELECT 1 FROM "TenantSite" WHERE "tenantId" = $1`, [b])).toHaveLength(1);
     });
 
     it("expectedUpdatedAt evita pisar el guardado de otro superadmin (409)", async () => {

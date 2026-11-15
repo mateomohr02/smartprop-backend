@@ -13,6 +13,7 @@ import {
   computeTenantHealth,
   domainUniquenessKey,
   emailStatusAfterSenderChange,
+  featuresFromSnapshot,
   initialOnboardingSteps,
   reasonForAdminStatus,
   releaseBranchForWave,
@@ -509,14 +510,29 @@ export function createAdminTenantService({ tenants, billing, clock }: AdminTenan
       input: UpdateTenantFeatures,
     ): Promise<AdminTenantFeaturesDto> {
       await findTenant(id, true);
-      const written = await billing.replaceFeatureOverrides(id, input.features);
-      if (!written) {
+      // Lo que el plan ya otorga (snapshot o filas `plan`) no se vuelve a cargar como add-on ni se pisa.
+      const subscription = await billing.findSubscription(id);
+      const granted = new Set<string>([
+        ...featuresFromSnapshot(subscription?.featuresSnapshot ?? null),
+        ...(await billing.listFeatureOverrides(id))
+          .filter((row) => row.source === "plan")
+          .map((row) => row.featureKey),
+      ]);
+      const clashes = input.features
+        .map((row, index) => ({ row, index }))
+        .filter(({ row }) => granted.has(row.featureKey));
+      if (clashes.length > 0) {
         throw new CodedError(
-          "Las funcionalidades por cliente todavia no estan disponibles",
-          503,
-          "SERVICE_UNAVAILABLE",
+          "El plan del cliente ya incluye esas funcionalidades",
+          409,
+          "CONFLICT",
+          clashes.map(({ index }) => ({
+            field: `features.${String(index)}.featureKey`,
+            message: "El plan del cliente ya incluye esta funcionalidad",
+          })),
         );
       }
+      await billing.replaceFeatureOverrides(id, input.features);
       await enqueueSiteRevalidation({ tenantId: id, event: "site.features_changed" }, clock);
       await auditAdmin(actor, {
         action: ADMIN_AUDIT_ACTIONS.tenantFeaturesUpdate,

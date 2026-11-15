@@ -4,6 +4,7 @@ import {
   PreviewTokenSchema,
   checkPreviewClaims,
 } from "@smartprop/shared";
+import { createHmac } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { derivePreviewKey, issuePreviewToken, verifyPreviewToken } from "./site-preview.token.js";
 
@@ -86,5 +87,12 @@ describe("token de la vista previa (L07)", () => {
       ok: false,
       reason: "wrong_tenant",
     });
+  });
+
+  it("la firma cubre el tipo y la audiencia: un HMAC solo del contenido (sin ellos) no vale", () => {
+    const { token } = issuePreviewToken({ key, tenantId: TENANT, now: NOW });
+    const payload = token.split(".")[0]!;
+    const bare = createHmac("sha256", key).update(payload).digest("base64url");
+    expect(verifyPreviewToken(key, `${payload}.${bare}`)).toBeNull();
   });
 });

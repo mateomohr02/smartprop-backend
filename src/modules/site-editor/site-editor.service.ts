@@ -22,7 +22,7 @@ import {
   type TenantSiteVersionDetailDto,
   type TenantSiteVersionDto,
 } from "@smartprop/shared";
-import { Op } from "sequelize";
+import { Op, UniqueConstraintError } from "sequelize";
 import { TenantSiteModel } from "../../db/models/tenant-site.model.js";
 import { TenantSiteVersionModel } from "../../db/models/tenant-site-version.model.js";
 import { TenantModel } from "../../db/models/tenant.model.js";
@@ -217,20 +217,39 @@ export function createSiteEditorService({ billing, clock, previewKey }: SiteEdit
       const features = await effectiveFeatures(tenantId);
       assertPlanAllows(input.config, features);
       const site = await findSite(tenantId, true);
+      // Con un borrador ya guardado, `expectedUpdatedAt` es OBLIGATORIO: sin el, dos superadmins se pisarian a ciegas.
+      if (site?.draftConfig && input.expectedUpdatedAt === undefined) {
+        throw new CodedError("Datos invalidos", 422, "VALIDATION_ERROR", [
+          {
+            field: "expectedUpdatedAt",
+            message: "Indica la fecha del borrador que estas editando (expectedUpdatedAt)",
+          },
+        ]);
+      }
       assertFresh(site, input.expectedUpdatedAt);
       const now = clock.now();
-      const saved =
-        site ??
-        (await TenantSiteModel.create({
-          tenantId,
-          draftConfig: input.config,
-          publishedConfig: null,
-          publishedVersion: 0,
-          publishedAt: null,
-          draftUpdatedAt: now,
-          draftUpdatedBy: actor.userId,
-          draftBasedOnVersion: 0,
-        }));
+      let created: TenantSiteModel | null = null;
+      if (!site) {
+        try {
+          created = await TenantSiteModel.create({
+            tenantId,
+            draftConfig: input.config,
+            publishedConfig: null,
+            publishedVersion: 0,
+            publishedAt: null,
+            draftUpdatedAt: now,
+            draftUpdatedBy: actor.userId,
+            draftBasedOnVersion: 0,
+          });
+        } catch (error) {
+          // Otro superadmin creo la fila entre la lectura y el INSERT (la PK es el tenant): que recargue.
+          if (error instanceof UniqueConstraintError) {
+            throw conflict("El borrador cambio mientras lo editabas: recargalo y volve a intentar");
+          }
+          throw error;
+        }
+      }
+      const saved = site ?? (created as TenantSiteModel);
       if (site) {
         site.set({
           draftConfig: input.config,

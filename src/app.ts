@@ -1,5 +1,6 @@
+import { randomBytes } from "node:crypto";
 import cors from "cors";
-import express, { type Express } from "express";
+import express, { type Express, type RequestHandler } from "express";
 import helmet from "helmet";
 import { pinoHttp } from "pino-http";
 import type { Logger } from "pino";
@@ -14,7 +15,6 @@ import {
   type AdminBillingSource,
 } from "./db/repositories/admin-billing.repository.js";
 import { registerSiteEditorRoutes } from "./modules/site-editor/site-editor.routes.js";
-import { derivePreviewKey } from "./modules/site-editor/site-preview.token.js";
 import { registerCatalogAdminRoutes } from "./modules/catalog/catalog-admin.routes.js";
 import type { CatalogReferenceRegistry } from "./modules/catalog/catalog-references.js";
 import type { CatalogConfig } from "./modules/catalog/catalog.config.js";
@@ -30,6 +30,8 @@ import type { TurnstileVerifier } from "./integrations/turnstile/index.js";
 import type { MediaConfig } from "./modules/media/media.config.js";
 import { registerMediaRoutes } from "./modules/media/media.routes.js";
 import type { LeadsConfig } from "./modules/leads/leads.config.js";
+import { registerCommercialRoutes } from "./modules/commercial/commercial.routes.js";
+import type { CommercialConfig } from "./modules/commercial/commercial.config.js";
 import { registerLeadRoutes } from "./modules/leads/leads.routes.js";
 import type { InventoryConfig } from "./modules/listing/listing.config.js";
 import { registerListingRoutes } from "./modules/listing/listing.routes.js";
@@ -55,7 +57,8 @@ import { SystemClock, type Clock } from "./shared/clock/index.js";
 import type { Cipher } from "./shared/crypto/index.js";
 import { normalizeRoute } from "./shared/errorlog/fingerprint.js";
 import type { ErrorRecorder } from "./shared/errorlog/errorlog.service.js";
-import { createClientIpResolver } from "./shared/http/client-ip.js";
+import { createClientIpResolver, createVerifiedClientIpResolver } from "./shared/http/client-ip.js";
+import { unauthorized } from "./shared/http/errors.js";
 import { captureRawBody } from "./shared/http/raw-body.js";
 import { createRouteRegistry, type RouteRegistry } from "./shared/http/route-registry.js";
 import type { ChallengeService, JwtService } from "./shared/jwt/index.js";
@@ -123,12 +126,18 @@ export interface SecurityDeps {
    * `server.ts` siempre lo pasa.
    */
   leads?: { turnstile: TurnstileVerifier; config?: Partial<LeadsConfig> };
+  /**
+   * Contacto comercial de SmartProp (M10-02): `POST /public/commercial-inquiries` y el backoffice. `turnstile` es el verificador de
+   * Cloudflare (real o falso). Exige `smartpropServerSecrets` (el sitio comercial firma la IP del visitante con esa clave); sin
+   * eso o sin esto las rutas no se registran (arneses que no las prueban); `server.ts` siempre lo pasa.
+   */
+  commercial?: { turnstile: TurnstileVerifier; config?: Partial<CommercialConfig> };
   /** Ajustes del modulo `blog` (M7-02: limites de escritura y de firma de imagenes). Opcional: hay valores por defecto. */
   blog?: Partial<BlogConfig>;
   /**
    * Backoffice de inmobiliarias y editor del sitio (M9-02): `/admin/tenants/**` y `POST /public/site/preview`. `billing`
-   * es el puerto a planes y features (por defecto, el adaptador SQL sobre las tablas de M8); `previewKey` firma el token
-   * de la vista previa (por defecto se deriva de `rateLimitSalt`; `server.ts` pasa una derivada del secreto del JWT).
+   * es el puerto a planes y features (por defecto, el adaptador SQL sobre las tablas de M8); `sitePreview.key` firma el token
+   * de la vista previa (de SITE_PREVIEW_SECRET; obligatoria salvo `NODE_ENV=test`, que usa una aleatoria).
    */
   admin?: { billing?: AdminBillingSource; config?: Partial<AdminConfig> };
   sitePreview?: { key: Buffer };
@@ -234,7 +243,7 @@ export function registerModuleRoutes(
   registerSiteEditorRoutes(registry, {
     sequelize: security.sequelize,
     clock: deps.clock,
-    previewKey: security.sitePreview?.key ?? derivePreviewKey(security.rateLimitSalt),
+    previewKey: resolvePreviewKey(security, deps.nodeEnv),
     billing: adminBilling,
     features: security.publicSite?.features,
     config: security.admin?.config,
@@ -330,7 +339,27 @@ export function registerModuleRoutes(
       rejections: leadRejections,
     });
   }
+  // M10-02: contacto comercial de SmartProp (sin tenant): solo con la clave del servidor del sitio comercial.
+  if (security.commercial && security.smartpropServerSecrets?.length) {
+    registerCommercialRoutes(registry, {
+      sequelize: security.sequelize,
+      clock: deps.clock,
+      limiter: rateLimiter,
+      turnstile: security.commercial.turnstile,
+      config: security.commercial.config,
+    });
+  }
   return { observability: auth.observability };
+}
+
+/**
+ * Clave de la vista previa: la de `security.sitePreview` (SITE_PREVIEW_SECRET). Sin ella solo `NODE_ENV=test` arma una
+ * efimera; en cualquier otro entorno no se arranca (no hay fallback derivado de otro secreto).
+ */
+function resolvePreviewKey(security: SecurityDeps, nodeEnv: string): Buffer {
+  if (security.sitePreview) return security.sitePreview.key;
+  if (nodeEnv === "test") return randomBytes(32);
+  throw new Error("SITE_PREVIEW_SECRET es obligatoria: falta `security.sitePreview`");
 }
 
 /** Cuenta (sin datos personales) las cabeceras de IP firmada presentes pero invalidas, si hay modulo de auth. */
@@ -339,6 +368,21 @@ function observeIfAvailable(
   observability: AuthObservability | undefined,
 ): ReturnType<typeof createClientIpResolver> {
   return observability ? observeClientIp(resolver, observability) : resolver;
+}
+
+/** 401 si el pedido no trae la IP del visitante firmada por el servidor de SmartProp; si no, la deja en `res.locals` (solo en memoria). */
+function verifySmartpropServer(
+  resolver: ReturnType<typeof createVerifiedClientIpResolver>,
+): RequestHandler {
+  return (req, res, next) => {
+    const ip = resolver(req);
+    if (ip === undefined) {
+      next(unauthorized());
+      return;
+    }
+    res.locals.verifiedClientIp = ip;
+    next();
+  };
 }
 
 /** Construye la app sin escuchar en un puerto (para Supertest). */
@@ -408,6 +452,17 @@ export function createApp({
               clock,
             }),
             moduleRoutes?.observability,
+          ),
+        }
+      : {}),
+    ...(security?.smartpropServerSecrets?.length
+      ? {
+          // Contacto comercial: la IP del visitante tiene que venir firmada por el servidor de SmartProp (nunca `req.ip`).
+          verifySmartpropServer: verifySmartpropServer(
+            createVerifiedClientIpResolver({
+              secrets: security.smartpropServerSecrets,
+              clock,
+            }),
           ),
         }
       : {}),

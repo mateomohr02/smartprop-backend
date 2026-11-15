@@ -494,7 +494,7 @@ describe("modulo admin · backoffice de inmobiliarias (B1)", () => {
       ).toEqual([]);
     });
 
-    it("valida el cuerpo (estricto, sin tenantId, sin repetidos, origen add-on o a medida) y responde 503 sin planes", async () => {
+    it("valida el cuerpo (estricto, sin tenantId, sin repetidos, origen add-on o a medida)", async () => {
       for (const body of [
         { features: [], tenantId: b },
         { features: [{ featureKey: "blog", enabled: true, source: "plan", config: {} }] },
@@ -508,9 +508,31 @@ describe("modulo admin · backoffice de inmobiliarias (B1)", () => {
       ]) {
         expect((await send("put", `${TENANTS}/${a}/features`, body)).status).toBe(422);
       }
-      w.billing.writable = false;
-      const unavailable = await send("put", `${TENANTS}/${a}/features`, { features: [] });
-      expect(unavailable.status).toBe(503);
+    });
+
+    it("no pisa lo que el plan ya otorga: las claves del plan se rechazan con 409 y las filas source=plan se conservan", async () => {
+      w.billing.setPlan(a, "premium", ["blog"]);
+      w.billing.overrides.set(a, [
+        { featureKey: "i18n", enabled: true, source: "plan", config: {} },
+      ]);
+      for (const featureKey of ["blog", "i18n"]) {
+        const res = await send("put", `${TENANTS}/${a}/features`, {
+          features: [{ featureKey, enabled: false, source: "addon", config: {} }],
+        });
+        expect(res.status, featureKey).toBe(409);
+        expect(errorOf(res).errors?.[0]).toMatchObject({ field: "features.0.featureKey" });
+      }
+      // Una clave que el plan NO otorga se carga; la fila `plan` sigue intacta.
+      const ok = await send("put", `${TENANTS}/${a}/features`, {
+        features: [{ featureKey: "metrics.segmented", enabled: true, source: "addon", config: {} }],
+      });
+      expect(ok.status, JSON.stringify(ok.body)).toBe(200);
+      expect(w.billing.overrides.get(a)).toEqual(
+        expect.arrayContaining([
+          { featureKey: "i18n", enabled: true, source: "plan", config: {} },
+          expect.objectContaining({ featureKey: "metrics.segmented", source: "addon" }),
+        ]),
+      );
     });
 
     it("el remitente debe ser del dominio del tenant; un dominio de email verificado exige remitente", async () => {

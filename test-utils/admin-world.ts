@@ -30,7 +30,6 @@ import {
 export class FakeAdminBilling implements AdminBillingSource {
   readonly subscriptions = new Map<string, SubscriptionInfo>();
   readonly overrides = new Map<string, TenantFeatureDto[]>();
-  writable = true;
 
   setPlan(tenantId: string, planSlug: PlanSlug, features: readonly FeatureKey[]): void {
     const summary: AdminSubscriptionSummaryDto = {
@@ -75,13 +74,11 @@ export class FakeAdminBilling implements AdminBillingSource {
   replaceFeatureOverrides(
     tenantId: string,
     rows: Parameters<AdminBillingSource["replaceFeatureOverrides"]>[1],
-  ): Promise<boolean> {
-    if (!this.writable) return Promise.resolve(false);
-    this.overrides.set(
-      tenantId,
-      rows.map((row) => ({ ...row })),
-    );
-    return Promise.resolve(true);
+  ): Promise<void> {
+    // Como el SQL: las filas `plan` se conservan.
+    const kept = (this.overrides.get(tenantId) ?? []).filter((row) => row.source === "plan");
+    this.overrides.set(tenantId, [...kept, ...rows.map((row) => ({ ...row }))]);
+    return Promise.resolve();
   }
 }
 
@@ -203,7 +200,6 @@ export async function startAdminWorld(): Promise<AdminWorld> {
     async reset() {
       billing.subscriptions.clear();
       billing.overrides.clear();
-      billing.writable = true;
       await h.reset();
       await prepare();
     },

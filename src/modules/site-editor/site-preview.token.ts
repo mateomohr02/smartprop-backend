@@ -23,8 +23,15 @@ export function derivePreviewKey(secret: string): Buffer {
   return Buffer.from(hkdfSync("sha256", secret, "smartprop-api", KEY_LABEL, 32));
 }
 
+/**
+ * La firma cubre `typ` y `aud` ademas del contenido (`site-preview` / `smartprop-site`): un token de este tipo nunca vale
+ * para otra audiencia o proposito aunque se reuse la clave. Van en el mensaje firmado y no en las claims porque el contrato
+ * (`PreviewTokenClaimsSchema`) es estricto.
+ */
+const SIGNED_PREFIX = "typ=site-preview;aud=smartprop-site;";
+
 function sign(key: Buffer, payload: string): string {
-  return createHmac("sha256", key).update(payload).digest("base64url");
+  return createHmac("sha256", key).update(SIGNED_PREFIX).update(payload).digest("base64url");
 }
 
 export interface IssuedPreviewToken {

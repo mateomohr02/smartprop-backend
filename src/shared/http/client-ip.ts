@@ -44,10 +44,11 @@ export interface ClientIpResolverOptions {
 export type ClientIpResolver = (req: Request) => string | undefined;
 
 /**
- * Devuelve la funcion que da la IP a usar como clave de rate limit: la firmada si es valida, o `req.ip`.
- * Sin secretos configurados nunca acepta los headers.
+ * Devuelve la IP firmada SOLO si la firma es valida y vigente; si no, `undefined` (nunca cae a `req.ip`). Es lo que usa el
+ * contacto comercial (M10-02): ese endpoint solo lo llama el servidor de SmartProp, asi que una IP sin firma valida se rechaza
+ * en vez de limitarse por la conexion del servidor (donde se agotaria el cupo de todos los visitantes).
  */
-export function createClientIpResolver(options: ClientIpResolverOptions): ClientIpResolver {
+export function createVerifiedClientIpResolver(options: ClientIpResolverOptions): ClientIpResolver {
   const { secrets, clock } = options;
   const toleranceSeconds = options.toleranceSeconds ?? CLIENT_IP_TOLERANCE_SECONDS;
   if (secrets.some((secret) => secret.length < 32)) {
@@ -55,15 +56,15 @@ export function createClientIpResolver(options: ClientIpResolverOptions): Client
   }
 
   return (req) => {
-    if (secrets.length === 0) return req.ip;
+    if (secrets.length === 0) return undefined;
     const ip = req.get(CLIENT_IP_HEADERS.ip);
     const timestamp = req.get(CLIENT_IP_HEADERS.ts);
     const signature = req.get(CLIENT_IP_HEADERS.sig);
-    if (!ip || !timestamp || !signature) return req.ip;
-    if (ip.length > MAX_IP_LENGTH || isIP(ip) === 0) return req.ip;
-    if (!TIMESTAMP.test(timestamp) || !SIGNATURE_HEX.test(signature)) return req.ip;
+    if (!ip || !timestamp || !signature) return undefined;
+    if (ip.length > MAX_IP_LENGTH || isIP(ip) === 0) return undefined;
+    if (!TIMESTAMP.test(timestamp) || !SIGNATURE_HEX.test(signature)) return undefined;
     const skew = Math.abs(Math.floor(clock.now().getTime() / 1000) - Number(timestamp));
-    if (skew > toleranceSeconds) return req.ip;
+    if (skew > toleranceSeconds) return undefined;
 
     const given = Buffer.from(signature, "hex");
     let valid = false;
@@ -72,6 +73,15 @@ export function createClientIpResolver(options: ClientIpResolverOptions): Client
       const expected = Buffer.from(signClientIp(secret, ip, Number(timestamp)), "hex");
       if (timingSafeEqual(given, expected)) valid = true;
     }
-    return valid ? ip : req.ip;
+    return valid ? ip : undefined;
   };
+}
+
+/**
+ * Devuelve la funcion que da la IP a usar como clave de rate limit: la firmada si es valida, o `req.ip`.
+ * Sin secretos configurados nunca acepta los headers.
+ */
+export function createClientIpResolver(options: ClientIpResolverOptions): ClientIpResolver {
+  const verified = createVerifiedClientIpResolver(options);
+  return (req) => verified(req) ?? req.ip;
 }

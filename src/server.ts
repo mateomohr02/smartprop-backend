@@ -150,8 +150,8 @@ function main(): void {
         },
         // TODO(M8): sin `Subscription`/`TenantFeature` el sitio se sirve sin features (falla cerrado).
       },
-      // Vista previa del sitio (M9-02): clave derivada (HKDF, etiqueta propia) del secreto vigente del JWT.
-      sitePreview: { key: derivePreviewKey(secrets.jwtAccessSecrets[0]!) },
+      // Vista previa del sitio (M9-02): secreto PROPIO (SITE_PREVIEW_SECRET), del que se deriva la clave con HKDF.
+      sitePreview: { key: derivePreviewKey(secrets.sitePreviewSecret) },
       metrics: {
         rejections: rejectionRecorder,
         // Conexion aparte (la del rate limit): la sal se escribe fuera de la transaccion del request.
@@ -163,6 +163,8 @@ function main(): void {
           duplicateWindowMs: env.METRICS_DUPLICATE_WINDOW_MS,
         },
       },
+      // M10-02: contacto comercial de SmartProp (sin tenant). Misma verificacion de Turnstile que el formulario de leads.
+      commercial: { turnstile: createTurnstileVerifier(secrets.turnstileSecret) },
       leads: {
         // Sin clave solo con NODE_ENV=test o TURNSTILE_VERIFIER=fake y base local (`requireSecurityEnv`): verificador falso.
         turnstile: createTurnstileVerifier(secrets.turnstileSecret),
