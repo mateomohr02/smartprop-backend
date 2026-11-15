@@ -1,10 +1,14 @@
 import {
   EXPORT_DOWNLOAD_TTL_SECONDS,
+  EXPORT_LIST_MAX,
   ExportDownloadDtoSchema,
   ExportDtoSchema,
+  ExportListDtoSchema,
   isExportAllowed,
+  MAX_EXPORT_DOWNLOADS,
   type ExportDownloadDto,
   type ExportDto,
+  type ExportListDto,
   type ExportRequest,
 } from "@smartprop/shared";
 import { randomUUID } from "node:crypto";
@@ -21,9 +25,6 @@ import { enqueue } from "../../shared/outbox/index.js";
 import { isUuid, requireContext, withAuditTenant } from "../../shared/tenancy/index.js";
 import type { TotpReauth } from "./export.reauth.js";
 
-/** D25: descargas por pedido. Debe coincidir con el CHECK y el indice parcial de la migracion 030. */
-export const MAX_EXPORT_DOWNLOADS = 3;
-
 export interface ExportServiceDeps {
   sequelize: Sequelize;
   clock: Clock;
@@ -36,7 +37,15 @@ function activeExportConflict(): CodedError {
   return new CodedError(
     "Ya hay una exportacion en curso o lista para este tenant",
     409,
-    "CONFLICT",
+    "EXPORT_ALREADY_ACTIVE",
+  );
+}
+
+function downloadLimitReached(): CodedError {
+  return new CodedError(
+    "La exportacion ya se descargo el maximo de veces permitido",
+    409,
+    "EXPORT_DOWNLOAD_LIMIT_REACHED",
   );
 }
 
@@ -50,6 +59,10 @@ export function toExportDto(row: DataExportModel): ExportDto {
     requestedAt: row.requestedAt.toISOString(),
     readyAt: row.readyAt ? row.readyAt.toISOString() : null,
     expiresAt: row.expiresAt ? row.expiresAt.toISOString() : null,
+    // Solo un pedido `ready` se puede descargar: en los demas estados no quedan descargas.
+    downloadsRemaining:
+      row.status === "ready" ? Math.max(0, MAX_EXPORT_DOWNLOADS - row.downloadCount) : 0,
+    downloadLimit: MAX_EXPORT_DOWNLOADS,
   });
 }
 
@@ -168,6 +181,22 @@ export function createExportService(deps: ExportServiceDeps) {
       });
     },
 
+    /** Los pedidos del tenant (D25), el mas reciente primero, hasta `EXPORT_LIST_MAX`. Solo metadatos: sin URL ni contenido. */
+    async list(tenantId: string): Promise<ExportListDto> {
+      await requireTenant(tenantId);
+      const { transaction } = requireContext();
+      const rows = await DataExportModel.findAll({
+        where: { tenantId },
+        order: [
+          ["requestedAt", "DESC"],
+          ["id", "ASC"],
+        ],
+        limit: EXPORT_LIST_MAX,
+        transaction,
+      });
+      return ExportListDtoSchema.parse(rows.map(toExportDto));
+    },
+
     async status(tenantId: string, exportId: string): Promise<ExportDto> {
       await requireTenant(tenantId);
       return toExportDto(await findExport(tenantId, exportId));
@@ -191,11 +220,11 @@ export function createExportService(deps: ExportServiceDeps) {
         row.status !== "ready" ||
         row.storageKey === null ||
         row.expiresAt === null ||
-        row.expiresAt.getTime() <= now.getTime() ||
-        row.downloadCount >= MAX_EXPORT_DOWNLOADS
+        row.expiresAt.getTime() <= now.getTime()
       ) {
         throw new CodedError("La exportacion no esta disponible para descargar", 409, "CONFLICT");
       }
+      if (row.downloadCount >= MAX_EXPORT_DOWNLOADS) throw downloadLimitReached();
       // Reautenticacion ANTES de contar o firmar nada.
       await reauth.verify(session.userId, code, { tenantId, exportId });
       const storageKey = row.storageKey;
@@ -217,7 +246,8 @@ export function createExportService(deps: ExportServiceDeps) {
           },
         );
         if (counted === 0) {
-          throw new CodedError("La exportacion no esta disponible para descargar", 409, "CONFLICT");
+          // Otra descarga simultanea se llevo la ultima.
+          throw downloadLimitReached();
         }
         const downloadNumber = countedRows[0]?.downloadCount ?? row.downloadCount + 1;
         const expiresAt = new Date(

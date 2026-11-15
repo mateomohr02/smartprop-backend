@@ -95,6 +95,14 @@ export const EXPORT_CASES: Record<string, RouteCase> = {
     forbidMarkers: forbidB,
     mayChange: ["DataExport", "OutboxJob"],
   } satisfies AdminCase,
+  // M9: el listado del tenant de la ruta (A): trae el pedido sembrado de A y nada de B (ni su id, ni su clave de archivo).
+  "GET /api/v1/admin/tenants/:id/exports": {
+    kind: "admin",
+    params: (world) => ({ id: world.seed.a.id }),
+    ownStatus: [200],
+    expectMarkers: (world) => [world.seed.a.exportId],
+    forbidMarkers: (world) => [...forbidB(world), world.seed.b.exportId, world.seed.b.exportKey],
+  } satisfies AdminCase,
   "GET /api/v1/admin/tenants/:id/exports/:exportId": crossTenantCase,
   "POST /api/v1/admin/tenants/:id/exports/:exportId/download": crossTenantCase,
 };

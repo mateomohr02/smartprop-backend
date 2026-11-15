@@ -2,6 +2,10 @@ import {
   addDays,
   buildBillingNotices,
   buildBillingOverdue,
+  comparePlans,
+  toDayKey,
+  type DayKey,
+  type PlanSlug,
   BillingSubscriptionDtoSchema,
   PaymentListDtoSchema,
   PlanListDtoSchema,
@@ -68,6 +72,22 @@ export function createBillingPanelService(deps: BillingPanelServiceDeps) {
 
       const price = { amount: sub.priceSnapshot, currency: sub.currency };
       const periodEnd = sub.currentPeriodEnd;
+      // Cambio PROGRAMADO (D24): un downgrade pendiente que rige el dia siguiente al fin del periodo pagado. Un cambio pendiente
+      // que cobra ya (upgrade, o cualquier cambio con la suscripcion vencida) no esta programado: va en null.
+      let pendingPlanSlug: PlanSlug | null = null;
+      let pendingStartsAt: DayKey | null = null;
+      if (sub.pendingPlanId && periodEnd) {
+        const pending = all.find((plan) => plan.id === sub.pendingPlanId);
+        const first = addDays(periodEnd, 1);
+        if (
+          pending &&
+          comparePlans(pending.slug, current.slug) < 0 &&
+          first > toDayKey(clock.now(), tenant.timezone)
+        ) {
+          pendingPlanSlug = pending.slug;
+          pendingStartsAt = first;
+        }
+      }
       const charging = tenant.status === "active" || tenant.status === "provisioning";
       const dto: BillingSubscriptionDto = {
         plan: toPlanDtoFromRow(current),
@@ -89,6 +109,9 @@ export function createBillingPanelService(deps: BillingPanelServiceDeps) {
         availablePlans: all
           .filter((plan) => plan.isSellable && plan.slug !== current.slug)
           .map(toPlanDtoFromRow),
+        timezone: tenant.timezone,
+        pendingPlanSlug,
+        pendingStartsAt,
       };
       return BillingSubscriptionDtoSchema.parse(dto);
     },

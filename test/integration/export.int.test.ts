@@ -1,6 +1,7 @@
 import {
   EXPORT_DATASETS,
   ExportDownloadResponseSchema,
+  ExportListResponseSchema,
   ExportResponseSchema,
 } from "@smartprop/shared";
 import request from "supertest";
@@ -917,6 +918,112 @@ describe("exportacion de datos a pedido (M8-04)", () => {
           world.seed.a.exportId,
         ]),
       ).rejects.toMatchObject({ code: "23514" });
+    });
+  });
+  describe("M9 · contrato de la exportacion: descargas restantes, codigos 409 y listado", () => {
+    const list = (tenantId: string, token?: string) =>
+      request(world.app).get(`/api/v1/admin/tenants/${tenantId}/exports`).set(admin(token));
+
+    it("el DTO trae `downloadsRemaining` y `downloadLimit` y baja con cada descarga; solo un pedido listo tiene descargas", async () => {
+      const exportId = await requestA();
+      const requested = ExportResponseSchema.parse(
+        (await get(`${world.seed.a.id}/exports/${exportId}`).expect(200)).body,
+      ).data!;
+      expect(requested).toMatchObject({
+        status: "requested",
+        downloadsRemaining: 0,
+        downloadLimit: 3,
+      });
+      await runWorker();
+      const ready = ExportResponseSchema.parse(
+        (await get(`${world.seed.a.id}/exports/${exportId}`).expect(200)).body,
+      ).data!;
+      expect(ready).toMatchObject({ status: "ready", downloadsRemaining: 3, downloadLimit: 3 });
+      await downloadOf(world.seed.a.id, exportId, world.superadminTotp()).expect(200);
+      const after = ExportResponseSchema.parse(
+        (await get(`${world.seed.a.id}/exports/${exportId}`).expect(200)).body,
+      ).data!;
+      expect(after.downloadsRemaining).toBe(2);
+    });
+
+    it("409 EXPORT_ALREADY_ACTIVE con un pedido en curso y EXPORT_DOWNLOAD_LIMIT_REACHED al agotar las descargas", async () => {
+      const exportId = await requestA();
+      const again = await post(world.seed.a.id);
+      expect(again.status).toBe(409);
+      expect(again.body.code).toBe("EXPORT_ALREADY_ACTIVE");
+      await runWorker();
+      await q(`UPDATE "DataExport" SET "downloadCount" = 3 WHERE "id" = $1`, [exportId]);
+      nextTotpStep();
+      const limit = await downloadOf(world.seed.a.id, exportId, world.superadminTotp());
+      expect(limit.status).toBe(409);
+      expect(limit.body.code).toBe("EXPORT_DOWNLOAD_LIMIT_REACHED");
+      const dto = ExportResponseSchema.parse(
+        (await get(`${world.seed.a.id}/exports/${exportId}`).expect(200)).body,
+      ).data!;
+      expect(dto.downloadsRemaining).toBe(0);
+      // Un pedido que todavia no esta listo sigue siendo un 409 generico.
+      await q(`UPDATE "DataExport" SET "status" = 'failed' WHERE "id" = $1`, [exportId]);
+      const other = await requestA();
+      expect((await downloadOf(world.seed.a.id, other, world.superadminTotp())).body.code).toBe(
+        "CONFLICT",
+      );
+    });
+
+    it("GET /admin/tenants/:id/exports: los 20 mas recientes, el mas nuevo primero, sin URL ni datos, validado contra el contrato", async () => {
+      // 22 pedidos de A (el sembrado ya existe): solo se activa uno por vez, el resto agotado o vencido.
+      await q(`UPDATE "DataExport" SET "status" = 'expired' WHERE "tenantId" = $1`, [
+        world.seed.a.id,
+      ]);
+      for (let i = 0; i < 22; i += 1) {
+        await q(
+          `INSERT INTO "DataExport" ("tenantId","datasets","status","requestedAt","downloadCount")
+           VALUES ($1, ARRAY['leads'], 'failed', $2, 0)`,
+          [world.seed.a.id, new Date(Date.UTC(2026, 10, 1, 0, i)).toISOString()],
+        );
+      }
+      const res = await list(world.seed.a.id).expect(200);
+      const dto = ExportListResponseSchema.parse(res.body).data!;
+      expect(dto).toHaveLength(20);
+      const times = dto.map((item) => item.requestedAt);
+      expect([...times].sort().reverse()).toEqual(times);
+      // El mas nuevo de los 22 sinteticos (minuto 21) o el sembrado (ahora, la fecha de la base): el primero es el mas reciente.
+      expect(new Date(times[0]!).getTime()).toBeGreaterThanOrEqual(new Date(times[19]!).getTime());
+      const text = JSON.stringify(res.body);
+      expect(text).not.toMatch(/https?:|storageKey|smartprop\/|signature/);
+      for (const secret of [
+        world.seed.a.contactName,
+        world.seed.a.contactEmail,
+        world.seed.a.leadMessage,
+        world.seed.b.id,
+        world.seed.a.exportKey,
+      ]) {
+        expect(text).not.toContain(secret);
+      }
+    });
+
+    it("el listado es del tenant pedido (el pedido de B no aparece), vacio sin pedidos y 404 con un tenant inexistente o un id invalido", async () => {
+      const mine = await requestA();
+      const ids = ExportListResponseSchema.parse(
+        (await list(world.seed.a.id).expect(200)).body,
+      ).data!.map((item) => item.id);
+      expect(ids).toContain(mine);
+      expect(ids).not.toContain(world.seed.b.exportId);
+      await q(`DELETE FROM "DataExport" WHERE "tenantId" = $1`, [world.seed.b.id]);
+      expect(
+        ExportListResponseSchema.parse((await list(world.seed.b.id).expect(200)).body).data,
+      ).toEqual([]);
+      expect((await list("00000000-0000-4000-8000-00000000dead")).status).toBe(404);
+      expect((await list("no-es-un-uuid")).status).toBe(404);
+    });
+
+    it("solo el superadmin con 2FA lista los pedidos: owner, admin, agente y sin sesion no", async () => {
+      for (const role of ["owner", "admin", "agent"] as const) {
+        const res = await list(world.seed.a.id, world.panelToken("a", role));
+        expect([401, 403], role).toContain(res.status);
+      }
+      expect(
+        (await request(world.app).get(`/api/v1/admin/tenants/${world.seed.a.id}/exports`)).status,
+      ).toBe(401);
     });
   });
 });

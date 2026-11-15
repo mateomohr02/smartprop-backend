@@ -60,6 +60,14 @@ export function registerExportRoutes(registry: RouteRegistry, deps: ExportModule
     })
     .defineRoute({
       method: "get",
+      path: "/api/v1/admin/tenants/:id/exports",
+      surface: "admin",
+      handler: catchAsync(async (req, res) => {
+        sendResponse(res, 200, await service.list(param(req, "id")));
+      }),
+    })
+    .defineRoute({
+      method: "get",
       path: "/api/v1/admin/tenants/:id/exports/:exportId",
       surface: "admin",
       handler: catchAsync(async (req, res) => {

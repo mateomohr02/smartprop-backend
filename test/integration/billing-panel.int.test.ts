@@ -59,6 +59,41 @@ describe("panel de facturacion (M8-03)", () => {
       // Los planes a los que puede cambiar: los vendibles menos el actual.
       expect(dto.availablePlans.map((plan) => plan.slug)).toEqual(["base"]);
       expect(Number.isInteger(dto.price.amount)).toBe(true);
+      // M9 (expand): el backend manda SIEMPRE la zona horaria del tenant y el cambio programado (null si no hay).
+      expect(dto.timezone).toBe("America/Argentina/Cordoba");
+      expect(dto.pendingPlanSlug).toBeNull();
+      expect(dto.pendingStartsAt).toBeNull();
+      const raw = res.body.data as Record<string, unknown>;
+      for (const key of ["timezone", "pendingPlanSlug", "pendingStartsAt"])
+        expect(key in raw).toBe(true);
+    });
+
+    it("un downgrade pendiente (rige al fin del periodo) se informa con el plan y el dia de inicio; un upgrade pendiente o con la suscripcion vencida, no", async () => {
+      // A (Premium, periodo hasta 2026-11-20) baja a Base: rige el 2026-11-21.
+      await w.post("ownerA", "/api/v1/billing/checkout", { planSlug: "base" }).expect(201);
+      const scheduled = BillingSubscriptionResponseSchema.parse(
+        (await w.get("ownerA", "/api/v1/billing/subscription").expect(200)).body,
+      ).data!;
+      expect(scheduled.plan.slug).toBe("premium");
+      expect(scheduled.pendingPlanSlug).toBe("base");
+      expect(scheduled.pendingStartsAt).toBe("2026-11-21");
+      // B (Base) sube a Premium: cobra ya, no hay nada programado.
+      await w.post("ownerB", "/api/v1/billing/checkout", { planSlug: "premium" }).expect(201);
+      const upgrade = BillingSubscriptionResponseSchema.parse(
+        (await w.get("ownerB", "/api/v1/billing/subscription").expect(200)).body,
+      ).data!;
+      expect(upgrade.pendingPlanSlug).toBeNull();
+      expect(upgrade.pendingStartsAt).toBeNull();
+      // Vencida: el downgrade cobra ya, tampoco esta programado.
+      await w.reset();
+      await w.setTenantStatus("a", "past_due");
+      await w.setPeriodEnd("a", "2026-11-10");
+      await w.post("ownerA", "/api/v1/billing/checkout", { planSlug: "base" }).expect(201);
+      const overdue = BillingSubscriptionResponseSchema.parse(
+        (await w.get("ownerA", "/api/v1/billing/subscription").expect(200)).body,
+      ).data!;
+      expect(overdue.pendingPlanSlug).toBeNull();
+      expect(overdue.pendingStartsAt).toBeNull();
     });
 
     it("el dueño y el admin ven la pantalla; el agente (D10) y sin sesion no", async () => {
@@ -370,6 +405,16 @@ describe("panel de facturacion (M8-03)", () => {
     it("un plan que no se vende todavia (Pro, Full) o sin precio responde 422 con el campo", async () => {
       const res = await checkout("ownerB", { planSlug: "pro" }).expect(422);
       expect(res.body.errors).toEqual([expect.objectContaining({ field: "planSlug" })]);
+      // M9: el codigo distingue un plan que existe y no se vende de uno que no existe.
+      expect(res.body.code).toBe("PLAN_NOT_SELLABLE");
+      await w.q(`DELETE FROM "Plan" WHERE "slug" = 'full'`);
+      try {
+        const gone = await checkout("ownerB", { planSlug: "full" }).expect(422);
+        expect(gone.body.code).toBe("PLAN_NOT_FOUND");
+        expect(gone.body.errors).toEqual([expect.objectContaining({ field: "planSlug" })]);
+      } finally {
+        await w.reset();
+      }
       await checkout("ownerB", { planSlug: "full" }).expect(422);
       await w.q(`UPDATE "Plan" SET "priceAmount" = 0 WHERE "slug" = 'premium'`);
       try {

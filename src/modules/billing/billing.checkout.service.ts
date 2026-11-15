@@ -19,7 +19,7 @@ import {
   type MercadoPagoClient,
 } from "../../integrations/mercadopago/index.js";
 import type { Clock } from "../../shared/clock/index.js";
-import { CodedError, notFound, validationError } from "../../shared/http/errors.js";
+import { CodedError, notFound } from "../../shared/http/errors.js";
 import type { SessionLocals } from "../../shared/http/locals.js";
 import type { RunnerLogger } from "../../shared/outbox/index.js";
 import { requireContext, requireTenantId } from "../../shared/tenancy/index.js";
@@ -68,10 +68,18 @@ export function createCheckoutService(deps: CheckoutServiceDeps) {
       const now = clock.now();
 
       const plan = await plans.findBySlug(body.planSlug);
-      if (!plan || !plan.isSellable || plan.priceAmount <= 0) {
-        throw validationError([
-          { field: "planSlug", message: "El plan no esta disponible para contratar" },
+      if (!plan) {
+        throw new CodedError("El plan no existe", 422, "PLAN_NOT_FOUND", [
+          { field: "planSlug", message: "El plan no existe" },
         ]);
+      }
+      if (!plan.isSellable || plan.priceAmount <= 0) {
+        throw new CodedError(
+          "El plan no esta disponible para contratar",
+          422,
+          "PLAN_NOT_SELLABLE",
+          [{ field: "planSlug", message: "El plan no esta disponible para contratar" }],
+        );
       }
 
       const tenant = await TenantModel.findOne({
