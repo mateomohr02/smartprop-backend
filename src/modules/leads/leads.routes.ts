@@ -37,6 +37,7 @@ import {
   contactRateLimits,
   honeypotGuard,
   requireSignedClientIp,
+  type LeadRejectionSink,
   sendReceived,
   turnstileGuard,
   visitorRateLimit,
@@ -52,6 +53,8 @@ export interface LeadsModuleDeps {
   /** Verificador de Cloudflare Turnstile (real o falso). */
   turnstile: TurnstileVerifier;
   config?: Partial<LeadsConfig> | undefined;
+  /** Cuenta en `MetricRejection` los rechazos del formulario (honeypot, Turnstile, limites). Opcional (M6-03). */
+  rejections?: LeadRejectionSink | undefined;
 }
 
 const MINUTE_MS = 60_000;
@@ -111,11 +114,11 @@ export function registerLeadRoutes(registry: RouteRegistry, deps: LeadsModuleDep
       tenantRateLimit: { limit: config.publicTenantPerMinute, windowMs: MINUTE_MS },
       middlewares: [
         requireSignedClientIp(),
-        honeypotGuard(),
-        visitorRateLimit(deps.limiter, config),
-        turnstileGuard(deps.turnstile),
+        honeypotGuard(deps.rejections),
+        visitorRateLimit(deps.limiter, config, deps.rejections),
+        turnstileGuard(deps.turnstile, deps.rejections),
         validateBody(PublicLeadRequestSchema),
-        ...contactRateLimits(deps.limiter, config),
+        ...contactRateLimits(deps.limiter, config, deps.rejections),
       ],
       handler: catchAsync(async (req, res) => {
         const body = req.body as PublicLeadRequest;

@@ -26,6 +26,11 @@ import type {
 } from "./modules/public-site/public-site.config.js";
 import { registerPublicSiteRoutes } from "./modules/public-site/public-site.routes.js";
 import type { MetricsConfig } from "./modules/metrics/metrics.config.js";
+import { registerMetricsPanelRoutes } from "./modules/metrics/metrics.panel.routes.js";
+import {
+  createRejectionRecorder,
+  type RejectionSink,
+} from "./modules/metrics/metrics.rejections.js";
 import { registerMetricsRoutes } from "./modules/metrics/metrics.routes.js";
 import { DbDailySaltProvider } from "./modules/metrics/metrics.visitor.js";
 import { createDailySaltRepository } from "./db/repositories/daily-salt.repository.js";
@@ -89,7 +94,15 @@ export interface SecurityDeps {
    * `server.ts` pasa la del rate limit para no competir con el pool de las transacciones de tenant). Sin esto las
    * rutas no se registran (arneses que no las prueban); `server.ts` siempre lo pasa.
    */
-  metrics?: { saltSequelize?: Sequelize; config?: Partial<MetricsConfig> };
+  metrics?: {
+    saltSequelize?: Sequelize;
+    config?: Partial<MetricsConfig>;
+    /**
+     * Destino de los rechazos del formulario de leads (honeypot, Turnstile, limites) -> `MetricRejection` (M6-03). Por
+     * defecto, un acumulador con descarga periodica; las pruebas pasan el suyo para descargarlo de forma explicita.
+     */
+    rejections?: RejectionSink;
+  };
   /**
    * CRM de leads (M5-02): formulario publico `POST /public/leads` y rutas del panel. `turnstile` es el verificador
    * de Cloudflare (real o falso). Sin esto las rutas de leads no se registran (arneses que no las prueban);
@@ -148,6 +161,7 @@ export function registerModuleRoutes(
     rateLimiter?: RateLimiter;
     clock: Clock;
     corsOrigins: readonly string[];
+    nodeEnv: string;
     logger: Logger;
   },
 ): { observability: AuthObservability } | undefined {
@@ -213,12 +227,32 @@ export function registerModuleRoutes(
       config: security.publicSite.config,
     });
   }
+  // M6-03: rechazos del formulario de leads (honeypot, Turnstile, limites) -> `MetricRejection`, con descarga periodica.
+  const leadRejections =
+    security.metrics?.rejections ??
+    (security.metrics && security.leads
+      ? createRejectionRecorder({
+          sequelize: security.sequelize,
+          clock: deps.clock,
+          logger: deps.logger,
+        })
+      : undefined);
   if (security.metrics) {
+    registerMetricsPanelRoutes(registry, {
+      sequelize: security.sequelize,
+      clock: deps.clock,
+      limiter: rateLimiter,
+      featureGate: security.featureGate ?? denyAllFeatureGate,
+      config: security.metrics.config,
+    });
     registerMetricsRoutes(registry, {
       sequelize: security.sequelize,
       clock: deps.clock,
       salts: new DbDailySaltProvider(
-        createDailySaltRepository(security.metrics.saltSequelize ?? security.sequelize),
+        createDailySaltRepository(security.metrics.saltSequelize ?? security.sequelize, {
+          // Solo las pruebas (reloj falso en el pasado) admiten la sal de un dia anterior al de la base (D3).
+          allowPastDays: deps.nodeEnv === "test",
+        }),
       ),
       config: security.metrics.config,
     });
@@ -230,6 +264,7 @@ export function registerModuleRoutes(
       limiter: rateLimiter,
       turnstile: security.leads.turnstile,
       config: security.leads.config,
+      rejections: leadRejections,
     });
   }
   return { observability: auth.observability };
@@ -295,6 +330,7 @@ export function createApp({
     rateLimiter,
     clock,
     corsOrigins: env.CORS_ORIGINS,
+    nodeEnv: env.NODE_ENV,
     logger,
   });
   extraRoutes?.(registry);

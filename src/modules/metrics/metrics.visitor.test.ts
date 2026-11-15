@@ -8,18 +8,18 @@ const TENANT = "11111111-1111-4111-8111-111111111111";
 /** Repositorio en memoria con la misma semantica que la tabla: una sola sal por dia, la primera que llega. */
 function fakeRepo(shared?: Map<DayKey, string>) {
   const rows = shared ?? new Map<DayKey, string>();
-  const calls = { getOrCreate: 0, deleteBefore: [] as DayKey[] };
+  const calls = { getOrCreate: 0, deleteExpired: [] as DayKey[] };
   const repository: DailySaltRepository = {
     getOrCreate: (day, candidate) => {
       calls.getOrCreate += 1;
       if (!rows.has(day)) rows.set(day, candidate);
       return Promise.resolve(rows.get(day)!);
     },
-    deleteBefore: (keepFrom) => {
-      calls.deleteBefore.push(keepFrom);
+    deleteExpired: (appToday) => {
+      calls.deleteExpired.push(appToday);
       let n = 0;
       for (const day of [...rows.keys()]) {
-        if (day < keepFrom) {
+        if (day < appToday) {
           rows.delete(day);
           n += 1;
         }
@@ -92,7 +92,7 @@ describe("DbDailySaltProvider · sal aleatoria por dia en DailySalt", () => {
     expect(calls.getOrCreate).toBe(1);
   });
 
-  it("al estrenar un dia nuevo borra las sales de antes de ayer (queda hoy y ayer) y las saca del cache", async () => {
+  it("al estrenar un dia nuevo descarta TODAS las sales anteriores (D3: a las 24 h; queda solo la de hoy) y las saca del cache", async () => {
     const { repository, rows, calls } = fakeRepo();
     const provider = new DbDailySaltProvider(repository);
     const old = await provider.saltFor("2026-11-12");
@@ -100,8 +100,8 @@ describe("DbDailySaltProvider · sal aleatoria por dia en DailySalt", () => {
     await flush();
     await provider.saltFor("2026-11-14");
     await flush();
-    expect(calls.deleteBefore.at(-1)).toBe("2026-11-13");
-    expect([...rows.keys()].sort()).toEqual(["2026-11-13", "2026-11-14"]);
+    expect(calls.deleteExpired.at(-1)).toBe("2026-11-14");
+    expect([...rows.keys()].sort()).toEqual(["2026-11-14"]);
     // La sal del dia borrado no se recupera: pedirla de nuevo genera OTRA (la anterior ya no existe en ningun lado).
     const again = await provider.saltFor("2026-11-12");
     expect(again).not.toBe(old);
@@ -112,10 +112,10 @@ describe("DbDailySaltProvider · sal aleatoria por dia en DailySalt", () => {
     const provider = new DbDailySaltProvider(repository);
     await provider.saltFor("2026-11-14");
     await flush();
-    const before = calls.deleteBefore.length;
+    const before = calls.deleteExpired.length;
     await provider.saltFor("2026-11-13");
     await flush();
-    expect(calls.deleteBefore.length).toBe(before);
+    expect(calls.deleteExpired.length).toBe(before);
   });
 
   it("un fallo de la base no se cachea (el proximo pedido reintenta) y un fallo de la limpieza no frena la ingesta", async () => {
@@ -123,7 +123,7 @@ describe("DbDailySaltProvider · sal aleatoria por dia en DailySalt", () => {
     const repository: DailySaltRepository = {
       getOrCreate: (_day, candidate) =>
         fail ? Promise.reject(new Error("db caida")) : Promise.resolve(candidate),
-      deleteBefore: () => Promise.reject(new Error("sin permiso")),
+      deleteExpired: () => Promise.reject(new Error("sin permiso")),
     };
     const provider = new DbDailySaltProvider(repository);
     await expect(provider.saltFor("2026-11-14")).rejects.toThrow("db caida");

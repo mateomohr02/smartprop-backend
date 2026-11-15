@@ -18,6 +18,8 @@ import { LocalityModel } from "./locality.model.js";
 import { LoginRateLimitModel } from "./login-rate-limit.model.js";
 import { MetricEventModel } from "./metric-event.model.js";
 import { MetricRejectionModel } from "./metric-rejection.model.js";
+import { MetricSummaryDayModel } from "./metric-summary-day.model.js";
+import { MetricSummaryModel } from "./metric-summary.model.js";
 import { NeighborhoodModel } from "./neighborhood.model.js";
 import { OutboxJobModel } from "./outbox-job.model.js";
 import { PasswordResetTokenModel } from "./password-reset-token.model.js";
@@ -30,6 +32,7 @@ import { ProvinceModel } from "./province.model.js";
 import { RefreshTokenModel } from "./refresh-token.model.js";
 import { RoomTypeModel } from "./room-type.model.js";
 import { SearchEventModel } from "./search-event.model.js";
+import { SearchSummaryModel } from "./search-summary.model.js";
 import { TenantModel } from "./tenant.model.js";
 import { TenantSiteModel } from "./tenant-site.model.js";
 import { UserModel } from "./user.model.js";
@@ -54,6 +57,8 @@ export {
   LoginRateLimitModel,
   MetricEventModel,
   MetricRejectionModel,
+  MetricSummaryDayModel,
+  MetricSummaryModel,
   NeighborhoodModel,
   OutboxJobModel,
   PasswordResetTokenModel,
@@ -66,6 +71,7 @@ export {
   RefreshTokenModel,
   RoomTypeModel,
   SearchEventModel,
+  SearchSummaryModel,
   TenantModel,
   TenantSiteModel,
   UserModel,
@@ -104,6 +110,10 @@ export function initModels(sequelize: Sequelize) {
     MetricEventModel,
     MetricRejectionModel,
     SearchEventModel,
+    // Resumen de metricas (M6-03): agregados permanentes y marcador de dia resumido; tenant con guard y RLS.
+    MetricSummaryModel,
+    SearchSummaryModel,
+    MetricSummaryDayModel,
     // Sal diaria del visitante (global, sin RLS): ver tenant-models.ts.
     DailySaltModel,
     // Catalogos globales (D9): sin tenantId, con RLS propia (ver tenant-models.ts y la migracion 013).

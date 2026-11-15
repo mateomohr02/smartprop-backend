@@ -12,6 +12,7 @@ import { createRevalidateHandler } from "../../../src/worker/handlers/revalidate
 import { reassignMergedNeighborhoods } from "../../../src/worker/jobs/reassign-neighborhoods.js";
 import { checkMetricPartitionHorizon } from "../../../src/worker/jobs/check-metric-partition-horizon.js";
 import { createErrorLogService } from "../../../src/shared/errorlog/index.js";
+import { summarizeMetrics } from "../../../src/worker/jobs/summarize-metrics.js";
 import { sweepMediaOrphans } from "../../../src/worker/jobs/sweep-media-orphans.js";
 import { tenantColumnTables } from "../../../src/db/tenant-models.js";
 import type { JobContext, JobHandler } from "../../../src/shared/outbox/index.js";
@@ -294,7 +295,72 @@ export interface CronCase {
  * Crons registrados con `cronTask("nombre", ...)`. Hoy no hay ninguno; cuando un hito agregue uno, debe
  * agregar aca su caso (la suite lo exige).
  */
+/** Dia (hora de Cordoba/Sao Paulo, UTC-3) que el cron `metrics-summary` resume en la suite: ya vencido al reloj de la suite. */
+const SUMMARY_DAY = "2026-11-10";
+
+async function summaryDays(world: IsolationWorld, tenantId: string): Promise<string[]> {
+  const { rows } = await world.migrator.query<{ day: string }>(
+    `SELECT "day"::text AS day FROM "MetricSummaryDay" WHERE "tenantId" = $1 AND "day" = $2`,
+    [tenantId, SUMMARY_DAY],
+  );
+  return rows.map((row) => row.day);
+}
+
 export const CRON_CASES: Record<string, CronCase> = {
+  "metrics-summary": {
+    description:
+      "Resumen nocturno de metricas y retencion del crudo (L06): `system` solo lista tenants y cada uno se resume en SU transaccion; el resumen de A no toca a B y el de B queda para cuando le toque.",
+    async prepare(world) {
+      const { migrator } = world;
+      // Pizarra limpia de resumenes y un evento crudo y una busqueda de cada tenant en el dia a resumir (12:00Z = 09:00 locales).
+      await migrator.query(
+        `DELETE FROM "MetricSummaryDay"; DELETE FROM "MetricSummary"; DELETE FROM "SearchSummary"`,
+      );
+      await migrator.query(`DELETE FROM "MetricEvent" WHERE "occurredAt" < '2026-11-11T00:00:00Z'`);
+      await migrator.query(`DELETE FROM "SearchEvent" WHERE "occurredAt" < '2026-11-11T00:00:00Z'`);
+      for (const tenant of [world.seed.a, world.seed.b]) {
+        const hash = "c".repeat(64);
+        await migrator.query(
+          `INSERT INTO "MetricEvent" ("id","tenantId","day","eventType","pageType","device","locale","visitorDayHash","occurredAt")
+           VALUES (gen_random_uuid(),$1,'${SUMMARY_DAY}','page_view','home','mobile','es',$2,'${SUMMARY_DAY}T12:00:00Z')`,
+          [tenant.id, hash],
+        );
+        await migrator.query(
+          `INSERT INTO "SearchEvent" ("tenantId","day","occurredAt","visitorDayHash","filtersKey","locale","operation","resultCount")
+           VALUES ($1,'${SUMMARY_DAY}','${SUMMARY_DAY}T12:00:00Z',$2,$3,'es','sale',0)`,
+          [tenant.id, hash, `iso-summary-${tenant.id}`],
+        );
+      }
+    },
+    async run(world, clock, tenantIds) {
+      const summary = await summarizeMetrics({ sequelize: world.sequelize }, clock, { tenantIds });
+      if (summary.tenantErrors > 0) throw new Error("metrics-summary fallo");
+    },
+    async verify(world) {
+      expect(await summaryDays(world, world.seed.a.id), "A se resumio").toEqual([SUMMARY_DAY]);
+      expect(await summaryDays(world, world.seed.b.id), "B no se toco").toEqual([]);
+      const { rows } = await world.migrator.query<{ n: string }>(
+        `SELECT count(*) AS n FROM "MetricSummary" WHERE "tenantId" = $1`,
+        [world.seed.b.id],
+      );
+      expect(Number(rows[0]!.n), "B sin filas de resumen").toBe(0);
+    },
+    async verifyAll(world) {
+      for (const tenant of [world.seed.a, world.seed.b]) {
+        expect(
+          await summaryDays(world, tenant.id),
+          "cada tenant se resume en SU transaccion",
+        ).toEqual([SUMMARY_DAY]);
+        const { rows } = await world.migrator.query<{ tenantId: string; count: number }>(
+          `SELECT "tenantId", "count" FROM "MetricSummary" WHERE "day" = '${SUMMARY_DAY}'`,
+        );
+        // Una fila por tenant, con el conteo del evento DE ESE tenant (nada cruzado).
+        expect(rows.filter((r) => r.tenantId === tenant.id)).toEqual([
+          { tenantId: tenant.id, count: 1 },
+        ]);
+      }
+    },
+  },
   "metrics-horizon": {
     description:
       "Horizonte de particiones de MetricEvent (SOLO LECTURA del catalogo, sin recorrer tenants): alerta en ErrorLog global y no toca ninguna fila de metricas de A ni de B.",

@@ -147,10 +147,11 @@ describe("ingesta de metricas (M6-02)", () => {
       expect(next.visitorDayHash).not.toBe(byPage.home);
     });
 
-    it("la sal diaria es aleatoria y vive en DailySalt: una por dia, 64 hex; al estrenar un dia se borran las de mas de 48 h", async () => {
+    it("la sal diaria es aleatoria y vive en DailySalt: una por dia, 64 hex; al estrenar un dia se descartan las anteriores (D3: a las 24 h)", async () => {
       const { migrator } = w.h;
+      // Sales viejas (muy anteriores a cualquier fecha del reloj y de la base): D3 descarta la sal a las 24 h.
       await migrator.query(
-        `INSERT INTO "DailySalt" ("day","salt") VALUES ('2026-11-01', $1), ('2026-11-12', $2)
+        `INSERT INTO "DailySalt" ("day","salt") VALUES ('2020-01-01', $1), ('2020-01-02', $2)
          ON CONFLICT ("day") DO NOTHING`,
         ["1".repeat(64), "2".repeat(64)],
       );
@@ -159,16 +160,17 @@ describe("ingesta de metricas (M6-02)", () => {
       const salts = async () =>
         (
           await migrator.query<{ day: string; salt: string }>(
-            `SELECT "day"::text AS day, "salt" FROM "DailySalt" WHERE "day" >= '2026-11-01' AND "day" <= '2026-11-13' ORDER BY 1`,
+            `SELECT "day"::text AS day, "salt" FROM "DailySalt" WHERE "day" >= '2020-01-01' AND "day" <= '2026-11-13' ORDER BY 1`,
           )
         ).rows;
       // La limpieza es de mejor esfuerzo y corre despues de responder: se espera a que termine.
       const deadline = Date.now() + 5_000;
-      while ((await salts()).some((r) => r.day === "2026-11-01") && Date.now() < deadline) {
+      while ((await salts()).some((r) => r.day === "2020-01-01") && Date.now() < deadline) {
         await new Promise((resolve) => setTimeout(resolve, 50));
       }
       const rows = await salts();
-      expect(rows.map((r) => r.day)).toEqual(["2026-11-12", "2026-11-13"]);
+      // Queda SOLO la sal de hoy: ni ayer ni antes.
+      expect(rows.map((r) => r.day)).toEqual(["2026-11-13"]);
       expect(rows.find((r) => r.day === "2026-11-13")!.salt).toMatch(/^[0-9a-f]{64}$/);
       // La sal del dia se reutiliza: otro pedido del mismo dia no la cambia.
       const before = rows.find((r) => r.day === "2026-11-13")!.salt;

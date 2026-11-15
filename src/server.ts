@@ -12,6 +12,7 @@ import {
 } from "./shared/crypto/index.js";
 import { createMediaStorage } from "./integrations/cloudinary/index.js";
 import { createTurnstileVerifier } from "./integrations/turnstile/index.js";
+import { createRejectionRecorder } from "./modules/metrics/metrics.rejections.js";
 import { createErrorLogService } from "./shared/errorlog/index.js";
 import { createChallengeService, createJwtService } from "./shared/jwt/index.js";
 import { createRateLimiter } from "./shared/ratelimit/index.js";
@@ -74,6 +75,9 @@ function main(): void {
     clock,
     alertIntervalMs: env.ERROR_ALERT_INTERVAL_MS,
   });
+
+  // M6-03: acumulador de rechazos del formulario de leads; se descarga en el apagado ordenado.
+  const rejectionRecorder = createRejectionRecorder({ sequelize, clock, logger });
 
   const app = createApp({
     env,
@@ -146,6 +150,7 @@ function main(): void {
         // TODO(M8): sin `Subscription`/`TenantFeature` el sitio se sirve sin features (falla cerrado).
       },
       metrics: {
+        rejections: rejectionRecorder,
         // Conexion aparte (la del rate limit): la sal se escribe fuera de la transaccion del request.
         saltSequelize: rateLimitSequelize,
         config: {
@@ -178,10 +183,16 @@ function main(): void {
     });
     const shutdown = (): void => {
       server.close(() => {
-        Promise.all([sequelize.close(), rateLimitSequelize.close()]).then(
-          () => process.exit(0),
-          () => process.exit(1),
-        );
+        // Ya no entran pedidos: se descarga lo acumulado ANTES de cerrar la conexion (mejor esfuerzo, no frena el cierre).
+        rejectionRecorder.stop();
+        rejectionRecorder
+          .flush()
+          .catch(() => undefined)
+          .then(() => Promise.all([sequelize.close(), rateLimitSequelize.close()]))
+          .then(
+            () => process.exit(0),
+            () => process.exit(1),
+          );
       });
     };
     process.on("SIGTERM", shutdown);

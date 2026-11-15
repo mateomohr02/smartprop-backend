@@ -5,6 +5,7 @@ import {
   FAKE_TURNSTILE_TOKENS,
   FakeTurnstileVerifier,
 } from "../src/integrations/turnstile/index.js";
+import type { SecurityDeps } from "../src/app.js";
 import type { LeadsConfig } from "../src/modules/leads/leads.config.js";
 import { SITE_HEADERS, signSiteRequest } from "../src/shared/middlewares/index.js";
 import { startAuthHarness, type AuthHarness } from "./auth-harness.js";
@@ -72,12 +73,13 @@ export interface LeadsWorld {
 }
 
 export async function startLeadsWorld(
-  options: { config?: Partial<LeadsConfig> } = {},
+  options: { config?: Partial<LeadsConfig>; security?: Partial<SecurityDeps> } = {},
 ): Promise<LeadsWorld> {
   const h = await startAuthHarness();
   const turnstile = new FakeTurnstileVerifier();
   const { app } = h.build({}, undefined, {
     leads: { turnstile, ...(options.config ? { config: options.config } : {}) },
+    ...options.security,
   });
   const siteKeys: Record<TenantKey, string> = { a: "", b: "" };
   const tenantId: Record<TenantKey, string> = { a: "", b: "" };

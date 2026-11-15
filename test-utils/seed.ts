@@ -32,6 +32,8 @@ export interface SeededTenant {
   historyId: string;
   /** Metricas sembradas (M6-02): un evento crudo, un contador de rechazos y una busqueda. */
   metricEventId: string;
+  /** Campania del resumen sembrado (M6-03): texto unico por tenant, marcador de fuga en el panel de metricas. */
+  metricCampaign: string;
   metricRejectionId: string;
   searchEventId: string;
   /**
@@ -328,7 +330,9 @@ async function seedMetrics(
   client: Client,
   tenantId: string,
   key: string,
-): Promise<Pick<SeededTenant, "metricEventId" | "metricRejectionId" | "searchEventId">> {
+): Promise<
+  Pick<SeededTenant, "metricEventId" | "metricRejectionId" | "searchEventId" | "metricCampaign">
+> {
   const hash = createHash("sha256").update(`seed-visitor-${key}`).digest("hex");
   const metricEventId = await id(
     client,
@@ -349,7 +353,27 @@ async function seedMetrics(
      VALUES ($1,(now() AT TIME ZONE 'UTC')::date,now(),$2,$3,'es','sale',0) RETURNING "id"`,
     [tenantId, hash, `seed-filters-${key}`],
   );
-  return { metricEventId, metricRejectionId, searchEventId };
+  const metricCampaign = `iso-campania-${key}`;
+  // Resumen (M6-03): un agregado diario, uno de busquedas y el marcador del dia. La campania lleva el tenant: es el
+  // marcador de fuga que la suite de aislamiento busca en las respuestas del panel.
+  await client.query(
+    `INSERT INTO "MetricSummary" ("tenantId","day","eventType","pageType","channel","platform","campaign","device","locale",
+       "count","uniqueVisitors","entries")
+     VALUES ($1,(now() AT TIME ZONE 'UTC')::date - 1,'page_view','home','organic_social','instagram',$2,'desktop','es',5,3,3)`,
+    [tenantId, metricCampaign],
+  );
+  await client.query(
+    `INSERT INTO "SearchSummary" ("tenantId","day","operation","bedroomsBucket","searches","zeroResults")
+     VALUES ($1,(now() AT TIME ZONE 'UTC')::date - 1,'sale','any',4,2)`,
+    [tenantId],
+  );
+  await client.query(
+    `INSERT INTO "MetricSummaryDay" ("tenantId","day","timezone","windowStart","windowEnd","events","searches","uniqueVisitors")
+     VALUES ($1,(now() AT TIME ZONE 'UTC')::date - 1,'America/Argentina/Cordoba',
+             now() - interval '2 days', now() - interval '1 day', 5, 4, 3)`,
+    [tenantId],
+  );
+  return { metricEventId, metricRejectionId, searchEventId, metricCampaign };
 }
 
 /**

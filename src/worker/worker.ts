@@ -19,6 +19,7 @@ import { registerEmailHandlers } from "./handlers/index.js";
 import { createRevalidateHandler } from "./handlers/revalidate.handler.js";
 import { checkMetricPartitionHorizon } from "./jobs/check-metric-partition-horizon.js";
 import { reassignMergedNeighborhoods } from "./jobs/reassign-neighborhoods.js";
+import { summarizeMetrics } from "./jobs/summarize-metrics.js";
 import { sweepMediaOrphans } from "./jobs/sweep-media-orphans.js";
 import { cronTask, createScheduler, type ScheduledTask } from "./scheduler.js";
 
@@ -155,6 +156,20 @@ async function main(): Promise<void> {
       clock,
       async (now) => {
         await checkMetricPartitionHorizon({ sequelize, errorLog, logger }, now);
+      },
+      { locker, logger },
+    ),
+  );
+  // L06 (M6-03): resumen nocturno por tenant (03:00 de su zona horaria) y retencion del crudo con resumen. Idempotente.
+  tasks.push(
+    cronTask(
+      "metrics-summary",
+      env.WORKER_METRICS_SUMMARY_INTERVAL_MS,
+      clock,
+      async (now) => {
+        const summary = await summarizeMetrics({ sequelize, errorLog, logger }, now);
+        if (summary.daysSummarized > 0 || summary.rawDeleted > 0 || summary.tenantErrors > 0)
+          logger.info(summary, "metrics summary pass");
       },
       { locker, logger },
     ),

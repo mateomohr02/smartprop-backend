@@ -226,3 +226,66 @@ describe("requireSignedClientIp", () => {
     expect(res.body.errors).toEqual([{ field: "clientIp", message: expect.any(String) }]);
   });
 });
+
+describe("rechazos del formulario -> MetricRejection (M6-03)", () => {
+  type Reason = "lead_honeypot" | "lead_turnstile" | "lead_rate_limited";
+  const sink = () => {
+    const recorded: Array<{ tenantId: string; reason: Reason }> = [];
+    return {
+      recorded,
+      record: (tenantId: string, reason: Reason) => {
+        recorded.push({ tenantId, reason });
+      },
+    };
+  };
+
+  it("honeypot activado: cuenta lead_honeypot (y el cuerpo sigue siendo el del exito)", async () => {
+    const s = sink();
+    const app = appWith([honeypotGuard(s)], { tenantId: TENANT });
+    expect((await request(app).post("/x").send({})).status).toBe(201);
+    expect((await request(app).post("/x").send({ website: "http://spam.example" })).status).toBe(
+      200,
+    );
+    expect(s.recorded).toEqual([{ tenantId: TENANT, reason: "lead_honeypot" }]);
+  });
+
+  it("Turnstile invalido o ausente cuenta lead_turnstile; valido y caido (503) no cuentan", async () => {
+    const s = sink();
+    const app = appWith([turnstileGuard(new FakeTurnstileVerifier(), s)], { tenantId: TENANT });
+    const send = (body: object) => request(app).post("/x").send(body);
+    expect((await send({ turnstileToken: FAKE_TURNSTILE_TOKENS.valid })).status).toBe(201);
+    expect((await send({ turnstileToken: FAKE_TURNSTILE_TOKENS.invalid })).status).toBe(200);
+    expect((await send({})).status).toBe(200); // sin token
+    expect((await send({ turnstileToken: FAKE_TURNSTILE_TOKENS.unavailable })).status).toBe(503);
+    expect(s.recorded).toEqual([
+      { tenantId: TENANT, reason: "lead_turnstile" },
+      { tenantId: TENANT, reason: "lead_turnstile" },
+    ]);
+  });
+
+  it("limite por visitante y por contacto (429) cuentan lead_rate_limited; lo permitido no", async () => {
+    const s = sink();
+    const { limiter } = fakeLimiter();
+    const visitor = appWith(
+      [visitorRateLimit(limiter, { ...DEFAULT_LEADS_CONFIG, visitorIpPerHour: 1 }, s)],
+      { tenantId: TENANT, clientIp: "203.0.113.7" },
+    );
+    expect((await request(visitor).post("/x").send({})).status).toBe(201);
+    expect((await request(visitor).post("/x").send({})).status).toBe(429);
+    const contact = appWith(
+      contactRateLimits(limiter, { ...DEFAULT_LEADS_CONFIG, contactPerHour: 1 }, s),
+      { tenantId: TENANT },
+    );
+    expect((await request(contact).post("/x").send({ email: "z@example.com" })).status).toBe(201);
+    expect((await request(contact).post("/x").send({ email: "z@example.com" })).status).toBe(429);
+    expect(s.recorded).toEqual([
+      { tenantId: TENANT, reason: "lead_rate_limited" },
+      { tenantId: TENANT, reason: "lead_rate_limited" },
+    ]);
+  });
+
+  it("sin sink los guardas funcionan igual (el conteo es opcional)", async () => {
+    const app = appWith([honeypotGuard()], { tenantId: TENANT });
+    expect((await request(app).post("/x").send({ website: "x" })).status).toBe(200);
+  });
+});
