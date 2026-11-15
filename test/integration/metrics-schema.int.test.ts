@@ -477,7 +477,39 @@ describe("esquema de metricas y particiones (M6-02)", () => {
   });
 
   describe("DailySalt: sal aleatoria diaria (global, sin RLS ni datos personales)", () => {
-    const repo = () => createDailySaltRepository(sequelize);
+    // Las pruebas de abajo usan dias fijos (2020, 2031): el repositorio de prueba admite dias anteriores al de la base.
+    const repo = () => createDailySaltRepository(sequelize, { allowPastDays: true });
+
+    it("getOrCreate (modo estricto, el de produccion) rechaza un dia anterior al `now()` de la base: ni lo crea ni lo lee", async () => {
+      const strict = createDailySaltRepository(sequelize);
+      const [today] = (
+        await migrator.query<{ day: string }>(
+          `SELECT to_char((now() AT TIME ZONE 'UTC')::date, 'YYYY-MM-DD') AS day, to_char((now() AT TIME ZONE 'UTC')::date - 1, 'YYYY-MM-DD') AS yesterday`,
+        )
+      ).rows;
+      // Ayer (segun la base) esta vencido aunque el reloj de la API diga otra cosa; una sal ya existente tampoco se devuelve.
+      await migrator.query(
+        `INSERT INTO "DailySalt" ("day","salt") VALUES ((now() AT TIME ZONE 'UTC')::date - 1, $1) ON CONFLICT DO NOTHING`,
+        ["f".repeat(64)],
+      );
+      const { rows } = await migrator.query<{ yesterday: string }>(
+        `SELECT to_char((now() AT TIME ZONE 'UTC')::date - 1, 'YYYY-MM-DD') AS yesterday`,
+      );
+      await expect(strict.getOrCreate(rows[0]!.yesterday, "a".repeat(64))).rejects.toThrow(
+        /vencido/,
+      );
+      await expect(strict.getOrCreate("2020-01-01", "a".repeat(64))).rejects.toThrow(/vencido/);
+      expect(
+        (await migrator.query(`SELECT 1 FROM "DailySalt" WHERE "day" = '2020-01-01'`)).rowCount,
+      ).toBe(0);
+      // Hoy y los dias futuros si.
+      await expect(strict.getOrCreate(today!.day, "b".repeat(64))).resolves.toMatch(
+        /^[0-9a-f]{64}$/,
+      );
+      await expect(strict.getOrCreate("2099-01-01", "c".repeat(64))).resolves.toMatch(
+        /^[0-9a-f]{64}$/,
+      );
+    });
 
     it("la sal es unica por dia: la misma entre replicas (incluso concurrentes) y no cambia una vez creada", async () => {
       const [a, b] = await Promise.all([

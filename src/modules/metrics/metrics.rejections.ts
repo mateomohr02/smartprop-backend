@@ -95,7 +95,11 @@ export function createRejectionRecorder(deps: RejectionRecorderDeps): RejectionR
           if (failures >= MAX_FLUSH_FAILURES) continue; // se abandona: no se reintenta para siempre
           if (buffer.has(key) || buffer.size < MAX_BUFFERED_KEYS) {
             const current = buffer.get(key);
-            buffer.set(key, { count: (current?.count ?? 0) + row.count, failures });
+            // Si mientras tanto llego otro conteo de la misma clave, se conserva el MAYOR numero de fallos.
+            buffer.set(key, {
+              count: (current?.count ?? 0) + row.count,
+              failures: Math.max(current?.failures ?? 0, failures),
+            });
           }
         }
       }

@@ -506,6 +506,77 @@ describe("panel de metricas (M6-03)", () => {
       expect(dto.hiddenCells).toBe(1);
     });
 
+    it("RT-12 por dia: celdas-dia chicas que sumadas pasarian el umbral NO aparecen en ningun rango (ni se deducen restando rangos)", async () => {
+      all("metrics.segmented");
+      // Region S: 2 visitantes el dia 10 y 1 el dia 11 (3 en total: antes pasaba el corte al consultar el rango entero).
+      for (const v of ["s1", "s2"])
+        await w.event("a", "2026-11-10T12:00:00Z", { visitor: v, region: "S" });
+      await w.event("a", "2026-11-11T12:00:00Z", { visitor: "s3", region: "S" });
+      // Region R: 3 visitantes cada dia (visible todos los dias).
+      for (const day of ["10", "11"]) {
+        for (const v of ["r1", "r2", "r3"]) {
+          await w.event("a", `2026-11-${day}T13:00:00Z`, { visitor: `${v}-${day}`, region: "R" });
+        }
+      }
+      await w.summarize(NOW);
+      const query = async (range: string) =>
+        MetricsTrafficDtoSchema.parse(
+          data(await w.get("ownerA", `/api/v1/metrics/traffic?${range}&groupBy=region,device`)),
+        );
+      for (const range of [
+        "from=2026-11-10&to=2026-11-10",
+        "from=2026-11-11&to=2026-11-11",
+        "from=2026-11-10&to=2026-11-11",
+        "from=2026-11-10&to=2026-11-12",
+      ]) {
+        const dto = await query(range);
+        expect(
+          dto.rows.map((r) => r.dimensions.region),
+          range,
+        ).toEqual(["R"]);
+        expect(dto.hiddenCells, range).toBe(1);
+      }
+      // R se suma dia a dia (6 visitas en el rango entero) y nada de S entra en ninguna suma.
+      expect((await query("from=2026-11-10&to=2026-11-11")).rows[0]!.pageViews).toBe(6);
+      // Con un preset ocurre lo mismo (el rango no se puede elegir para esquivar el corte).
+      const preset = MetricsTrafficDtoSchema.parse(
+        data(
+          await w.get("ownerA", "/api/v1/metrics/traffic?preset=last_7_days&groupBy=region,device"),
+        ),
+      );
+      expect(preset.rows.map((r) => r.dimensions.region)).toEqual(["R"]);
+    });
+
+    it("RT-12 por dia: una celda visible un dia y chica otro solo suma el dia visible (restar rangos no revela el dia chico)", async () => {
+      all("metrics.segmented");
+      for (const v of ["a1", "a2", "a3"])
+        await w.event("a", "2026-11-10T12:00:00Z", { visitor: v, region: "S" });
+      for (const v of ["b1", "b2"])
+        await w.event("a", "2026-11-11T12:00:00Z", { visitor: v, region: "S" });
+      await w.summarize(NOW);
+      const views = async (range: string) =>
+        MetricsTrafficDtoSchema.parse(
+          data(await w.get("ownerA", `/api/v1/metrics/traffic?${range}&groupBy=region,device`)),
+        ).rows.map((r) => r.pageViews);
+      expect(await views("from=2026-11-10&to=2026-11-10")).toEqual([3]);
+      expect(await views("from=2026-11-11&to=2026-11-11")).toEqual([]);
+      // El rango de los dos dias da lo mismo que el primero: la diferencia es 0 y no dice nada del dia chico.
+      expect(await views("from=2026-11-10&to=2026-11-11")).toEqual([3]);
+    });
+
+    it("`hiddenCells` nunca da el conteo exacto: con muchas celdas ocultas vale 1", async () => {
+      all("metrics.segmented");
+      for (const region of ["A", "B", "C", "D", "E"]) {
+        await w.event("a", "2026-11-10T12:00:00Z", { visitor: `solo-${region}`, region });
+      }
+      await w.summarize(NOW);
+      const dto = MetricsTrafficDtoSchema.parse(
+        data(await w.get("ownerA", `/api/v1/metrics/traffic?${RANGE}&groupBy=region,device`)),
+      );
+      expect(dto.rows).toEqual([]);
+      expect(dto.hiddenCells).toBe(1);
+    });
+
     it("RT-12: pais + dispositivo tambien cruza geografia; sin geografia (canal + dispositivo) no se oculta nada", async () => {
       all("metrics.segmented");
       await w.event("a", "2026-11-10T12:00:00Z", {

@@ -4,6 +4,7 @@ import {
   METRIC_REJECTION_REASONS,
   UNMET_DEMAND_BASE_LIMIT,
   addDays,
+  isGeoCrossed,
   metricsAccess,
   maskSmallCells,
   type DayKey,
@@ -197,9 +198,8 @@ export function createMetricsPanelService(deps: MetricsPanelDeps) {
     /**
      * `GET /metrics/traffic` (`metrics.segmented`, exigido por la ruta): visitas por 1 a 3 dimensiones. Con `section` se
      * cuentan las vistas de bloque (`section_view`); si no, las paginas vistas. RT-12: si cruza geografia con otra
-     * dimension, las celdas con menos de 3 visitantes unicos se QUITAN (`maskSmallCells`); como el resumen guarda unicos
-     * por fila fina, el corte usa una COTA INFERIOR de los unicos reales del grupo (nunca sobrestima: no deja pasar una
-     * celda chica por contar dos veces al mismo visitante). Las campanias se topean (`MAX_TRAFFIC_CAMPAIGNS`).
+     * dimension, el corte es POR CELDA Y POR DIA en SQL (cota inferior de unicos < 3 -> la celda-dia no se suma), antes de
+     * sumar los dias: ningun rango o preset deja deducir una celda por diferencia. Riesgo residual documentado en el README. Las campanias se topean (`MAX_TRAFFIC_CAMPAIGNS`).
      */
     async traffic(query: MetricsTrafficQuery): Promise<MetricsTrafficDto> {
       const tenantId = requireTenantId();
@@ -221,9 +221,12 @@ export function createMetricsPanelService(deps: MetricsPanelDeps) {
         eventType,
         query.groupBy,
         top,
+        isGeoCrossed(query.groupBy),
       );
+      // Red de seguridad: `maskSmallCells` de shared sobre lo que dejo pasar el corte por dia (que ya suma solo celdas-dia
+      // de 3 o mas visitantes, asi que aca no deberia quitar nada).
       const masked = maskSmallCells(
-        found.map((row) => ({ row, uniqueVisitors: row.visitorsLowerBound })),
+        found.rows.map((row) => ({ row, uniqueVisitors: row.visitorsLowerBound })),
         query.groupBy,
       );
       const visible: TrafficGroupRow[] = masked.rows.map((item) => item.row).slice(0, query.limit);
@@ -262,7 +265,9 @@ export function createMetricsPanelService(deps: MetricsPanelDeps) {
             won: leadCounts ? (lead?.won ?? 0) : null,
           };
         }),
-        hiddenCells: masked.hiddenCells,
+        // NUNCA el conteo exacto: saberlo (y restarlo entre consultas) ayudaria a ubicar las celdas ocultas. Es 0 o 1:
+        // "hay celdas ocultas". PEDIDO para contracts: pasar el campo a booleano (`hasHiddenCells`).
+        hiddenCells: found.anyHidden || masked.hiddenCells > 0 ? 1 : 0,
       };
     },
 

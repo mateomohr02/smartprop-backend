@@ -161,6 +161,7 @@ export function registerModuleRoutes(
     rateLimiter?: RateLimiter;
     clock: Clock;
     corsOrigins: readonly string[];
+    nodeEnv: string;
     logger: Logger;
   },
 ): { observability: AuthObservability } | undefined {
@@ -248,7 +249,10 @@ export function registerModuleRoutes(
       sequelize: security.sequelize,
       clock: deps.clock,
       salts: new DbDailySaltProvider(
-        createDailySaltRepository(security.metrics.saltSequelize ?? security.sequelize),
+        createDailySaltRepository(security.metrics.saltSequelize ?? security.sequelize, {
+          // Solo las pruebas (reloj falso en el pasado) admiten la sal de un dia anterior al de la base (D3).
+          allowPastDays: deps.nodeEnv === "test",
+        }),
       ),
       config: security.metrics.config,
     });
@@ -326,6 +330,7 @@ export function createApp({
     rateLimiter,
     clock,
     corsOrigins: env.CORS_ORIGINS,
+    nodeEnv: env.NODE_ENV,
     logger,
   });
   extraRoutes?.(registry);

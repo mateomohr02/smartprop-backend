@@ -9,7 +9,7 @@ import { QueryTypes, type Sequelize } from "sequelize";
  */
 export interface DailySaltRepository {
   /**
-   * Devuelve la sal del dia, creandola con `candidate` si no existe. `INSERT ... ON CONFLICT DO NOTHING` y despues
+   * Devuelve la sal del dia (nunca la de un dia anterior al de la base: lanza), creandola con `candidate` si no existe. `INSERT ... ON CONFLICT DO NOTHING` y despues
    * `SELECT`: con varias replicas gana una sola sal por dia y todas leen la misma.
    */
   getOrCreate(day: DayKey, candidate: string): Promise<string>;
@@ -23,9 +23,28 @@ export interface DailySaltRepository {
   deleteExpired(appToday: DayKey): Promise<number>;
 }
 
-export function createDailySaltRepository(sequelize: Sequelize): DailySaltRepository {
+export interface DailySaltRepositoryOptions {
+  /**
+   * SOLO PRUEBAS (el arnes usa relojes falsos en el pasado). Por defecto `getOrCreate` rechaza los dias anteriores al dia
+   * UTC de `now()` de la BASE: ni crea ni devuelve la sal de un dia ya vencido (D3), aunque el reloj de la API se atrase o
+   * alguien lo manipule. `createApp` solo lo habilita con `NODE_ENV=test`.
+   */
+  allowPastDays?: boolean;
+}
+
+export function createDailySaltRepository(
+  sequelize: Sequelize,
+  options: DailySaltRepositoryOptions = {},
+): DailySaltRepository {
   return {
     async getOrCreate(day, candidate) {
+      if (!options.allowPastDays) {
+        const [check] = await sequelize.query<{ past: boolean }>(
+          `SELECT ($1::date < (now() AT TIME ZONE 'UTC')::date) AS "past"`,
+          { bind: [day], type: QueryTypes.SELECT },
+        );
+        if (check?.past) throw new Error("La sal diaria de un dia ya vencido no se crea ni se lee");
+      }
       await sequelize.query(
         `INSERT INTO "DailySalt" ("day", "salt") VALUES ($1::date, $2) ON CONFLICT ("day") DO NOTHING`,
         { bind: [day, candidate], type: QueryTypes.INSERT },

@@ -1,4 +1,5 @@
 import {
+  MIN_UNIQUE_VISITORS_PER_CELL,
   type DayKey,
   type LeadLostReason,
   type LeadSource,
@@ -151,7 +152,9 @@ export interface MetricQueryRepository {
     eventType: string,
     groupBy: readonly MetricDimension[],
     topCampaigns: readonly string[] | null,
-  ): Promise<TrafficGroupRow[]>;
+    /** RT-12: oculta cada celda-DIA con menos de 3 visitantes unicos (cota inferior) ANTES de sumar los dias. */
+    maskDaily: boolean,
+  ): Promise<{ rows: TrafficGroupRow[]; anyHidden: boolean }>;
   leadGroups(
     tenantId: string,
     start: Date,
@@ -279,7 +282,7 @@ export function createMetricQueryRepository(sequelize: Sequelize): MetricQueryRe
       return rows.map((row) => row.campaign);
     },
 
-    async traffic(tenantId, from, to, eventType, groupBy, topCampaigns) {
+    async traffic(tenantId, from, to, eventType, groupBy, topCampaigns, maskDaily) {
       const cols = columns(groupBy, "summary");
       const campaignBind = topCampaigns === null ? null : 5;
       const select1 = cols.map((c) => expression(c, c, campaignBind)).join(", ");
@@ -290,32 +293,62 @@ export function createMetricQueryRepository(sequelize: Sequelize): MetricQueryRe
       // Visitantes unicos: el resumen guarda unicos por fila fina (un visitante que ve dos tipos de pagina esta en dos
       // filas), asi que no se pueden sumar sin mas. Por dia y grupo: (1) en `page_view` se suman solo las filas de ENTRADA
       // (`channel` no nulo: una por visita, el visitante esta en una) y (2) el MAXIMO por fila es una cota INFERIOR de los
-      // unicos reales. El valor mostrado es el mayor de los dos; RT-12 usa solo la cota inferior (nunca sobrestima).
+      // unicos reales del dia. El valor mostrado es el mayor de los dos.
+      // RT-12 POR DIA: con `maskDaily`, una celda-dia es visible solo si su cota inferior es >= 3, y SOLO las celdas-dia
+      // visibles se suman. Ningun rango o preset puede sumar celdas chicas hasta superar el umbral ni deducir una celda
+      // oculta restando dos rangos: lo oculto no entra en ninguna suma. (Las constantes se interpolan; no son datos.)
+      const visibleExpr = maskDaily
+        ? `(max(x."uniqueVisitors") >= ${String(MIN_UNIQUE_VISITORS_PER_CELL)})`
+        : "TRUE";
       const entryOnly = eventType === "page_view" ? `FILTER (WHERE x."channel" IS NOT NULL)` : "";
-      const rows = await select<Record<string, string | number | null>>(
-        `SELECT ${outer}, sum(c)::float8 AS "pageViews", sum(GREATEST(COALESCE(u, 0), m))::float8 AS "uniqueVisitors",
-                sum(m)::float8 AS "lowerBound", sum(e)::float8 AS "entries"
-         FROM (
-           SELECT x."day", ${select1}, sum(x."count") AS c, sum(x."uniqueVisitors") ${entryOnly} AS u,
-                  max(x."uniqueVisitors") AS m, sum(x."entries") AS e
-           FROM "MetricSummary" x
-           WHERE x."tenantId" = $1::uuid AND x."day" BETWEEN $2::date AND $3::date AND x."eventType" = $4
-           GROUP BY x."day", ${group1}
-         ) per_day
-         GROUP BY ${outer}
+      const rows = await select<Record<string, string | number | boolean | null>>(
+        `SELECT * FROM (
+           SELECT ${outer},
+                  (sum(c) FILTER (WHERE visible))::float8 AS "pageViews",
+                  (sum(GREATEST(COALESCE(u, 0), m)) FILTER (WHERE visible))::float8 AS "uniqueVisitors",
+                  (sum(m) FILTER (WHERE visible))::float8 AS "lowerBound",
+                  (sum(e) FILTER (WHERE visible))::float8 AS "entries",
+                  (count(*) FILTER (WHERE visible)) AS "visibleDays",
+                  bool_or(bool_or(NOT visible)) OVER () AS "anyHidden"
+           FROM (
+             SELECT x."day", ${select1}, sum(x."count") AS c, sum(x."uniqueVisitors") ${entryOnly} AS u,
+                    max(x."uniqueVisitors") AS m, sum(x."entries") AS e, ${visibleExpr} AS visible
+             FROM "MetricSummary" x
+             WHERE x."tenantId" = $1::uuid AND x."day" BETWEEN $2::date AND $3::date AND x."eventType" = $4
+             GROUP BY x."day", ${group1}
+           ) per_day
+           GROUP BY ${outer}
+         ) grouped
+         WHERE "visibleDays" > 0
          ORDER BY "pageViews" DESC, ${outer}
          LIMIT ${String(TRAFFIC_FETCH_CAP)}`,
         bind,
       );
-      return rows.map((row) => ({
-        dimensions: Object.fromEntries(
-          groupBy.map((dimension, i) => [dimension, row[cols[i]!] as string | null]),
-        ),
-        pageViews: Number(row.pageViews),
-        uniqueVisitors: Number(row.uniqueVisitors),
-        visitorsLowerBound: Number(row.lowerBound),
-        entries: Number(row.entries),
-      }));
+      // `anyHidden` se calcula sobre TODOS los grupos (aun los ocultos por completo), pero la consulta solo devuelve los
+      // visibles: si no quedo ninguno no hay fila que lo diga, asi que se consulta aparte.
+      let anyHidden = rows.some((row) => row.anyHidden === true);
+      if (rows.length === 0 && maskDaily) {
+        const hidden = await select<{ hidden: boolean }>(
+          `SELECT EXISTS (
+             SELECT 1 FROM "MetricSummary" x
+             WHERE x."tenantId" = $1::uuid AND x."day" BETWEEN $2::date AND $3::date AND x."eventType" = $4
+           ) AS "hidden"`,
+          bind.slice(0, 4),
+        );
+        anyHidden = hidden[0]?.hidden === true;
+      }
+      return {
+        anyHidden,
+        rows: rows.map((row) => ({
+          dimensions: Object.fromEntries(
+            groupBy.map((dimension, i) => [dimension, row[cols[i]!] as string | null]),
+          ),
+          pageViews: Number(row.pageViews),
+          uniqueVisitors: Number(row.uniqueVisitors),
+          visitorsLowerBound: Number(row.lowerBound),
+          entries: Number(row.entries),
+        })),
+      };
     },
 
     async leadGroups(tenantId, start, end, groupBy, topCampaigns) {
