@@ -923,6 +923,7 @@ describe("loadBootstrapEnv", () => {
           NODE_ENV: "development",
           MEDIA_STORAGE: "fake",
           TURNSTILE_VERIFIER: "fake",
+          MERCADOPAGO: "fake",
         }),
       ),
     ).toThrow(/SITE_PREVIEW_SECRET.*obligatoria para arrancar/);
@@ -936,6 +937,7 @@ describe("loadBootstrapEnv", () => {
           NODE_ENV: "development",
           MEDIA_STORAGE: "fake",
           TURNSTILE_VERIFIER: "fake",
+          MERCADOPAGO: "fake",
           SITE_PREVIEW_SECRET: previewSecret,
         }),
       ).sitePreviewSecret,
