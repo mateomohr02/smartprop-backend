@@ -14,6 +14,8 @@ export interface EmailHandlersDeps {
   fallbackFromAddress: string;
   /** Tope de confirmaciones al visitante por tenant y por hora. */
   confirmationPerTenantPerHour: number;
+  /** Tope de confirmaciones por destinatario canonico y por dia (por defecto 3). */
+  confirmationPerRecipientPerDay?: number;
   /** `ADMIN_ALERT_EMAIL` ya separado en direcciones. */
   adminAlertRecipients: readonly string[];
 }
@@ -29,6 +31,9 @@ export function registerEmailHandlers(registry: HandlerRegistry, deps: EmailHand
       maxAttempts: deps.maxAttempts,
       fallbackFromAddress: deps.fallbackFromAddress,
       confirmationPerTenantPerHour: deps.confirmationPerTenantPerHour,
+      ...(deps.confirmationPerRecipientPerDay !== undefined
+        ? { confirmationPerRecipientPerDay: deps.confirmationPerRecipientPerDay }
+        : {}),
     }),
   );
   registry.register(

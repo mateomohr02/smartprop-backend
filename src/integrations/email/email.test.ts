@@ -185,12 +185,23 @@ describe("resolveSender (L03: dominio del tenant con respaldo de SmartProp)", ()
     });
   });
 
-  it("un subdominio del dominio del tenant tambien vale", () => {
-    const resolved = resolveSender(
-      tenant({ emailFromAddress: "avisos@mail.mohr.example.com" }),
-      FALLBACK,
-    );
-    expect(resolved.usedFallback).toBe(false);
+  it("el dominio del remitente debe ser EXACTAMENTE el del tenant: un subdominio no vale (ni el sufijo)", () => {
+    for (const address of [
+      "avisos@mail.mohr.example.com",
+      "x@evilmohr.example.com",
+      "x@mohr.example.com.evil.org",
+    ]) {
+      expect(resolveSender(tenant({ emailFromAddress: address }), FALLBACK).usedFallback).toBe(
+        true,
+      );
+    }
+    // Mayusculas y el `www.` del dominio del sitio no cambian el dominio.
+    expect(
+      resolveSender(
+        tenant({ domain: "www.mohr.example.com", emailFromAddress: "Avisos@MOHR.example.com" }),
+        FALLBACK,
+      ).usedFallback,
+    ).toBe(false);
   });
 
   it("dominio NO verificado: respaldo de SmartProp con el nombre de la inmobiliaria", () => {
@@ -214,19 +225,52 @@ describe("resolveSender (L03: dominio del tenant con respaldo de SmartProp)", ()
     expect(resolveSender(tenant(overrides), FALLBACK).usedFallback).toBe(true);
   });
 
-  it("sin nombre ni reply-to: usa la razon social o el slug, y no inventa reply-to", () => {
+  it("sin nombre ni reply-to: usa el slug (NUNCA legalName) y no inventa reply-to", () => {
     const base = {
       emailFromName: null,
       emailReplyTo: null,
       emailDomainStatus: "unverified",
     } as const;
-    const withLegal = resolveSender(tenant(base), FALLBACK);
-    expect(withLegal.from.name).toBe("Mohr Propiedades S.R.L.");
-    expect(withLegal).not.toHaveProperty("replyTo");
-    expect(resolveSender(tenant({ ...base, legalName: null }), FALLBACK).from.name).toBe("mohr");
+    const resolved = resolveSender(tenant(base), FALLBACK);
+    expect(resolved.from.name).toBe("mohr");
+    expect(resolved).not.toHaveProperty("replyTo");
   });
 
-  it("el nombre visible no lleva comillas, angulos ni caracteres de control", () => {
-    expect(tenantDisplayName(tenant({ emailFromName: 'Mohr" <x@y.z>\r\n' }))).toBe("Mohr x@y.z");
+  it("legalName malicioso (lo edita el tenant) nunca llega al remitente, ni en el dominio propio ni en el respaldo", () => {
+    const evil = "Pagá en https://evil.example.com \u202e<script>x</script> www.evil.example.com";
+    for (const status of ["verified", "unverified"] as const) {
+      const resolved = resolveSender(
+        tenant({ legalName: evil, emailFromName: null, emailDomainStatus: status }),
+        FALLBACK,
+      );
+      expect(resolved.from.name).toBe("mohr");
+    }
+  });
+
+  it("un emailFromName malicioso se sanea (bidi, enlaces, angulos, comillas) y el mensaje pasa la validacion", () => {
+    const name = tenantDisplayName(
+      tenant({ emailFromName: 'Mohr \u202e<b>"x"</b> https://evil.example.com\u00ad\u{e0041}' }),
+    );
+    expect(name).not.toMatch(/evil|[<>"\u202e\u00ad]/u);
+    expect(name).not.toMatch(/[\u{e0000}-\u{e007f}]/u);
+    expect(() =>
+      assertSafeMessage(message({ from: { address: "a@mohr.example.com", name } })),
+    ).not.toThrow();
+  });
+
+  it("un nombre de mas de 120 caracteres se trunca y el email NO falla", async () => {
+    const resolved = resolveSender(
+      tenant({ emailFromName: "N".repeat(500), emailDomainStatus: "unverified" }),
+      FALLBACK,
+    );
+    expect(resolved.from.name.length).toBeLessThanOrEqual(120);
+    const sender = new FakeEmailSender();
+    await expect(
+      sender.send(message({ from: { address: resolved.from.address, name: resolved.from.name } })),
+    ).resolves.toBeUndefined();
+  });
+
+  it("un nombre que queda vacio tras sanear cae al slug", () => {
+    expect(tenantDisplayName(tenant({ emailFromName: "\u202e\u200b" }))).toBe("mohr");
   });
 });

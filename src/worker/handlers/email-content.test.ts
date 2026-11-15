@@ -35,6 +35,25 @@ describe("neutralizeVisitorText", () => {
     expect(out.startsWith("hola ")).toBe(true);
   });
 
+  it("caracteres invisibles (guion blando, CGJ, separador mongol, tags) no esconden un enlace", () => {
+    for (const hidden of ["\u00ad", "\u034f", "\u180e", "\u{e0041}"]) {
+      const out = neutralizeVisitorText(`evil${hidden}.example${hidden}.com`, { max: 200 });
+      expect(out).not.toMatch(/evil|example/);
+      expect(out).toContain(LINK_PLACEHOLDER);
+    }
+    expect(neutralizeVisitorText("a\u00adb\u034fc\u180ed\u{e0041}e", { max: 50 })).toBe("abcde");
+  });
+
+  it("'Hola.Me' (falta el espacio tras el punto) no es un enlace: se separa sin tapar el texto", () => {
+    expect(neutralizeVisitorText("Hola.Me interesa. Gracias.Saludos", { max: 100 })).toBe(
+      "Hola. Me interesa. Gracias. Saludos",
+    );
+    // Pero un dominio real, con minusculas, ruta o el TLD en mayusculas, sigue siendo un enlace.
+    for (const link of ["hola.me", "Hola.Me/x", "Hola.COM", "EVIL.COM", "Hola.me"]) {
+      expect(neutralizeVisitorText(link, { max: 100 }), link).toBe(LINK_PLACEHOLDER);
+    }
+  });
+
   it("conserva el texto comun, los acentos, los numeros y los saltos de linea del mensaje", () => {
     const text =
       "Hola, quiero ver el depto.\nMe sirve el jueves 15:30, precio: 150000 USD. ¿Ñandú?";

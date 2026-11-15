@@ -28,6 +28,7 @@ describe("loadWorkerEnv", () => {
       EMAIL_TIMEOUT_MS: 10_000,
       ADMIN_ALERT_EMAIL: [],
       LEAD_CONFIRMATION_PER_TENANT_PER_HOUR: 60,
+      LEAD_CONFIRMATION_PER_RECIPIENT_PER_DAY: 3,
     });
   });
 

@@ -23,6 +23,8 @@ export class FakeEmailSender implements EmailSender {
   alwaysFail = false;
   /** Si es `true`, TODAS las llamadas se rechazan con un 4xx. */
   alwaysReject = false;
+  /** Si devuelve `true` para un mensaje, ese envio se rechaza con un 4xx (p. ej. un remitente cuyo dominio no esta verificado). */
+  rejectWhen: ((message: EmailMessage) => boolean) | undefined;
   private readonly keys = new Set<string>();
 
   send(message: EmailMessage): Promise<void> {
@@ -32,7 +34,8 @@ export class FakeEmailSender implements EmailSender {
     } catch (error) {
       return Promise.reject(error instanceof Error ? error : new EmailSendError("invalid_message"));
     }
-    if (this.alwaysReject) return Promise.reject(new EmailSendError("rejected", 403));
+    if (this.alwaysReject || this.rejectWhen?.(message) === true)
+      return Promise.reject(new EmailSendError("rejected", 403));
     if (this.alwaysFail || this.failNext > 0) {
       if (this.failNext > 0) this.failNext -= 1;
       return Promise.reject(new EmailSendError("unavailable", 503));
@@ -62,5 +65,6 @@ export class FakeEmailSender implements EmailSender {
     this.failNext = 0;
     this.alwaysFail = false;
     this.alwaysReject = false;
+    this.rejectWhen = undefined;
   }
 }

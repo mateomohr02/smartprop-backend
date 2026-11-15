@@ -1,7 +1,14 @@
 import { LeadEmailPayloadSchema } from "@smartprop/shared";
 import type { Sequelize } from "sequelize";
 import { loadLeadEmailData } from "../../db/repositories/lead-email.repository.js";
-import { resolveSender, type EmailSender } from "../../integrations/email/index.js";
+import {
+  EmailSendError,
+  resolveSender,
+  type EmailAddress,
+  type EmailMessage,
+  type EmailSender,
+} from "../../integrations/email/index.js";
+import { canonicalEmailKey } from "../../modules/leads/leads.canonical.js";
 import {
   enqueue,
   OutboxPayloadSchema,
@@ -57,7 +64,11 @@ export interface EmailHandlerDeps {
   fallbackFromAddress: string;
   /** Tope de confirmaciones al visitante por tenant y por hora. */
   confirmationPerTenantPerHour: number;
+  /** Tope de confirmaciones por destinatario (email canonico) y por dia, por tenant. Por defecto 3. */
+  confirmationPerRecipientPerDay?: number;
 }
+
+export const DEFAULT_CONFIRMATIONS_PER_RECIPIENT_PER_DAY = 3;
 
 export class EmailJobError extends Error {
   constructor(message: string) {
@@ -68,6 +79,37 @@ export class EmailJobError extends Error {
 
 export function createEmailHandler(deps: EmailHandlerDeps): JobHandler {
   const { sequelize, sender, logger } = deps;
+
+  /**
+   * Envia por el remitente resuelto. Si el proveedor RECHAZA (4xx) un mensaje que sale del dominio del tenant (p. ej. el
+   * dominio dejo de estar verificado), reintenta UNA vez en el mismo intento con el remitente de respaldo de SmartProp y
+   * una clave de idempotencia distinta, para no perder el aviso (L03). Cualquier otro error se relanza (el runner
+   * reintenta con backoff).
+   */
+  async function sendWithFallback(
+    message: Omit<EmailMessage, "from">,
+    from: EmailAddress,
+    usedFallback: boolean,
+    fallbackFrom: EmailAddress,
+    jobId: string,
+  ): Promise<void> {
+    try {
+      await sender.send({ ...message, from });
+    } catch (error) {
+      if (usedFallback || !(error instanceof EmailSendError) || error.code !== "rejected") {
+        throw error;
+      }
+      logger.warn(
+        { jobId },
+        "el proveedor rechazo el remitente del tenant: se reintenta con el de respaldo",
+      );
+      await sender.send({
+        ...message,
+        from: fallbackFrom,
+        idempotencyKey: recipientIdempotencyKey(message.idempotencyKey, "fallback"),
+      });
+    }
+  }
 
   async function raiseAlert(
     job: JobContext,
@@ -111,6 +153,7 @@ export function createEmailHandler(deps: EmailHandlerDeps): JobHandler {
     );
     const sender_ = resolveSender(data.tenant, { fallbackFromAddress: deps.fallbackFromAddress });
     const brand = sender_.from.name;
+    const fallbackFrom = { address: deps.fallbackFromAddress, name: brand };
     const base = { jobId: job.id, template, usedFallback: sender_.usedFallback };
 
     if (template === "lead_new") {
@@ -124,14 +167,19 @@ export function createEmailHandler(deps: EmailHandlerDeps): JobHandler {
         message: data.activity.body,
       });
       for (const recipient of data.recipients) {
-        await sender.send({
-          from: sender_.from,
-          to: [recipient.email],
-          subject: built.subject,
-          text: built.text,
-          idempotencyKey: recipientIdempotencyKey(job.idempotencyKey, recipient.id),
-          signal: job.signal,
-        });
+        await sendWithFallback(
+          {
+            to: [recipient.email],
+            subject: built.subject,
+            text: built.text,
+            idempotencyKey: recipientIdempotencyKey(job.idempotencyKey, recipient.id),
+            signal: job.signal,
+          },
+          sender_.from,
+          sender_.usedFallback,
+          fallbackFrom,
+          job.id,
+        );
       }
       logger.info({ ...base, recipients: data.recipients.length }, "email de lead enviado");
       return;
@@ -149,20 +197,40 @@ export function createEmailHandler(deps: EmailHandlerDeps): JobHandler {
       );
       return;
     }
+    // Tope por destinatario canonico (a+1@x.com y a@x.com cuentan igual) y por dia: limita el mail-bombing a un tercero
+    // desde el dominio de SmartProp. La posicion sale de columnas con el reloj inyectado: igual en cada reintento.
+    const canonical = canonicalEmailKey(data.contact.emailNorm);
+    const sameRecipient = (data.confirmationDayEmails ?? []).filter(
+      (email) => canonicalEmailKey(email) === canonical,
+    ).length;
+    const perRecipient =
+      deps.confirmationPerRecipientPerDay ?? DEFAULT_CONFIRMATIONS_PER_RECIPIENT_PER_DAY;
+    if (sameRecipient > perRecipient) {
+      logger.warn(
+        { ...base, limit: perRecipient },
+        "confirmacion omitida: tope por destinatario y dia",
+      );
+      return;
+    }
     const built = buildVisitorConfirmationEmail({
       brand,
       visitorName: data.contact.name,
       locale: data.lead.locale,
     });
-    await sender.send({
-      from: sender_.from,
-      to: [data.contact.emailNorm],
-      ...(sender_.replyTo ? { replyTo: sender_.replyTo } : {}),
-      subject: built.subject,
-      text: built.text,
-      idempotencyKey: recipientIdempotencyKey(job.idempotencyKey, data.contact.emailNorm),
-      signal: job.signal,
-    });
+    await sendWithFallback(
+      {
+        to: [data.contact.emailNorm],
+        ...(sender_.replyTo ? { replyTo: sender_.replyTo } : {}),
+        subject: built.subject,
+        text: built.text,
+        idempotencyKey: recipientIdempotencyKey(job.idempotencyKey, data.contact.emailNorm),
+        signal: job.signal,
+      },
+      sender_.from,
+      sender_.usedFallback,
+      fallbackFrom,
+      job.id,
+    );
     logger.info({ ...base }, "email de lead enviado");
   }
 

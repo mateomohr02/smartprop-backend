@@ -26,3 +26,4 @@ export {
   type SenderConfig,
   type TenantSender,
 } from "./sender.js";
+export { LINK_PLACEHOLDER, neutralizeVisitorText, type NeutralizeOptions } from "./sanitize.js";

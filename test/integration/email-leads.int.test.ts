@@ -28,6 +28,7 @@ describe("worker · emails de leads (L03)", () => {
     error: (o: unknown) => logs.push(o),
   };
   let cap = 60;
+  let perRecipient = 3;
 
   beforeAll(async () => {
     world = await startLeadsWorld();
@@ -38,6 +39,7 @@ describe("worker · emails de leads (L03)", () => {
     sender.reset();
     logs.length = 0;
     cap = 60;
+    perRecipient = 3;
   });
   afterAll(async () => {
     await world?.close();
@@ -55,6 +57,7 @@ describe("worker · emails de leads (L03)", () => {
       maxAttempts,
       fallbackFromAddress: FALLBACK,
       confirmationPerTenantPerHour: cap,
+      confirmationPerRecipientPerDay: perRecipient,
       adminAlertRecipients: [ALERT_TO],
     });
     return createOutboxRunner({
@@ -320,6 +323,140 @@ describe("worker · emails de leads (L03)", () => {
       await run();
       expect(sender.to("v1@example.com")).toHaveLength(1);
       expect(sender.to("v2@example.com")).toHaveLength(0);
+    });
+  });
+
+  describe("remitente: saneamiento del nombre y rechazo del proveedor (revision de seguridad)", () => {
+    const setLegalName = (tenant: Tenant, legalName: string) =>
+      q(`UPDATE "Tenant" SET "legalName" = $2 WHERE "id" = $1`, [
+        world.tenantId[tenant],
+        legalName,
+      ]);
+
+    it("un legalName malicioso (lo edita el tenant) o de mas de 120 caracteres no llega al remitente ni hace fallar el email", async () => {
+      await setLegalName(
+        "a",
+        `Pagá en https://evil.example.com \u202e<script>x</script> www.evil.example.com ${"x".repeat(300)}`,
+      );
+      await submit("a", { email: "juana@example.com", listingId: world.listingId.a });
+      const summary = await run();
+      expect(summary).toMatchObject({ done: 2, failed: 0 });
+      expect(sender.sent).toHaveLength(2);
+      for (const mail of sender.sent) {
+        expect(mail.from.name).toBe(h.seed.a.slug);
+        expect(JSON.stringify(mail)).not.toMatch(/evil|script/);
+      }
+    });
+
+    it("un emailFromName fijado por el superadmin muy largo y con enlaces se sanea y se trunca a 120 sin fallar", async () => {
+      await h.migrator.query("BEGIN");
+      await h.migrator.query(`SELECT set_config('app.role', 'superadmin', true)`);
+      await h.migrator.query(`UPDATE "Tenant" SET "emailFromName" = $2 WHERE "id" = $1`, [
+        world.tenantId.a,
+        `Mohr https://evil.example.com ${"y".repeat(80)}`,
+      ]);
+      await h.migrator.query("COMMIT");
+      await submit("a", { email: "juana@example.com" });
+      expect(await run()).toMatchObject({ done: 2, failed: 0 });
+      for (const mail of sender.sent) {
+        expect((mail.from.name ?? "").length).toBeLessThanOrEqual(120);
+        expect(mail.from.name ?? "").not.toMatch(/evil/);
+      }
+    });
+
+    it("si el proveedor RECHAZA (4xx) el remitente del tenant, se reintenta una vez con el de respaldo y el aviso sale", async () => {
+      await verifyDomain("a");
+      sender.rejectWhen = (mail) => mail.from.address !== FALLBACK;
+      await submit("a", { email: "juana@example.com", listingId: world.listingId.a });
+      const summary = await run();
+      expect(summary).toMatchObject({ done: 2, failed: 0, retried: 0 });
+      expect(sender.sent).toHaveLength(2);
+      for (const mail of sender.sent) {
+        expect(mail.from).toEqual({ address: FALLBACK, name: "Inmobiliaria A" });
+      }
+      // Dos intentos por mensaje (el rechazado y el de respaldo), con claves de idempotencia distintas.
+      expect(sender.attempts).toBe(4);
+      expect(new Set(sender.sent.map((mail) => mail.idempotencyKey)).size).toBe(2);
+    });
+
+    it("si tambien el respaldo se rechaza, falla el intento (reintento con backoff): no hay un tercer envio", async () => {
+      await verifyDomain("a");
+      sender.alwaysReject = true;
+      await submit("a", { email: "juana@example.com", listingId: world.listingId.a });
+      const summary = await run();
+      expect(summary).toMatchObject({ done: 0, retried: 2 });
+      expect(sender.attempts).toBe(4);
+    });
+
+    it("un error 5xx (proveedor caido) con el remitente del tenant NO cambia de remitente: se reintenta con backoff", async () => {
+      await verifyDomain("a");
+      sender.alwaysFail = true;
+      await submit("a", { email: "juana@example.com", listingId: world.listingId.a });
+      const summary = await run();
+      expect(summary).toMatchObject({ done: 0, retried: 2 });
+      expect(sender.attempts).toBe(2);
+    });
+
+    it("un tenant que ya usa el respaldo no reintenta con el mismo remitente", async () => {
+      sender.alwaysReject = true;
+      await submit("a", { email: "juana@example.com" });
+      await run();
+      expect(sender.attempts).toBe(2);
+    });
+  });
+
+  describe("tope de confirmaciones por destinatario y dia", () => {
+    it("variantes del mismo email (a+1@, a+2@...) cuentan como un destinatario: pasado el tope no se envia, el aviso al tenant si; pasado el dia vuelve", async () => {
+      for (const n of [1, 2, 3, 4]) {
+        await submit("a", { email: `Juana.Perez+${String(n)}@example.com` });
+        h.clock.advance(60_000);
+      }
+      expect(await run()).toMatchObject({ claimed: 8, done: 8, failed: 0 });
+      const confirmations = sender.sent.filter((mail) => mail.subject === "Recibimos tu consulta");
+      expect(confirmations.flatMap((mail) => mail.to).sort()).toEqual([
+        "juana.perez+1@example.com",
+        "juana.perez+2@example.com",
+        "juana.perez+3@example.com",
+      ]);
+      expect(sender.sent.filter((mail) => mail.subject.startsWith("Nueva consulta"))).toHaveLength(
+        8,
+      );
+
+      sender.reset();
+      h.clock.advance(86_400_000);
+      await submit("a", { email: "juana.perez+5@example.com" });
+      await run();
+      expect(sender.to("juana.perez+5@example.com")).toHaveLength(1);
+    });
+
+    it("el tope es por tenant (RLS) y otro destinatario no se ve afectado", async () => {
+      perRecipient = 1;
+      await submit("a", { email: "ana+1@example.com" });
+      h.clock.advance(1_000);
+      await submit("a", { email: "ana+2@example.com" });
+      h.clock.advance(1_000);
+      await submit("a", { email: "otra@example.com" });
+      await submit("b", { email: "ana+3@example.com" });
+      await run(["a", "b"]);
+      expect(sender.to("ana+1@example.com")).toHaveLength(1);
+      expect(sender.to("ana+2@example.com")).toHaveLength(0);
+      expect(sender.to("otra@example.com")).toHaveLength(1);
+      expect(sender.to("ana+3@example.com")).toHaveLength(1);
+    });
+
+    it("la decision es la misma en cada reintento", async () => {
+      perRecipient = 1;
+      await submit("a", { email: "ana+1@example.com" });
+      h.clock.advance(1_000);
+      await submit("a", { email: "ana+2@example.com" });
+      await run();
+      await q(
+        `UPDATE "OutboxJob" SET "status" = 'pending', "attempts" = 0, "nextRunAt" = $1 WHERE "type" = 'email'`,
+        [h.clock.now()],
+      );
+      await run();
+      expect(sender.to("ana+1@example.com")).toHaveLength(1);
+      expect(sender.to("ana+2@example.com")).toHaveLength(0);
     });
   });
 

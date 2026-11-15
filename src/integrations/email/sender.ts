@@ -1,4 +1,5 @@
 import type { EmailDomainStatus } from "./domain-status.js";
+import { neutralizeVisitorText } from "./sanitize.js";
 
 /**
  * Remitente de los emails de un tenant (L03, D17, RT-09). Funcion pura: decide si el mensaje sale del dominio de la
@@ -31,19 +32,30 @@ export interface ResolvedSender {
   usedFallback: boolean;
 }
 
-/** Nombre visible de la inmobiliaria: el definido en el onboarding, o la razon social, o el slug. */
+/** Largo maximo del nombre visible (igual que el CHECK de `Tenant.emailFromName`). */
+export const MAX_SENDER_NAME = 120;
+
+/**
+ * Nombre visible del remitente: el `emailFromName` que fijo el superadmin o, si no hay, el `slug`. NUNCA `legalName`
+ * (lo edita el rol del tenant). Aun asi pasa por el saneamiento (control, bidi, enlaces, angulos), se trunca a 120 y se
+ * le quitan comillas y barras: nunca puede hacer fallar el envio.
+ */
 export function tenantDisplayName(tenant: TenantSender): string {
-  /* eslint-disable no-control-regex */
   const clean = (value: string | null): string =>
-    (value ?? "").replace(/[\u0000-\u001f\u007f<>"\\]/g, "").trim();
-  /* eslint-enable no-control-regex */
-  return clean(tenant.emailFromName) || clean(tenant.legalName) || clean(tenant.slug);
+    neutralizeVisitorText(value ?? "", { max: MAX_SENDER_NAME })
+      .replace(/["\\]/g, "")
+      .trim();
+  return clean(tenant.emailFromName) || clean(tenant.slug) || "SmartProp";
 }
 
+/** Dominio EXACTO: el de la direccion remitente debe ser igual al dominio verificado (sin `www.`), no un sufijo ni un subdominio. */
 function belongsToDomain(address: string, domain: string): boolean {
   const host = address.slice(address.lastIndexOf("@") + 1).toLowerCase();
-  const own = domain.trim().toLowerCase();
-  return host === own || host.endsWith(`.${own}`);
+  const own = domain
+    .trim()
+    .toLowerCase()
+    .replace(/^www\./, "");
+  return host === own;
 }
 
 export function resolveSender(tenant: TenantSender, config: SenderConfig): ResolvedSender {

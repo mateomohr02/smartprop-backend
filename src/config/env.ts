@@ -559,6 +559,8 @@ const WorkerEnvSchema = z
     EMAIL_TIMEOUT_MS: PositiveInt(10_000),
     /** Tope de confirmaciones al visitante por inmobiliaria y por hora (L03); las que exceden no se envian. */
     LEAD_CONFIRMATION_PER_TENANT_PER_HOUR: PositiveInt(60),
+    /** Tope de confirmaciones por destinatario (email canonico) y por dia, por inmobiliaria: limita el mail-bombing a un tercero. */
+    LEAD_CONFIRMATION_PER_RECIPIENT_PER_DAY: PositiveInt(3),
   })
   .refine((env) => env.WORKER_BACKOFF_MAX_MS >= env.WORKER_BACKOFF_BASE_MS, {
     message: "WORKER_BACKOFF_MAX_MS debe ser >= WORKER_BACKOFF_BASE_MS",

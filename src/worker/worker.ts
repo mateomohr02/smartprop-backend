@@ -92,6 +92,7 @@ async function main(): Promise<void> {
     maxAttempts: env.WORKER_MAX_ATTEMPTS,
     fallbackFromAddress: env.EMAIL_FALLBACK_FROM_ADDRESS ?? "avisos@smartprop.invalid",
     confirmationPerTenantPerHour: env.LEAD_CONFIRMATION_PER_TENANT_PER_HOUR,
+    confirmationPerRecipientPerDay: env.LEAD_CONFIRMATION_PER_RECIPIENT_PER_DAY,
     adminAlertRecipients: env.ADMIN_ALERT_EMAIL,
   });
   const runner = createOutboxRunner({

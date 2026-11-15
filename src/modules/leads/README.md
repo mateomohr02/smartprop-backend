@@ -68,8 +68,8 @@ Implementado en M5-03 (los criterios de arriba son los que cumple):
   `email.test`/`email-content.test`/`email-leads.int.test`.
 - Destinatarios del aviso: el agente asignado si esta activo; si no, el dueno y los administradores activos (un
   mensaje por destinatario; cada uno ve solo su direccion).
-- Remitente (L03): el dominio del tenant solo si `Tenant.emailDomainStatus = 'verified'`, hay `emailFromAddress` y
-  pertenece al dominio propio del tenant; si no, el dominio de respaldo de SmartProp (`EMAIL_FALLBACK_FROM_ADDRESS`) con
+- Remitente (L03): el dominio del tenant solo si `Tenant.emailDomainStatus = 'verified'`, hay `emailFromAddress` y su
+  dominio es EXACTAMENTE `Tenant.domain` (sin `www.`; un subdominio o un sufijo no valen); si no, el dominio de respaldo de SmartProp (`EMAIL_FALLBACK_FROM_ADDRESS`) con
   el nombre de la inmobiliaria. `Reply-To` (`Tenant.emailReplyTo`) solo en lo que recibe el visitante.
 - **Tope de confirmaciones** por tenant y por hora (`LEAD_CONFIRMATION_PER_TENANT_PER_HOUR`, 60 por defecto): la
   confirmacion se omite (el job termina `done`) si el lead es el n-esimo del formulario con email de ese tenant en la
@@ -79,3 +79,10 @@ Implementado en M5-03 (los criterios de arriba son los que cumple):
 - Reintentos con backoff (del runner) y, en el ultimo intento fallido, un `admin_alert` del tenant
   (`email.delivery_failed`, solo ids) igual que la revalidacion.
 - Un contacto anonimizado (sin email) antes del envio: la confirmacion se omite y el job termina `done`.
+- Nombre visible del remitente: `emailFromName` (lo fija el superadmin) o el `slug`, **nunca `legalName`** (lo edita el
+  tenant). Siempre pasa por `neutralizeVisitorText`, se trunca a 120 y no puede hacer fallar el envio.
+- Si Resend **rechaza (4xx)** un mensaje que sale del dominio del tenant, se reintenta UNA vez en el mismo intento con el
+  remitente de respaldo (otra clave de idempotencia). Un 5xx o un corte de red no cambia de remitente (reintento con backoff).
+- Tope por **destinatario y dia** (`LEAD_CONFIRMATION_PER_RECIPIENT_PER_DAY`, 3 por defecto): la confirmacion se omite
+  si el destinatario (email canonico: minusculas, sin `+etiqueta`, sin puntos en gmail) ya recibio ese numero en las 24 h
+  que terminan en el lead. Se calcula por tenant (RLS): no cuenta lo que otro tenant le envio.

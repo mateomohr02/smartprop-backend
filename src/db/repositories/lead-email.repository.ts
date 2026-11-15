@@ -17,6 +17,10 @@ import { UserModel } from "../models/user.model.js";
 
 /** Ventana del tope de confirmaciones al visitante (L03): una hora. */
 export const CONFIRMATION_WINDOW_MS = 3_600_000;
+/** Ventana del tope por destinatario: un dia (las 24 h que terminan en la consulta). */
+export const RECIPIENT_WINDOW_MS = 86_400_000;
+/** Tope de filas leidas para el conteo por destinatario (acotado por el rate limit del formulario). */
+const RECIPIENT_WINDOW_MAX_ROWS = 5_000;
 
 export interface LeadEmailTenant {
   slug: string;
@@ -47,6 +51,12 @@ export interface LeadEmailData {
    * cada reintento. Solo se calcula para la confirmacion al visitante.
    */
   confirmationRank: number | null;
+  /**
+   * `emailNorm` de los leads del formulario con email del tenant creados en las 24 h que terminan en el de este lead (el
+   * suyo incluido). El handler cuenta los del MISMO destinatario canonico para el tope por destinatario y dia. Solo se
+   * calcula para la confirmacion al visitante.
+   */
+  confirmationDayEmails: string[] | null;
 }
 
 export class LeadEmailDataError extends Error {
@@ -162,6 +172,28 @@ export async function loadLeadEmailData(
     confirmationRank = rows[0]?.n ?? 1;
   }
 
+  let confirmationDayEmails: string[] | null = null;
+  if (input.withConfirmationRank) {
+    const dayStart = new Date(lead.createdAt.getTime() - RECIPIENT_WINDOW_MS);
+    const rows = await sequelize.query<{ email: string }>(
+      `SELECT c."emailNorm" AS email
+         FROM "Lead" l
+         JOIN "Contact" c ON c."id" = l."contactId" AND c."tenantId" = l."tenantId"
+        WHERE l."tenantId" = $1::uuid
+          AND l."source" = 'form'
+          AND c."emailNorm" IS NOT NULL
+          AND l."createdAt" > $2::timestamptz
+          AND (l."createdAt", l."id") <= ($3::timestamptz, $4::uuid)
+        LIMIT ${String(RECIPIENT_WINDOW_MAX_ROWS)}`,
+      {
+        bind: [tenantId, dayStart, lead.createdAt, lead.id],
+        type: QueryTypes.SELECT,
+        transaction,
+      },
+    );
+    confirmationDayEmails = rows.map((row) => row.email);
+  }
+
   return {
     tenant: {
       slug: tenant.slug,
@@ -182,6 +214,7 @@ export async function loadLeadEmailData(
     },
     recipients,
     confirmationRank,
+    confirmationDayEmails,
   };
 }
 
