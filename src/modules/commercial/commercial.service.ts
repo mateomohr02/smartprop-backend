@@ -1,6 +1,7 @@
 import {
   CommercialInquiryDetailDtoSchema,
   CommercialInquiryListItemDtoSchema,
+  CommercialInquiryStateSchema,
   checkCommercialInquiryAction,
   commercialInquiryAlertIdempotencyKey,
   commercialInquiryState,
@@ -13,6 +14,7 @@ import {
 } from "@smartprop/shared";
 import { randomUUID } from "node:crypto";
 import type { Sequelize } from "sequelize";
+import { z } from "zod";
 import {
   INQUIRY_ACTION_AUDIT,
   type CommercialInquiryRepository,
@@ -25,6 +27,15 @@ import { enqueue } from "../../shared/outbox/index.js";
 import { withSystemContext } from "../../shared/tenancy/index.js";
 import { writeAudit } from "../auth/audit.js";
 import { MAX_COMMERCIAL_LIST_PAGE } from "./commercial.config.js";
+
+/** Resultado de una accion del backoffice: SOLO el estado (nunca datos personales; leerlos es `GET /:id` y queda auditado). */
+export const CommercialInquiryActionResultSchema = z.object({
+  id: z.uuid(),
+  state: CommercialInquiryStateSchema,
+  readAt: z.iso.datetime().nullable(),
+  archivedAt: z.iso.datetime().nullable(),
+});
+export type CommercialInquiryActionResultDto = z.infer<typeof CommercialInquiryActionResultSchema>;
 
 export interface CommercialServiceDeps {
   sequelize: Sequelize;
@@ -174,7 +185,7 @@ export function createCommercialService({ sequelize, repository, clock }: Commer
       id: string,
       action: CommercialInquiryActionName,
       note: string | undefined,
-    ): Promise<CommercialInquiryDetailDto> {
+    ): Promise<CommercialInquiryActionResultDto> {
       const row = await load(id, true);
       const from = toState(row);
       const check = checkCommercialInquiryAction(from, action);
@@ -201,7 +212,13 @@ export function createCommercialService({ sequelize, repository, clock }: Commer
         before: { state: from },
         after: { state: check.next, ...(note === undefined ? {} : { note }) },
       });
-      return toDetail({ ...row, ...next });
+      // Solo el estado: devolver el detalle entregaria datos personales sin auditar la lectura.
+      return CommercialInquiryActionResultSchema.parse({
+        id: row.id,
+        state: check.next,
+        readAt: iso(next.readAt),
+        archivedAt: iso(next.archivedAt),
+      });
     },
   };
 }

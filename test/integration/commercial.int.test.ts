@@ -6,6 +6,7 @@ import {
   CommercialInquiryResponseSchema,
 } from "@smartprop/shared";
 import request from "supertest";
+import { CommercialInquiryActionResultSchema } from "../../src/modules/commercial/commercial.service.js";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { FakeEmailSender } from "../../src/integrations/email/index.js";
 import { FAKE_TURNSTILE_TOKENS } from "../../src/integrations/turnstile/index.js";
@@ -216,6 +217,56 @@ describe("modulo commercial (M10-02)", () => {
       // Pasada la ventana, vuelve a funcionar.
       strict.h.clock.advance(2 * 3_600_000);
       expect((await strict.submit(strict.body({ email: "despues@example.com" }))).status).toBe(201);
+    });
+  });
+
+  describe("tope GLOBAL del endpoint (por hora y por dia, todas las IP juntas)", () => {
+    let capped: CommercialWorld;
+    beforeAll(async () => {
+      capped = await startCommercialWorld({
+        config: { ipPerHour: 100, emailPerHour: 100, globalPerHour: 4, globalPerDay: 6 },
+      });
+    }, 240_000);
+    afterAll(async () => {
+      await capped?.close();
+    });
+    beforeEach(async () => {
+      await capped.reset();
+    });
+
+    const send = (n: number, extra: Record<string, unknown> = {}) =>
+      capped.submit(capped.body({ email: `g${String(n)}@example.com`, ...extra }), {
+        ip: `203.0.113.${String(n + 10)}`,
+      });
+
+    it("con IP y email distintos en cada envio, el quinto de la hora es 429 con Retry-After; pasada la hora sigue el tope del dia (6) y al dia siguiente se reinicia", async () => {
+      for (let n = 1; n <= 4; n += 1)
+        expect((await send(n)).status, `envio ${String(n)}`).toBe(201);
+      const limited = await send(5);
+      expect(limited.status).toBe(429);
+      expect((limited.body as { code?: string }).code).toBe("RATE_LIMITED");
+      expect(limited.headers["retry-after"]).toBeDefined();
+      // El tope global cuenta tambien a un bot (va antes del honeypot) y no se evade con otra IP.
+      expect((await send(6, { website: "x" })).status).toBe(429);
+      expect(await capped.q(`SELECT 1 FROM "CommercialInquiry"`)).toHaveLength(4);
+      // Otra hora: vuelven a entrar hasta el tope del dia.
+      capped.h.clock.advance(2 * 3_600_000);
+      expect((await send(7)).status).toBe(201);
+      expect((await send(8)).status).toBe(201);
+      capped.h.clock.advance(2 * 3_600_000);
+      const day = await send(9);
+      expect(day.status).toBe(429);
+      expect(day.headers["retry-after"]).toBeDefined();
+      // Pasado el dia, se reinicia.
+      capped.h.clock.advance(26 * 3_600_000);
+      expect((await send(10)).status).toBe(201);
+    });
+
+    it("un pedido sin la IP firmada no consume el tope global (se rechaza antes con 401)", async () => {
+      for (let n = 0; n < 6; n += 1) {
+        expect((await capped.submit(capped.body(), { ip: null })).status).toBe(401);
+      }
+      expect((await send(1)).status).toBe(201);
     });
   });
 
@@ -470,12 +521,19 @@ describe("modulo commercial (M10-02)", () => {
       const id = await w.seed();
       const act = (name: "read" | "archive" | "unarchive", body: object = {}) =>
         w.admin.post(`${ADMIN}/${id}/${name}`, body);
-      const detail = (res: request.Response) =>
-        CommercialInquiryDetailResponseSchema.parse(res.body).data;
+      // Una accion devuelve SOLO el estado (nunca datos personales); el detalle (con PII y auditoria) es GET /:id.
+      const result = (res: request.Response) => CommercialInquiryActionResultSchema.parse(res.body);
+      const last = async () =>
+        CommercialInquiryDetailResponseSchema.parse((await w.admin.get(`${ADMIN}/${id}`)).body)
+          .data;
 
       const read = await act("read", { note: "Se la paso a ventas" });
       expect(read.status).toBe(200);
-      expect(detail(read)).toMatchObject({
+      expect(result(read)).toMatchObject({ id, state: "read", archivedAt: null });
+      expect(read.text).not.toMatch(
+        /Persona de prueba|persona-|Mensaje de prueba|"name"|"email"|"message"|"phone"/,
+      );
+      expect(await last()).toMatchObject({
         state: "read",
         lastAction: { action: "mark_read", note: "Se la paso a ventas" },
       });
@@ -489,7 +547,9 @@ describe("modulo commercial (M10-02)", () => {
       w.h.clock.advance(1_000);
       const archived = await act("archive", { note: "Era spam evidente" });
       expect(archived.status).toBe(200);
-      expect(detail(archived)).toMatchObject({
+      expect(result(archived).state).toBe("archived");
+      expect(archived.text).not.toMatch(/"name"|"email"|"message"|"phone"/);
+      expect(await last()).toMatchObject({
         state: "archived",
         lastAction: { action: "archive", note: "Era spam evidente" },
       });
@@ -497,7 +557,8 @@ describe("modulo commercial (M10-02)", () => {
       expect((await act("read")).status).toBe(409);
 
       const back = await act("unarchive", {});
-      expect(detail(back)).toMatchObject({
+      expect(result(back)).toMatchObject({ state: "read", archivedAt: null });
+      expect(await last()).toMatchObject({
         state: "read",
         archivedAt: null,
         lastAction: { action: "unarchive", note: null },
@@ -505,7 +566,7 @@ describe("modulo commercial (M10-02)", () => {
       expect((await act("unarchive")).status).toBe(409);
 
       const audit = await w.q<{ action: string; tenantId: string | null }>(
-        `SELECT "action","tenantId" FROM "AuditLog" WHERE "entity" = 'CommercialInquiry' ORDER BY "createdAt","id"`,
+        `SELECT "action","tenantId" FROM "AuditLog" WHERE "entity" = 'CommercialInquiry' AND "action" <> 'commercial_inquiry.read' ORDER BY "createdAt","id"`,
       );
       expect(audit.map((a) => a.action)).toEqual([
         "commercial_inquiry.mark_read",
@@ -520,7 +581,7 @@ describe("modulo commercial (M10-02)", () => {
       const res = await w.admin.post(`${ADMIN}/${id}/archive`, {
         note: "Archivada directo sin leer",
       });
-      const detail = CommercialInquiryDetailResponseSchema.parse(res.body).data;
+      const detail = CommercialInquiryActionResultSchema.parse(res.body);
       expect(detail.readAt).not.toBeNull();
       expect(detail.archivedAt).not.toBeNull();
       expect(

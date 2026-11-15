@@ -210,6 +210,16 @@ describe("listado y configuracion", () => {
 
   it("5 envios por hora por IP como el contrato; tope por email propio", () => {
     expect(DEFAULT_COMMERCIAL_CONFIG.ipPerHour).toBe(5);
-    expect(resolveCommercialConfig({ emailPerHour: 1 })).toEqual({ ipPerHour: 5, emailPerHour: 1 });
+    expect(resolveCommercialConfig({ emailPerHour: 1 })).toEqual({
+      ...DEFAULT_COMMERCIAL_CONFIG,
+      emailPerHour: 1,
+    });
+    // Tope global del endpoint (M10-02): por hora y por dia, mayores que el de una IP.
+    expect(DEFAULT_COMMERCIAL_CONFIG.globalPerHour).toBeGreaterThan(
+      DEFAULT_COMMERCIAL_CONFIG.ipPerHour,
+    );
+    expect(DEFAULT_COMMERCIAL_CONFIG.globalPerDay).toBeGreaterThan(
+      DEFAULT_COMMERCIAL_CONFIG.globalPerHour,
+    );
   });
 });

@@ -161,7 +161,13 @@ function main(): void {
         },
       },
       // M10-02: contacto comercial de SmartProp (sin tenant). Misma verificacion de Turnstile que el formulario de leads.
-      commercial: { turnstile: createTurnstileVerifier(secrets.turnstileSecret) },
+      commercial: {
+        turnstile: createTurnstileVerifier(secrets.turnstileSecret),
+        config: {
+          globalPerHour: env.COMMERCIAL_GLOBAL_PER_HOUR,
+          globalPerDay: env.COMMERCIAL_GLOBAL_PER_DAY,
+        },
+      },
       leads: {
         // Sin clave solo con NODE_ENV=test o TURNSTILE_VERIFIER=fake y base local (`requireSecurityEnv`): verificador falso.
         turnstile: createTurnstileVerifier(secrets.turnstileSecret),
