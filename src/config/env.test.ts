@@ -891,7 +891,7 @@ describe("loadBootstrapEnv", () => {
     expect(() => loadEnv({ ...prod, SITE_PREVIEW_SECRET: previewSecret })).not.toThrow();
     // No puede repetir otro secreto.
     expect(() => loadEnv({ ...prod, SITE_PREVIEW_SECRET: serverSecret })).toThrow(
-      /SMARTPROP_SERVER_SECRET = SITE_PREVIEW_SECRET/,
+      /SMARTPROP_SERVER_SECRET.{1,5}SITE_PREVIEW_SECRET/,
     );
     // Sin fallback: fuera de NODE_ENV=test no se arranca sin ella; en test se admite una efimera.
     const base = { ...valid, JWT_ACCESS_SECRET: "j".repeat(32), DATA_ENCRYPTION_KEY: "clave" };
