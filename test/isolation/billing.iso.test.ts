@@ -138,7 +138,7 @@ describe("aislamiento · planes, suscripciones, features y pagos (M8-02, D24)", 
       });
     });
 
-    it("el superadmin no escribe Subscription ni Payment ni TenantFeature (solo lee, D20)", async () => {
+    it("el superadmin no escribe Subscription ni Payment (solo lee, D20) y escribe TenantFeature solo desde el backoffice (M9-02, 045)", async () => {
       await inContext(app, { role: "superadmin" }, async (c) => {
         for (const table of ["Subscription", "Payment", "TenantFeature"]) {
           expect(await countRows(c, table), table).toBe(2);
@@ -148,7 +148,22 @@ describe("aislamiento · planes, suscripciones, features y pagos (M8-02, D24)", 
         const paymentUpdated = await c.query(`UPDATE "Payment" SET "status" = 'refunded'`);
         expect(paymentUpdated.rowCount).toBe(0);
       });
-      await inContext(app, { role: "superadmin" }, (c) =>
+      // M9-02 (045): los add-ons y las features a medida los administra el superadmin (D1.1); antes solo se leian.
+      await inContext(app, { role: "superadmin" }, async (c) => {
+        const inserted = await c.query(
+          `INSERT INTO "TenantFeature" ("tenantId","featureKey","source") VALUES ($1,'ai','custom')`,
+          [seed.a.id],
+        );
+        expect(inserted.rowCount).toBe(1);
+        expect(
+          (await c.query(`UPDATE "TenantFeature" SET "enabled" = false`)).rowCount,
+        ).toBeGreaterThan(0);
+        expect(
+          (await c.query(`DELETE FROM "TenantFeature" WHERE "featureKey" = 'ai'`)).rowCount,
+        ).toBe(1);
+      });
+      // `system` sigue sin escribirla.
+      await inContext(app, { role: "system" }, (c) =>
         expectSqlState(
           c.query(
             `INSERT INTO "TenantFeature" ("tenantId","featureKey","source") VALUES ($1,'ai','custom')`,
@@ -226,9 +241,11 @@ describe("aislamiento · planes, suscripciones, features y pagos (M8-02, D24)", 
           "42501",
         ),
       );
-      await inContext(app, { tenantId: seed.a.id }, (c) =>
-        expectSqlState(c.query(`UPDATE "TenantFeature" SET "enabled" = false`), "42501"),
-      );
+      // El rol `app` tiene el privilegio desde la 045 (lo usa el superadmin): lo frena la politica (solo SELECT para el tenant).
+      await inContext(app, { tenantId: seed.a.id }, async (c) => {
+        expect((await c.query(`UPDATE "TenantFeature" SET "enabled" = false`)).rowCount).toBe(0);
+        expect((await c.query(`DELETE FROM "TenantFeature"`)).rowCount).toBe(0);
+      });
       await inContext(app, { tenantId: seed.a.id }, (c) =>
         expectSqlState(c.query(`UPDATE "Plan" SET "priceAmount" = 1`), "42501"),
       );
