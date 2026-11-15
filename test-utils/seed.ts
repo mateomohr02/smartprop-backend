@@ -48,6 +48,63 @@ export interface SeededTenant {
   leadActivityId: string;
   leadMessage: string;
   visitId: string;
+  /**
+   * Blog sembrado (M7-02): una nota PUBLICADA con su traduccion en espanol y una mencion a la publicacion sembrada. Titulo y
+   * slug son UNICOS por tenant y largos: `tenantMarkers` los busca como marcadores de fuga entre tenants.
+   */
+  postId: string;
+  postTitle: string;
+  postSlug: string;
+}
+
+/** Blog de un tenant (M7-02): una nota publicada con traduccion en espanol (titulo y slug unicos) que menciona la publicacion sembrada. */
+async function seedBlog(
+  client: Client,
+  key: "a" | "b",
+  tenantId: string,
+  authorId: string,
+  listingId: string,
+): Promise<Pick<SeededTenant, "postId" | "postTitle" | "postSlug">> {
+  const postTitle = `Nota reservada ${key.toUpperCase()} del blog semilla`;
+  const postSlug = `nota-reservada-${key}-del-blog-semilla`;
+  const postId = await id(
+    client,
+    `INSERT INTO "Post" ("tenantId","authorId","coverCloudinaryId") VALUES ($1,$2,$3) RETURNING "id"`,
+    [tenantId, authorId, `smartprop/${tenantId}/blog/semilla`],
+  );
+  await client.query(
+    `INSERT INTO "PostTranslation" ("postId","tenantId","locale","slug","title","excerpt","coverAlt","contentJson")
+     VALUES ($1,$2,'es',$3,$4,$5,$6,$7::jsonb)`,
+    [
+      postId,
+      tenantId,
+      postSlug,
+      postTitle,
+      `Resumen reservado de la nota ${key.toUpperCase()}`,
+      "Portada de la nota semilla",
+      JSON.stringify({
+        type: "doc",
+        content: [
+          {
+            type: "paragraph",
+            content: [
+              { type: "text", text: `Contenido reservado de la nota ${key.toUpperCase()}.` },
+            ],
+          },
+        ],
+      }),
+    ],
+  );
+  await client.query(
+    `INSERT INTO "PostListing" ("postId","listingId","tenantId") VALUES ($1,$2,$3)`,
+    [postId, listingId, tenantId],
+  );
+  // Una nota nace borrador (trigger de la 024); se publica con la transicion.
+  await client.query(
+    `UPDATE "Post" SET "status" = 'published', "publishedAt" = '2026-11-10T12:00:00Z' WHERE "id" = $1`,
+    [postId],
+  );
+  return { postId, postTitle, postSlug };
 }
 
 /** CRM de un tenant (M5-02): contacto con consentimiento, lead asignado al agente sobre la publicacion sembrada, consulta y visita. */
@@ -297,10 +354,12 @@ async function seedTenant(
   const inventory = await seedInventory(client, tenantId, agentId, catalog);
   const metrics = await seedMetrics(client, tenantId, key);
   const crm = await seedCrm(client, key, tenantId, agentId, inventory.listingId);
+  const blog = await seedBlog(client, key, tenantId, ownerId, inventory.listingId);
   return {
     ...inventory,
     ...metrics,
     ...crm,
+    ...blog,
     id: tenantId,
     slug,
     ownerId,

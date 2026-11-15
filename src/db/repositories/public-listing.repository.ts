@@ -57,6 +57,8 @@ export interface PublicListingFilter {
   rooms?: number | undefined;
   bedrooms?: number | undefined;
   featured?: boolean | undefined;
+  /** Solo estas publicaciones (las que menciona una nota del blog, M7-02). Siguen valiendo todas las reglas de visibilidad. */
+  ids?: readonly string[] | undefined;
 }
 
 /** Arma el WHERE y los parametros (pura, probable sin base). `$1` tenant, `$2` idioma, `$3` idioma principal. */
@@ -75,6 +77,7 @@ export function buildPublicListingFilter(
     `t."locale" = $2::text`,
     PUBLIC_TRANSLATION,
   ];
+  if (filter.ids) conditions.push(`l."id" = ANY(${param([...filter.ids], "uuid[]")})`);
   if (filter.operation) conditions.push(`l."operation" = ${param(filter.operation, "text")}`);
   if (filter.propertyType) conditions.push(`pt."slug" = ${param(filter.propertyType, "text")}`);
   if (filter.localityId) conditions.push(`p."localityId" = ${param(filter.localityId, "uuid")}`);
