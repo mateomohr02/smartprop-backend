@@ -141,7 +141,11 @@ export function createPostService({ repository, clock, coverUrls }: PostServiceD
    */
   async function writeTranslations(
     post: PostModel,
-    inputs: CreatePostBody["translations"],
+    inputs: ReadonlyArray<
+      Omit<CreatePostBody["translations"][number], "status"> & {
+        status?: CreatePostBody["translations"][number]["status"] | undefined;
+      }
+    >,
     now: Date,
   ): Promise<void> {
     const tenantId = requireTenantId();
