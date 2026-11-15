@@ -35,7 +35,7 @@ export const migration: Migration = {
             SELECT 1 FROM pg_policies
             WHERE schemaname = 'public' AND tablename = t AND policyname = 'superadmin_read'
           ) THEN
-            EXECUTE format('CREATE POLICY superadmin_read ON %I FOR SELECT USING (${ROLE_EXPR} = ''superadmin'')', t);
+            EXECUTE format($f$CREATE POLICY superadmin_read ON %I FOR SELECT USING (${ROLE_EXPR} = 'superadmin')$f$, t);
           END IF;
         END LOOP;
 
