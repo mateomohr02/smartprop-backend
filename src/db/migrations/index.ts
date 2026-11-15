@@ -23,8 +23,21 @@ import { migration as m022 } from "./022-tenant-email-sender.js";
 import { migration as m023 } from "./023-metric-summary.js";
 import { migration as m024 } from "./024-blog.js";
 import { migration as m025 } from "./025-metric-post-interaction.js";
+import { migration as m026 } from "./026-plans-subscriptions-features.js";
+import { migration as m027 } from "./027-payment-and-subscription-lookup.js";
+import { migration as m028 } from "./028-data-export.js";
+import { migration as m029 } from "./029-data-export-superadmin.js";
+import { migration as m030 } from "./030-data-export-safeguards.js";
 import { migration as m040 } from "./040-commercial-inquiry.js";
 import { migration as m041 } from "./041-commercial-inquiry-indexes.js";
+import { migration as m042 } from "./042-tenant-admin-columns.js";
+import { migration as m043 } from "./043-site-editor.js";
+import { migration as m044 } from "./044-onboarding-deployment.js";
+import { migration as m045 } from "./045-admin-features-policies.js";
+import { migration as m046 } from "./046-admin-errors-outbox.js";
+import { migration as m047 } from "./047-invitation-owner.js";
+import { migration as m048 } from "./048-site-preview-session.js";
+import { migration as m049 } from "./049-admin-write-guards.js";
 
 /** Registro explicito y ordenado: funciona igual con `tsx` y con `dist/` (sin globs de archivos). */
 export const MIGRATIONS: readonly Migration[] = [
@@ -52,6 +65,19 @@ export const MIGRATIONS: readonly Migration[] = [
   m023,
   m024,
   m025,
+  m026,
+  m027,
+  m028,
+  m029,
+  m030,
   m040,
   m041,
+  m042,
+  m043,
+  m044,
+  m045,
+  m046,
+  m047,
+  m048,
+  m049,
 ];

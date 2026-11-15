@@ -16,7 +16,17 @@
  * Permisos fuera de un tenant (D20 y su ampliacion; deben coincidir con las politicas de la migracion 007):
  * - `superadminRead`: el superadmin LEE toda la tabla (politica `superadmin_read`).
  * - `nullInsert`: `system` y `superadmin` pueden INSERTAR filas con `tenantId` nulo (eventos globales).
- * - `superadminAuditInsert`: el superadmin inserta con `tenantId = app.audit_tenant_id` (solo AuditLog).
+ * - `superadminAuditInsert`: el superadmin inserta con `tenantId = app.audit_tenant_id` (AuditLog y, desde M8-04, el pedido de
+ *   exportacion y sus jobs).
+ * - `superadminAuditUpdate`: el superadmin actualiza con `tenantId = app.audit_tenant_id` (solo `DataExport`, D25: contar una
+ *   descarga; un disparador de la base limita la columna).
+ * - `superadminWrite`: el superadmin INSERTA y/o ACTUALIZA filas de UN tenant (backoffice, M9-02: configuracion del
+ *   sitio, versiones, checklist de onboarding). La fila o el `where` deben llevar el `tenantId` del tenant objetivo
+ *   (el superadmin no fija `app.tenant_id`); la politica RLS correspondiente lo permite solo con `app.role`.
+ * - `superadminRowUpdate`: el superadmin ACTUALIZA UNA fila por `id` (con o sin tenant) en las tablas de operacion del
+ *   backoffice (B3: resolver un error, reintentar un envio fallido). Las columnas modificables y la transicion las
+ *   acotan un trigger y la politica RLS (migracion 046); aca solo se exige el `id` en el `where`.
+ * - `superadminInsertTypes`: el superadmin INSERTA filas de un tenant solo de esos `type` (OutboxJob: `revalidate`).
  * - `superadminSelf`: el superadmin accede solo a SUS filas sin tenant (`column` = su `app.user_id`);
  *   `create` indica si puede insertarlas (RefreshToken si; User no).
  * Ninguna tabla de datos personales (Contact, Lead, LeadActivity, Visit, Consent) lleva ninguno, nunca.
@@ -28,6 +38,10 @@ export interface ModelRegistration {
   readonly superadminRead?: true;
   readonly nullInsert?: true;
   readonly superadminAuditInsert?: true;
+  readonly superadminWrite?: { readonly insert?: true; readonly update?: true };
+  readonly superadminInsertTypes?: readonly string[];
+  readonly superadminRowUpdate?: true;
+  readonly superadminAuditUpdate?: true;
   readonly superadminSelf?: { readonly column: "id" | "userId"; readonly create: boolean };
   readonly globalRls?: "read-all" | "neighborhood";
   /**
@@ -51,8 +65,21 @@ export const MODEL_REGISTRY = {
     superadminAuditInsert: true,
     appPrivileges: ["SELECT", "INSERT"],
   },
-  ErrorLog: { scope: "tenant-column", superadminRead: true, nullInsert: true },
-  OutboxJob: { scope: "tenant-column", superadminRead: true, nullInsert: true },
+  ErrorLog: {
+    scope: "tenant-column",
+    superadminRead: true,
+    nullInsert: true,
+    superadminRowUpdate: true,
+  },
+  // M8-04: el superadmin tambien inserta el job `export` de un tenant con `app.audit_tenant_id` (politica de la 029).
+  OutboxJob: {
+    scope: "tenant-column",
+    superadminRead: true,
+    nullInsert: true,
+    superadminInsertTypes: ["revalidate"],
+    superadminRowUpdate: true,
+    superadminAuditInsert: true,
+  },
   // Inventario (M3-02, migracion 015). Sin acceso de superadmin ni de system: D20 no les da inventario.
   Property: { scope: "tenant-column" },
   PropertyMedia: { scope: "tenant-column" },
@@ -61,8 +88,37 @@ export const MODEL_REGISTRY = {
   Listing: { scope: "tenant-column" },
   ListingTranslation: { scope: "tenant-column" },
   ListingStatusHistory: { scope: "tenant-column", appPrivileges: ["SELECT", "INSERT"] },
-  // Sitio publico (M4-02, migracion 017). Lectura del superadmin (D20); `app` solo SELECT hasta M9.
-  TenantSite: { scope: "tenant-column", superadminRead: true, appPrivileges: ["SELECT"] },
+  // Sitio publico (M4-02, migracion 017). Lectura del superadmin (D20). M9-02 (migracion 043): el superadmin tambien
+  // la escribe (editor, D1.7); el contexto de tenant solo la lee (politica `tenant_isolation_select`).
+  TenantSite: {
+    scope: "tenant-column",
+    superadminRead: true,
+    superadminWrite: { insert: true, update: true },
+    appPrivileges: ["SELECT", "INSERT", "UPDATE"],
+  },
+  // Backoffice (M9-02, migraciones 043 y 044). Sin datos personales. El superadmin lee y escribe solo lo indicado.
+  TenantSiteVersion: {
+    scope: "tenant-column",
+    superadminRead: true,
+    superadminWrite: { insert: true },
+    appPrivileges: ["SELECT", "INSERT"],
+  },
+  SitePreviewUse: { scope: "tenant-column", appPrivileges: ["SELECT", "INSERT", "DELETE"] },
+  // Sesion de la vista previa (M9-02, migracion 048): solo el contexto de tenant de la firma del sitio; nadie fuera del tenant.
+  SitePreviewSession: { scope: "tenant-column", appPrivileges: ["SELECT", "INSERT", "DELETE"] },
+  OnboardingRun: {
+    scope: "tenant-column",
+    superadminRead: true,
+    superadminWrite: { update: true },
+    appPrivileges: ["SELECT", "UPDATE"],
+  },
+  OnboardingChecklistItem: {
+    scope: "tenant-column",
+    superadminRead: true,
+    superadminWrite: { insert: true, update: true },
+    appPrivileges: ["SELECT", "INSERT", "UPDATE"],
+  },
+  Deployment: { scope: "tenant-column", superadminRead: true, appPrivileges: ["SELECT"] },
   // CRM (M5-02, migraciones 018 y 019). Datos personales: SIN acceso de superadmin ni de system, nunca (D20, SEC-11).
   Contact: { scope: "tenant-column", appPrivileges: ["SELECT", "INSERT"] },
   Consent: { scope: "tenant-column", appPrivileges: ["SELECT", "INSERT"] },
@@ -79,6 +135,32 @@ export const MODEL_REGISTRY = {
   MetricSummary: { scope: "tenant-column", appPrivileges: ["SELECT", "INSERT", "UPDATE"] },
   SearchSummary: { scope: "tenant-column", appPrivileges: ["SELECT", "INSERT", "UPDATE"] },
   MetricSummaryDay: { scope: "tenant-column", appPrivileges: ["SELECT", "INSERT", "UPDATE"] },
+  // Planes y suscripciones (M8-02, migraciones 026 y 027). `Subscription`, `TenantFeature` y `Payment` son de tenant; el
+  // superadmin las LEE (D20: el backoffice). `system` lee `Subscription` solo por id del proveedor (politica de la 027, D24).
+  // La escritura de `TenantFeature` es del superadmin (M9); `Payment` y `Subscription` no se borran.
+  Subscription: {
+    scope: "tenant-column",
+    superadminRead: true,
+    appPrivileges: ["SELECT", "INSERT", "UPDATE"],
+  },
+  // Escritura del superadmin (M9-02, migracion 045): los 4 privilegios para `app`; solo `superadmin` pasa la politica (raw SQL del adaptador).
+  TenantFeature: { scope: "tenant-column", superadminRead: true },
+  Payment: {
+    scope: "tenant-column",
+    superadminRead: true,
+    appPrivileges: ["SELECT", "INSERT", "UPDATE"],
+  },
+  // Exportacion a pedido (M8-04, migraciones 028 y 029): el superadmin la LEE y la CREA con `app.audit_tenant_id`.
+  DataExport: {
+    scope: "tenant-column",
+    superadminRead: true,
+    superadminAuditInsert: true,
+    superadminAuditUpdate: true,
+    appPrivileges: ["SELECT", "INSERT", "UPDATE"],
+  },
+  // Catalogo de planes (M8-02, migracion 026): global SIN RLS, solo lectura para `app`. Excepcion justificada del catalogo
+  // de aislamiento (ver catalog.iso.test): sin tenantId ni datos personales; precios y features del catalogo comercial.
+  Plan: { scope: "global", appPrivileges: ["SELECT"] },
   // Blog (M7-02, migracion 024). Sin acceso de superadmin ni de system: D20 no les da contenido del blog. Sin DELETE de
   // notas ni traducciones (se archivan); la lista de menciones se reemplaza borrando e insertando (sin UPDATE).
   Post: { scope: "tenant-column", appPrivileges: ["SELECT", "INSERT", "UPDATE"] },

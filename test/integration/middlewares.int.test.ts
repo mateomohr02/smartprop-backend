@@ -200,7 +200,7 @@ describe("middlewares de L01 con Postgres real, rol app y RLS", () => {
         });
         r.defineRoute({
           method: "get",
-          path: "/api/v1/admin/tenants",
+          path: "/api/v1/admin/probe-tenants",
           surface: "admin",
           handler: catchAsync(async (_req, res) => {
             const tenants = await TenantModel.findAll({ attributes: ["slug"] });
@@ -336,7 +336,11 @@ describe("middlewares de L01 con Postgres real, rol app y RLS", () => {
 
     it("token de superadmin en el panel y de tenant en admin: 403", async () => {
       expectFail(await request(app).get("/api/v1/people").set(root()), 403, "FORBIDDEN");
-      expectFail(await request(app).get("/api/v1/admin/tenants").set(ownerA()), 403, "FORBIDDEN");
+      expectFail(
+        await request(app).get("/api/v1/admin/probe-tenants").set(ownerA()),
+        403,
+        "FORBIDDEN",
+      );
     });
 
     it("cabecera X-Tenant-Id y query tenantId no cambian el tenant", async () => {
@@ -446,7 +450,7 @@ describe("middlewares de L01 con Postgres real, rol app y RLS", () => {
       await setTenantStatus(seed.a.id, "past_due");
       expect((await request(app).get("/api/v1/people").set(ownerA())).status).toBe(200);
       await setTenantStatus(seed.a.id, "blocked");
-      expect((await request(app).get("/api/v1/admin/tenants").set(root())).status).toBe(200);
+      expect((await request(app).get("/api/v1/admin/probe-tenants").set(root())).status).toBe(200);
     });
 
     it("feature sin plan conectado: falla cerrado con 403 FEATURE_NOT_AVAILABLE", async () => {
@@ -474,7 +478,7 @@ describe("middlewares de L01 con Postgres real, rol app y RLS", () => {
 
   describe("superadmin (admin)", () => {
     it("lee Tenant (D20) y su sesion se revalida con su propia fila", async () => {
-      const res = await request(app).get("/api/v1/admin/tenants").set(root());
+      const res = await request(app).get("/api/v1/admin/probe-tenants").set(root());
       expect(res.status).toBe(200);
       expect(res.body.data).toEqual([seed.a.slug, seed.b.slug].sort());
     });
@@ -484,7 +488,11 @@ describe("middlewares de L01 con Postgres real, rol app y RLS", () => {
       await migrator.query(`UPDATE "User" SET "isActive" = false WHERE "id" = $1`, [
         seed.superadminId,
       ]);
-      expectFail(await request(app).get("/api/v1/admin/tenants").set(headers), 401, "UNAUTHORIZED");
+      expectFail(
+        await request(app).get("/api/v1/admin/probe-tenants").set(headers),
+        401,
+        "UNAUTHORIZED",
+      );
     });
   });
 
@@ -624,13 +632,15 @@ describe("middlewares de L01 con Postgres real, rol app y RLS", () => {
         roles: ["owner", "admin"],
         hasBody: true,
       });
-      expect(find("get", "/api/v1/admin/tenants")).toMatchObject({ surface: "admin" });
+      expect(find("get", "/api/v1/admin/probe-tenants")).toMatchObject({ surface: "admin" });
       expect(find("get", "/api/v1/public/whoami")).toMatchObject({ surface: "public" });
       expect(find("get", "/limited")).toMatchObject({ rateLimited: true });
       // 11 de prueba (incluye /health) + 7 de auth + 5 de usuarios + 5 de catalogo + 4 del
       // backoffice de catalogo + 6 de inmuebles + 6 de publicaciones (M3-03) + 2 de usuarios
-      // (`GET /session` y `GET /users/lookup`, M5-05).
-      expect(routes).toHaveLength(47);
+      // (`GET /session` y `GET /users/lookup`, M5-05) + 31 del backoffice y del editor del sitio (M9-02: 16 de
+      // inmobiliarias, 6 de errores y envios fallidos, 8 del editor y del canje de la vista previa, 1 de lectura de su
+      // sesion).
+      expect(routes).toHaveLength(79);
       // Cada ruta de panel con :param tiene su recurso declarado.
       for (const route of routes.filter((r) => r.surface === "panel" && r.path.includes(":"))) {
         expect(route.resources.length).toBeGreaterThan(0);

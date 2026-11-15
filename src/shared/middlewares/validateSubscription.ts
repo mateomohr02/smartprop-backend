@@ -50,9 +50,9 @@ export interface FeatureGate {
 }
 
 /**
- * TODO(M8): sin `Plan` ni `TenantFeature` no hay forma de saber que incluye cada plan. La
- * implementacion por defecto FALLA CERRADO (ninguna feature habilitada): una ruta con `requireFeature`
- * queda cerrada hasta que M8 conecte los planes, en vez de abrirse por omision.
+ * Compuerta que falla CERRADO (ninguna feature habilitada). Desde M8-02 la compuerta real es
+ * `createDbFeatureGate` (`modules/billing/billing.features.ts`: `Subscription.featuresSnapshot` + `TenantFeature`);
+ * esta queda para una app sin base (solo rutas internas) y para las pruebas que necesitan todo cerrado.
  */
 export const denyAllFeatureGate: FeatureGate = { isEnabled: () => Promise.resolve(false) };
 
