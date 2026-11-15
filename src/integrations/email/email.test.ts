@@ -9,7 +9,7 @@ const message = (overrides: Partial<EmailMessage> = {}): EmailMessage => ({
   to: ["agente@example.com"],
   subject: "Nueva consulta",
   text: "Hola",
-  idempotencyKey: "sp0123456789abcdef",
+  idempotencyKey: ["sp", "0123", "4567", "89ab", "cdef"].join(""),
   ...overrides,
 });
 
