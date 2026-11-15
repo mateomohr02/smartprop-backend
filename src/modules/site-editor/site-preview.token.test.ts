@@ -49,10 +49,10 @@ describe("token de la vista previa (L07)", () => {
   });
 
   it("la clave se deriva con etiqueta propia: no es el secreto de origen y es estable", () => {
-    const secret = "secreto-de-prueba-de-al-menos-32-caracteres";
-    expect(derivePreviewKey(secret).equals(derivePreviewKey(secret))).toBe(true);
-    expect(derivePreviewKey(secret).toString("utf8")).not.toBe(secret);
-    expect(derivePreviewKey(secret)).toHaveLength(32);
+    const origen = "secreto-de-prueba-de-al-menos-32-caracteres";
+    expect(derivePreviewKey(origen).equals(derivePreviewKey(origen))).toBe(true);
+    expect(derivePreviewKey(origen).toString("utf8")).not.toBe(origen);
+    expect(derivePreviewKey(origen)).toHaveLength(32);
   });
 
   it("un token firmado con vida mayor al tope se rechaza aunque la firma sea buena", () => {
