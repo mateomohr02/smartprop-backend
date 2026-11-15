@@ -6,11 +6,19 @@ export interface CommercialConfig {
   ipPerHour: number;
   /** Envios por hora con un mismo email (clave canonica): corta el correo masivo y el spam a un tercero. */
   emailPerHour: number;
+  /**
+   * Tope GLOBAL del endpoint (clave fija en el limitador, todas las IP juntas), por hora y por dia: frena una campaña distribuida que
+   * rota IP y emails y llenaria la tabla y la casilla de avisos. Si se supera: 429 con `Retry-After`.
+   */
+  globalPerHour: number;
+  globalPerDay: number;
 }
 
 export const DEFAULT_COMMERCIAL_CONFIG: CommercialConfig = {
   ipPerHour: COMMERCIAL_INQUIRY_RATE_LIMIT.max,
   emailPerHour: 3,
+  globalPerHour: 200,
+  globalPerDay: 1000,
 };
 
 export function resolveCommercialConfig(
@@ -22,6 +30,8 @@ export function resolveCommercialConfig(
 export const COMMERCIAL_SCOPES = {
   ip: "commercial:inquiry:ip",
   email: "commercial:inquiry:email",
+  globalHour: "commercial:inquiry:global-hour",
+  globalDay: "commercial:inquiry:global-day",
 } as const;
 
 /** Pagina maxima de la lista del backoffice. */

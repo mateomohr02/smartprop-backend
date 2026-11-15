@@ -468,7 +468,13 @@ describe("aislamiento · roles, RLS y privilegios (Postgres real, rol app)", () 
       // Solo las tablas de D20 mas las filas propias del superadmin (ampliacion de D20).
       // Y los catalogos globales de D9 (migracion 013), que el superadmin administra.
       expect(tables).toEqual(
-        [...SUPERADMIN_TABLES, "RefreshToken", "User", ...CATALOG_ADMIN_TABLES].sort(),
+        [
+          ...SUPERADMIN_TABLES,
+          "RefreshToken",
+          "User",
+          ...CATALOG_ADMIN_TABLES,
+          "CommercialInquiry", // RLS por rol (050): el backoffice gestiona las consultas comerciales (global, sin datos de tenant)
+        ].sort(),
       );
       for (const table of ["User", "RefreshToken"]) {
         const { rows: self } = await migrator.query<{
