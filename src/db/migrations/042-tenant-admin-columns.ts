@@ -52,7 +52,7 @@ function protectColumnsFunction(systemColumns: readonly string[]): string {
  *   (misma clave que `domainUniquenessKey` de `@smartprop/shared`).
  */
 export const migration: Migration = {
-  name: "030-tenant-admin-columns",
+  name: "042-tenant-admin-columns",
   async up(run) {
     await run(`
       ALTER TABLE "Tenant" ADD COLUMN "statusReason" text;

@@ -35,7 +35,7 @@ function limitColumnsFunction(): string {
 }
 
 export const migration: Migration = {
-  name: "034-admin-errors-outbox",
+  name: "046-admin-errors-outbox",
   async up(run) {
     await run(limitColumnsFunction());
     await run(`

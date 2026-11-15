@@ -5,8 +5,10 @@ import { startAuthHarness, type AuthHarness } from "../../test-utils/auth-harnes
 
 /**
  * Adaptador SQL del backoffice contra las tablas REALES de M8 (`Plan`, `Subscription`, `TenantFeature`; migracion 026) con
- * el rol `app` y `app.role = 'superadmin'` (M9-02, migracion 033). Prueba la lectura (resumen, plan, add-ons), la escritura
- * de add-ons con RLS, que NUNCA se pisan ni se borran las filas `source = 'plan'` y que un contexto de tenant no escribe.
+ * el rol `app` y `app.role = 'superadmin'` (M9-02, migracion 045). La siembra del arnes deja a A en el plan `premium` con
+ * el add-on `custom.priority` (a medida) y a B en `base` con `market.report` (add-on). Prueba la lectura (resumen, plan,
+ * add-ons), la escritura de add-ons con RLS, que NUNCA se pisan ni se borran las filas `source = 'plan'` y que un
+ * contexto de tenant no escribe.
  */
 describe("adaptador SQL de planes y features (tablas reales de M8)", () => {
   let h: AuthHarness;
@@ -14,59 +16,62 @@ describe("adaptador SQL de planes y features (tablas reales de M8)", () => {
   let b: string;
   const source = () => createSqlAdminBillingSource(h.sequelize);
   const asAdmin = <T>(fn: () => Promise<T>) => withSuperadminContext(h.sequelize, fn);
+  const featuresOf = async (tenantId: string) =>
+    (
+      await h.migrator.query(
+        `SELECT "featureKey","enabled","source","config" FROM "TenantFeature" WHERE "tenantId" = $1 ORDER BY "featureKey"`,
+        [tenantId],
+      )
+    ).rows;
 
   beforeAll(async () => {
     h = await startAuthHarness();
   }, 240_000);
   afterEach(async () => {
-    await h.migrator.query(
-      `DELETE FROM "TenantFeature"; DELETE FROM "Subscription"; DELETE FROM "Plan";`,
-    );
     await h.reset();
   });
   afterAll(async () => {
     await h?.close();
   });
-
-  async function seedPlans(): Promise<void> {
+  const ids = () => {
     a = h.seed.a.id;
     b = h.seed.b.id;
-    await h.migrator.query(
-      `INSERT INTO "Plan" ("slug","name","features","priceAmount") VALUES ('premium','Premium','["blog","i18n"]'::jsonb, 5000000), ('base','Base','[]'::jsonb, 1000000)`,
-    );
-    await h.migrator.query(
-      `INSERT INTO "Subscription" ("tenantId","planId","featuresSnapshot","priceSnapshot","currentPeriodEnd")
-       SELECT $1, "id", '{"version":1,"planSlug":"premium","features":["blog","i18n"]}'::jsonb, 5000000, '2026-12-01' FROM "Plan" WHERE "slug" = 'premium'`,
-      [a],
-    );
-  }
+  };
 
   it("lee el resumen de la suscripcion, el plan de cada tenant y filtra por plan (el rol app como superadmin)", async () => {
-    await seedPlans();
+    ids();
     await asAdmin(async () => {
       const sub = await source().findSubscription(a);
-      expect(sub?.summary).toEqual({
+      expect(sub?.summary).toMatchObject({
         planSlug: "premium",
         status: "active",
         billingCycle: "monthly",
-        price: { amount: 5_000_000, currency: "ARS" },
         paymentProvider: "mercadopago",
-        currentPeriodEnd: "2026-12-01",
       });
-      expect(sub?.featuresSnapshot).toMatchObject({ features: ["blog", "i18n"] });
-      expect(await source().findSubscription(b)).toBeNull();
-      expect([...(await source().planSlugs([a, b])).entries()]).toEqual([[a, "premium"]]);
+      expect(sub?.summary.currentPeriodEnd).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+      expect(sub?.summary.price.amount).toBeGreaterThan(0);
+      expect(sub?.featuresSnapshot).toMatchObject({ planSlug: "premium" });
+      expect((await source().findSubscription(b))?.summary.planSlug).toBe("base");
+      expect(Object.fromEntries(await source().planSlugs([a, b]))).toEqual({
+        [a]: "premium",
+        [b]: "base",
+      });
       expect(await source().tenantIdsWithPlan("premium")).toEqual([a]);
-      expect(await source().tenantIdsWithPlan("base")).toEqual([]);
+      expect(await source().tenantIdsWithPlan("base")).toEqual([b]);
+      expect(await source().tenantIdsWithPlan("full")).toEqual([]);
+      expect((await source().listFeatureOverrides(a)).map((r) => r.featureKey)).toEqual([
+        "custom.priority",
+      ]);
     });
   });
 
   it("escribe add-ons con RLS: inserta, actualiza y quita las filas manuales, y NUNCA toca las del plan", async () => {
-    await seedPlans();
+    ids();
     await h.migrator.query(
       `INSERT INTO "TenantFeature" ("tenantId","featureKey","enabled","source") VALUES ($1,'i18n',true,'plan')`,
       [a],
     );
+    const before = await featuresOf(b);
     await asAdmin(async () => {
       await source().replaceFeatureOverrides(a, [
         { featureKey: "metrics.segmented", enabled: true, source: "addon", config: { limite: 3 } },
@@ -75,30 +80,23 @@ describe("adaptador SQL de planes y features (tablas reales de M8)", () => {
         { featureKey: "i18n", enabled: false, source: "addon", config: {} },
       ]);
     });
-    const rows = (
-      await h.migrator.query(
-        `SELECT "featureKey","enabled","source","config" FROM "TenantFeature" WHERE "tenantId" = $1 ORDER BY "featureKey"`,
-        [a],
-      )
-    ).rows;
-    expect(rows).toEqual([
+    expect(await featuresOf(a)).toEqual([
       { featureKey: "blog", enabled: false, source: "custom", config: {} },
       { featureKey: "i18n", enabled: true, source: "plan", config: {} },
       { featureKey: "metrics.segmented", enabled: true, source: "addon", config: { limite: 3 } },
     ]);
-    // Reemplazo completo: lo que falta se borra (menos la fila `plan`).
+    // Reemplazo completo: lo que falta se borra (menos la fila `plan`; tambien se fue el `custom.priority` sembrado).
     await asAdmin(async () => {
       await source().replaceFeatureOverrides(a, []);
-      expect((await source().listFeatureOverrides(a)).map((r) => r.featureKey)).toEqual(["i18n"]);
     });
+    expect((await featuresOf(a)).map((r) => r.featureKey)).toEqual(["i18n"]);
     // El otro tenant no cambia.
-    expect(
-      (await h.migrator.query(`SELECT 1 FROM "TenantFeature" WHERE "tenantId" = $1`, [b])).rowCount,
-    ).toBe(0);
+    expect(await featuresOf(b)).toEqual(before);
   });
 
   it("un contexto de tenant no escribe TenantFeature (RLS) aunque el rol app tenga el privilegio", async () => {
-    await seedPlans();
+    ids();
+    const before = await featuresOf(a);
     await expect(
       withTenantContext(h.sequelize, a, () =>
         source().replaceFeatureOverrides(a, [
@@ -106,6 +104,6 @@ describe("adaptador SQL de planes y features (tablas reales de M8)", () => {
         ]),
       ),
     ).rejects.toThrow();
-    expect((await h.migrator.query(`SELECT 1 FROM "TenantFeature"`)).rowCount).toBe(0);
+    expect(await featuresOf(a)).toEqual(before);
   });
 });

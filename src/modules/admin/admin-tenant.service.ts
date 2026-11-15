@@ -36,7 +36,7 @@ import {
   type SetEmailDomainStatus,
 } from "@smartprop/shared";
 import { isDeepStrictEqual } from "node:util";
-import { UniqueConstraintError } from "sequelize";
+import { UniqueConstraintError, type Sequelize } from "sequelize";
 import { DeploymentModel } from "../../db/models/deployment.model.js";
 import { OnboardingChecklistItemModel } from "../../db/models/onboarding-checklist-item.model.js";
 import { OnboardingRunModel } from "../../db/models/onboarding-run.model.js";
@@ -55,6 +55,7 @@ import { auditAdmin } from "./admin.audit.js";
 import { parseOnboardingSteps, parseSmoke, toChecklistRow } from "./admin.mapper.js";
 
 export interface AdminTenantServiceDeps {
+  sequelize: Sequelize;
   tenants: AdminTenantRepository;
   billing: AdminBillingSource;
   clock: Clock;
@@ -112,11 +113,16 @@ export function toEmailSenderDto(tenant: TenantModel): TenantEmailSenderDto {
 /**
  * Backoffice de inmobiliarias (B1; M9-02, D1, D15, D20). Corre en la transaccion del request con el contexto `superadmin`
  * (JWT `aud=admin`, 2FA completo): lee y escribe `Tenant` y lee/escribe lo minimo del resto (ver las politicas de las
- * migraciones 030-033). Un `:id` inexistente responde 404. NUNCA lee `User`, `Invitation` ni datos de leads (SEC-15): el
+ * migraciones 042-045). Un `:id` inexistente responde 404. NUNCA lee `User`, `Invitation` ni datos de leads (SEC-15): el
  * alta no recibe ni guarda al dueno (su email viaja solo como argumento del comando `onboard`). Cada accion deja su
  * `AuditLog` sin datos personales.
  */
-export function createAdminTenantService({ tenants, billing, clock }: AdminTenantServiceDeps) {
+export function createAdminTenantService({
+  sequelize,
+  tenants,
+  billing,
+  clock,
+}: AdminTenantServiceDeps) {
   async function findTenant(id: string, lock = false): Promise<TenantModel> {
     const { transaction } = requireContext();
     const tenant = await TenantModel.findOne({
@@ -533,7 +539,11 @@ export function createAdminTenantService({ tenants, billing, clock }: AdminTenan
         );
       }
       await billing.replaceFeatureOverrides(id, input.features);
-      await enqueueSiteRevalidation({ tenantId: id, event: "site.features_changed" }, clock);
+      await enqueueSiteRevalidation(
+        { tenantId: id, event: "site.features_changed" },
+        clock,
+        sequelize,
+      );
       await auditAdmin(actor, {
         action: ADMIN_AUDIT_ACTIONS.tenantFeaturesUpdate,
         entity: "TenantFeature",

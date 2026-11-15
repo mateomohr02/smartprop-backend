@@ -124,6 +124,15 @@ function authorizeWhere(
     // El superadmin no tiene tenant: lee las tablas de infraestructura que D20 le da y accede solo a
     // SUS filas (User, RefreshToken) identificadas por su userId. Nada mas.
     if (mode === "read" && entry.superadminRead) return;
+    // D25: contar una descarga de un pedido de exportacion del tenant auditado (`app.audit_tenant_id`).
+    if (
+      mode === "update" &&
+      entry.superadminAuditUpdate &&
+      context.auditTenantId !== null &&
+      whereIsBoundTo(where, "tenantId", context.auditTenantId)
+    ) {
+      return;
+    }
     // Backoffice: escribe filas de UN tenant (M9-02); el where debe nombrar el tenant objetivo.
     if (mode === "update" && entry.superadminWrite?.update && whereNamesTenant(where)) return;
     // B3: una fila por `id` (el estado y las columnas permitidas las acota la base).
@@ -214,7 +223,13 @@ function authorizeRow(
     // Backoffice (M9-02): filas de UN tenant en las tablas que D20 le abre al superadmin para escribir.
     if (!isNull && typeof rowTenant === "string" && UUID.test(rowTenant)) {
       if (entry.superadminWrite?.insert) return;
-      if (entry.superadminInsertTypes?.includes(String(readField(row, "type")))) return;
+      if (
+        entry.superadminInsertTypes?.includes(String(readField(row, "type"))) &&
+        context.auditTenantId !== null &&
+        rowTenant.toLowerCase() === context.auditTenantId.toLowerCase()
+      ) {
+        return;
+      }
     }
   }
   if (mode === "update" && !isNull && typeof rowTenant === "string" && UUID.test(rowTenant)) {
@@ -222,6 +237,16 @@ function authorizeRow(
   }
   if (mode === "update" && entry.superadminRowUpdate) return;
   if (mode === "update" && isOwnRow) return;
+  if (
+    mode === "update" &&
+    !isNull &&
+    entry.superadminAuditUpdate &&
+    context.auditTenantId !== null &&
+    typeof rowTenant === "string" &&
+    rowTenant.toLowerCase() === context.auditTenantId.toLowerCase()
+  ) {
+    return;
+  }
   fail(model, "el superadmin sin tenant no puede escribir esta tabla (D20)");
 }
 

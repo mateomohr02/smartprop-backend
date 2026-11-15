@@ -13,8 +13,9 @@ import {
  * (`POST /public/site/preview`, firma HMAC del sitio). Lleva solo tenant, `jti` y vigencia: sin datos personales.
  * El "un solo uso" lo da la tabla `SitePreviewUse` (guarda el `jti` al canjear).
  *
- * La clave se DERIVA (HKDF-SHA256, con etiqueta propia) de un secreto existente del servidor: un token de vista
- * previa nunca es valido como ninguna otra credencial ni al reves.
+ * La clave se deriva (HKDF-SHA256, con etiqueta propia) de `SITE_PREVIEW_SECRET`: un secreto PROPIO de la vista previa
+ * (>= 32 caracteres, distinto de los demas, obligatorio fuera de `NODE_ENV=test`; no hay clave derivada de otro secreto).
+ * La firma ademas cubre el tipo y la audiencia: un token de vista previa nunca es valido como otra credencial ni al reves.
  */
 
 const KEY_LABEL = "smartprop:site-preview:v1";

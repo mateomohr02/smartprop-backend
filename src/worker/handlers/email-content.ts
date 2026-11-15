@@ -130,7 +130,9 @@ export interface AdminAlertEmailInput {
     | "revalidation.failed"
     | "superadmin_2fa_locked"
     | "email.delivery_failed"
-    | "commercial_inquiry.new";
+    | "commercial_inquiry.new"
+    | "export.requested"
+    | "export.downloaded";
   /** Solo identificadores y etiquetas tecnicas. */
   ids: Readonly<Record<string, string>>;
   /** `slug` del tenant de un aviso de tenant (nunca datos de contacto). */
@@ -153,6 +155,14 @@ const ALERT_COPY: Record<AdminAlertEmailInput["alert"], { subject: string; what:
   "commercial_inquiry.new": {
     subject: "[SmartProp] Nueva consulta comercial",
     what: "Alguien escribió desde el formulario de contacto de smartbusiness.ar (backoffice: Consultas comerciales).",
+  },
+  "export.requested": {
+    subject: "[SmartProp] Se solicitó una exportación de datos",
+    what: "El superadmin solicitó la exportación de los datos de una inmobiliaria (D25). Revisá que corresponda a un pedido de la inmobiliaria.",
+  },
+  "export.downloaded": {
+    subject: "[SmartProp] Se descargó una exportación de datos",
+    what: "El superadmin descargó el archivo de exportación de una inmobiliaria (D25). Cada pedido admite 3 descargas como máximo.",
   },
   "email.delivery_failed": {
     subject: "[SmartProp] No se pudo enviar un email de leads",

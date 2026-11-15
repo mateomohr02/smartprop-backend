@@ -6,6 +6,8 @@ import {
   ResendEmailSender,
   type EmailSender,
 } from "../integrations/email/index.js";
+import { createExportStorage } from "../integrations/export-storage/index.js";
+import { createMercadoPagoClient } from "../integrations/mercadopago/index.js";
 import { HttpSiteRevalidator } from "../integrations/revalidate/index.js";
 import { createDefaultCatalogReferenceRegistry } from "../modules/catalog/catalog-references.js";
 import { createAesGcmCipher } from "../shared/crypto/index.js";
@@ -20,8 +22,11 @@ import { createRevalidateHandler } from "./handlers/revalidate.handler.js";
 import { anonymizeCommercialInquiries } from "./jobs/anonymize-commercial-inquiries.js";
 import { checkMetricPartitionHorizon } from "./jobs/check-metric-partition-horizon.js";
 import { reassignMergedNeighborhoods } from "./jobs/reassign-neighborhoods.js";
+import { runBillingLifecycle } from "./jobs/billing-lifecycle.js";
+import { reconcilePayments } from "./jobs/reconcile-payments.js";
 import { summarizeMetrics } from "./jobs/summarize-metrics.js";
 import { sweepMediaOrphans } from "./jobs/sweep-media-orphans.js";
+import { sweepPreviewSessions } from "./jobs/sweep-preview-sessions.js";
 import { cronTask, createScheduler, type ScheduledTask } from "./scheduler.js";
 
 /**
@@ -87,6 +92,17 @@ async function main(): Promise<void> {
     sender = new FakeEmailSender();
     logger.warn({}, "Resend no configurado: los emails usan el envio falso en memoria");
   }
+  // M8-04: archivos privados de las exportaciones a pedido (falso en memoria sin credenciales; en produccion `loadWorkerEnv` exige Cloudinary).
+  const exportStorage = createExportStorage(
+    env.CLOUDINARY_CLOUD_NAME && env.CLOUDINARY_API_KEY && env.CLOUDINARY_API_SECRET
+      ? {
+          cloudName: env.CLOUDINARY_CLOUD_NAME,
+          apiKey: env.CLOUDINARY_API_KEY,
+          apiSecret: env.CLOUDINARY_API_SECRET,
+          ...(env.CLOUDINARY_API_BASE_URL ? { apiBaseUrl: env.CLOUDINARY_API_BASE_URL } : {}),
+        }
+      : undefined,
+  );
   registerEmailHandlers(registry, {
     sequelize,
     sender,
@@ -96,6 +112,7 @@ async function main(): Promise<void> {
     confirmationPerTenantPerHour: env.LEAD_CONFIRMATION_PER_TENANT_PER_HOUR,
     confirmationPerRecipientPerDay: env.LEAD_CONFIRMATION_PER_RECIPIENT_PER_DAY,
     adminAlertRecipients: env.ADMIN_ALERT_EMAIL,
+    exportStorage,
   });
   const runner = createOutboxRunner({
     sequelize,
@@ -175,6 +192,64 @@ async function main(): Promise<void> {
       { locker, logger },
     ),
   );
+  // D16 (M8-03): conciliacion diaria de pagos con Mercado Pago, por si se perdio un webhook. Idempotente. Sin token, fuera de
+  // produccion, usa el cliente FALSO en memoria (`loadWorkerEnv` exige el token en produccion).
+  const mercadoPago = createMercadoPagoClient(
+    env.MP_ACCESS_TOKEN && env.MERCADOPAGO !== "fake"
+      ? {
+          accessToken: env.MP_ACCESS_TOKEN,
+          ...(env.MP_API_BASE_URL ? { apiBaseUrl: env.MP_API_BASE_URL } : {}),
+        }
+      : undefined,
+  );
+  if (!env.MP_ACCESS_TOKEN || env.MERCADOPAGO === "fake") {
+    logger.warn({}, "Mercado Pago no configurado: la conciliacion usa el cliente falso en memoria");
+  }
+  // L11 (M8-04): ciclo de vida del tenant por suscripcion (gracia, bloqueo, suspension, baja, purga) y retencion de las
+  // exportaciones, con el reloj inyectado. Idempotente; aplica todos los pasos pendientes si estuvo caido.
+  tasks.push(
+    cronTask(
+      "billing-lifecycle",
+      env.WORKER_BILLING_LIFECYCLE_INTERVAL_MS,
+      clock,
+      async (now) => {
+        const summary = await runBillingLifecycle(
+          { sequelize, storage: exportStorage, errorLog, logger },
+          now,
+        );
+        if (
+          summary.steps > 0 ||
+          summary.exportsExpired > 0 ||
+          summary.exportsCleaned > 0 ||
+          summary.tenantErrors > 0
+        )
+          logger.info(summary, "billing lifecycle pass");
+      },
+      { locker, logger },
+    ),
+  );
+  tasks.push(
+    cronTask(
+      "billing-reconcile",
+      env.WORKER_BILLING_RECONCILE_INTERVAL_MS,
+      clock,
+      async (now) => {
+        const summary = await reconcilePayments(
+          {
+            sequelize,
+            provider: mercadoPago,
+            errorLog,
+            logger,
+            lookbackDays: env.BILLING_RECONCILE_LOOKBACK_DAYS,
+          },
+          now,
+        );
+        if (summary.repaired > 0 || summary.unmatched > 0 || summary.tenantErrors > 0)
+          logger.info(summary, "billing reconcile pass");
+      },
+      { locker, logger },
+    ),
+  );
   // M10-02: retencion de consultas comerciales (90 dias desde `createdAt`). Tabla global: una transaccion `system`, sin recorrer tenants.
   tasks.push(
     cronTask(
@@ -183,6 +258,20 @@ async function main(): Promise<void> {
       clock,
       async (now) => {
         await anonymizeCommercialInquiries({ sequelize, logger }, now);
+      },
+      { locker, logger },
+    ),
+  );
+  // M9-02: sesiones de la vista previa del sitio vencidas (una transaccion por tenant).
+  tasks.push(
+    cronTask(
+      "preview-sessions",
+      env.WORKER_PREVIEW_SESSIONS_INTERVAL_MS,
+      clock,
+      async (now) => {
+        const summary = await sweepPreviewSessions({ sequelize, errorLog, logger }, now);
+        if (summary.sessionsDeleted > 0 || summary.tenantErrors > 0)
+          logger.info(summary, "preview sessions sweep");
       },
       { locker, logger },
     ),

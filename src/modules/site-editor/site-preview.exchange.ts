@@ -1,10 +1,10 @@
 import {
   PREVIEW_CLOCK_SKEW_SECONDS,
   PublicSitePreviewDtoSchema,
+  type ExchangeSitePreviewDto,
   TenantSiteSchema,
   checkPreviewClaims,
   toPublicSiteDto,
-  type PublicSitePreviewDto,
 } from "@smartprop/shared";
 import { Op, UniqueConstraintError } from "sequelize";
 import { SitePreviewUseModel } from "../../db/models/site-preview-use.model.js";
@@ -14,12 +14,15 @@ import type { Clock } from "../../shared/clock/index.js";
 import { notFound, unauthorized } from "../../shared/http/errors.js";
 import { requireTenantId } from "../../shared/tenancy/index.js";
 import type { SiteFeatureSource } from "../public-site/public-site.config.js";
+import type { PreviewSessions } from "./site-preview.sessions.js";
 import { verifyPreviewToken } from "./site-preview.token.js";
 
 export interface SitePreviewExchangeDeps {
   previewKey: Buffer;
   features: SiteFeatureSource;
   clock: Clock;
+  /** Sesiones guardadas por la API: el canje crea una y devuelve su id. */
+  sessions: PreviewSessions;
 }
 
 /**
@@ -35,9 +38,10 @@ export function createSitePreviewExchange({
   previewKey,
   features,
   clock,
+  sessions,
 }: SitePreviewExchangeDeps) {
   return {
-    async exchange(token: string): Promise<PublicSitePreviewDto> {
+    async exchange(token: string): Promise<ExchangeSitePreviewDto> {
       const tenantId = requireTenantId();
       const claims = verifyPreviewToken(previewKey, token);
       if (!claims) throw unauthorized();
@@ -76,7 +80,7 @@ export function createSitePreviewExchange({
         throw new Error("La configuracion guardada del sitio no cumple el contrato");
       const host = tenant.domain ?? hostOf(tenant.siteUrl);
       if (host === null) throw notFound();
-      return PublicSitePreviewDtoSchema.parse({
+      const draft = PublicSitePreviewDtoSchema.parse({
         ...toPublicSiteDto(config.data, {
           // La version que tendria al publicarse.
           version: site.publishedVersion + 1,
@@ -87,6 +91,13 @@ export function createSitePreviewExchange({
         }),
         preview: true,
       });
+      // La sesion la guarda la API (en Vercel hay varias instancias del sitio): el sitio la consulta con su id.
+      const session = await sessions.create(draft);
+      return {
+        ...draft,
+        sessionId: session.sessionId,
+        sessionExpiresAt: session.expiresAt.toISOString(),
+      };
     },
   };
 }

@@ -1,4 +1,4 @@
-import { ROLE_EXPR } from "../rls.js";
+import { ROLE_EXPR, tenantIsolationCondition } from "../rls.js";
 import type { Migration } from "../sql.js";
 
 /**
@@ -11,11 +11,12 @@ import type { Migration } from "../sql.js";
  * - Lectura del superadmin (solo SELECT): `Plan` es un catalogo global sin RLS (SELECT para `app`); `Subscription` y
  *   `TenantFeature` ya traen `superadmin_read` en la 026. Si alguna base la perdiera, se recrea aca.
  * - Escritura: `INSERT`, `UPDATE` y `DELETE` de `TenantFeature` solo con `app.role = 'superadmin'` (configuracion del tenant,
- *   sin datos personales). Un contexto de tenant sigue sin poder escribirla. El adaptador SQL ademas no pisa filas
+ *   sin datos personales). La politica `tenant_isolation` de la 026 (todos los comandos) pasa a `tenant_isolation_select`: un
+ *   contexto de tenant sigue sin poder escribirla. El adaptador SQL ademas no pisa filas
  *   `source = 'plan'`.
  */
 export const migration: Migration = {
-  name: "033-admin-features-policies",
+  name: "045-admin-features-policies",
   async up(run) {
     await run(`
       DO $do$
@@ -27,7 +28,7 @@ export const migration: Migration = {
         FROM unnest(ARRAY['Plan', 'Subscription', 'TenantFeature']) AS name
         WHERE to_regclass(format('public.%I', name)) IS NULL;
         IF missing IS NOT NULL THEN
-          RAISE EXCEPTION '033-admin-features-policies: faltan las tablas de planes de M8 (%): aplique las migraciones 026-029 antes', missing;
+          RAISE EXCEPTION '045-admin-features-policies: faltan las tablas de planes de M8 (%): aplique las migraciones 026-029 antes', missing;
         END IF;
 
         FOREACH t IN ARRAY ARRAY['Subscription', 'TenantFeature'] LOOP
@@ -35,11 +36,16 @@ export const migration: Migration = {
             SELECT 1 FROM pg_policies
             WHERE schemaname = 'public' AND tablename = t AND policyname = 'superadmin_read'
           ) THEN
-            EXECUTE format('CREATE POLICY superadmin_read ON %I FOR SELECT USING (${ROLE_EXPR} = ''superadmin'')', t);
+            EXECUTE format($f$CREATE POLICY superadmin_read ON %I FOR SELECT USING (${ROLE_EXPR} = 'superadmin')$f$, t);
           END IF;
         END LOOP;
 
         GRANT INSERT, UPDATE, DELETE ON "TenantFeature" TO app;
+        -- La 026 dejo tenant_isolation para TODOS los comandos: con el privilegio nuevo un contexto de tenant podria
+        -- escribir (activarse features). Se acota a SELECT; la escritura queda solo para el superadmin.
+        DROP POLICY IF EXISTS tenant_isolation ON "TenantFeature";
+        CREATE POLICY tenant_isolation_select ON "TenantFeature" FOR SELECT
+          USING (${tenantIsolationCondition()});
         CREATE POLICY superadmin_insert ON "TenantFeature" FOR INSERT
           WITH CHECK (${ROLE_EXPR} = 'superadmin');
         CREATE POLICY superadmin_update ON "TenantFeature" FOR UPDATE
@@ -53,6 +59,9 @@ export const migration: Migration = {
 
   async down(run) {
     await run(`
+      DROP POLICY IF EXISTS tenant_isolation_select ON "TenantFeature";
+      CREATE POLICY tenant_isolation ON "TenantFeature"
+        USING (${tenantIsolationCondition()}) WITH CHECK (${tenantIsolationCondition()});
       DROP POLICY IF EXISTS superadmin_delete ON "TenantFeature";
       DROP POLICY IF EXISTS superadmin_update ON "TenantFeature";
       DROP POLICY IF EXISTS superadmin_insert ON "TenantFeature";

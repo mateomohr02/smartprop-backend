@@ -10,18 +10,19 @@ import { seedTwoTenants, type SeedResult } from "../../test-utils/seed.js";
 /** Tablas de datos personales de terceros (todavia no existen: D20 les prohibe politicas de superadmin). */
 const PII_TABLES = ["Contact", "Lead", "LeadActivity", "Visit", "Consent"];
 /**
- * Unicas tablas donde D20 da acceso a superadmin. Lectura de todas; escritura solo en `Tenant` y, desde M9-02, en la
- * configuracion del sitio y el onboarding (el backoffice las necesita): `TenantSite`, `TenantSiteVersion`,
- * `OnboardingRun`, `OnboardingChecklistItem`. `Deployment` solo se lee (lo escribe el script de platform).
+ * Unicas tablas donde D20 da acceso a superadmin. Lectura de todas; escritura solo en `Tenant`, en el pedido de exportacion
+ * (D25) y, desde M9-02, en la configuracion del sitio, el onboarding y los add-ons (`TenantFeature`): `TenantSite`,
+ * `TenantSiteVersion`, `OnboardingRun`, `OnboardingChecklistItem`. `Deployment` solo se lee (lo escribe el script de platform).
  */
 const SUPERADMIN_TABLES = [
   "AuditLog",
+  "DataExport",
   "Deployment",
   "ErrorLog",
   "OnboardingChecklistItem",
   "OnboardingRun",
   "OutboxJob",
-  // M8 (026) + M9-02 (033): el backoffice lee suscripciones y features; escribe solo `TenantFeature`.
+  "Payment",
   "Subscription",
   "Tenant",
   "TenantFeature",
@@ -218,6 +219,7 @@ describe("aislamiento · roles, RLS y privilegios (Postgres real, rol app)", () 
           "AuditLog",
           "Consent",
           "Contact",
+          "DataExport",
           "Deployment",
           "ErrorLog",
           "Invitation",
@@ -234,6 +236,7 @@ describe("aislamiento · roles, RLS y privilegios (Postgres real, rol app)", () 
           "OnboardingRun",
           "OutboxJob",
           "PasswordResetToken",
+          "Payment",
           "Post",
           "PostListing",
           "PostTranslation",
@@ -244,6 +247,7 @@ describe("aislamiento · roles, RLS y privilegios (Postgres real, rol app)", () 
           "RefreshToken",
           "SearchEvent",
           "SearchSummary",
+          "SitePreviewSession",
           "SitePreviewUse",
           "Subscription",
           "Tenant",
@@ -494,6 +498,9 @@ describe("aislamiento · roles, RLS y privilegios (Postgres real, rol app)", () 
           ...CATALOG_ADMIN_TABLES.map((table) => `${table}:ALL`), // superadmin_write / superadmin_all (D9)
           "AuditLog:INSERT", // superadmin_audit_insert
           "AuditLog:SELECT",
+          "DataExport:INSERT", // superadmin_audit_insert (M8-04: el pedido de exportacion, con app.audit_tenant_id)
+          "DataExport:SELECT",
+          "DataExport:UPDATE", // superadmin_audit_update (D25: contar una descarga; un disparador limita la columna)
           "Deployment:SELECT", // M9-02: solo lectura (lo escribe el script de platform)
           "ErrorLog:SELECT",
           "ErrorLog:UPDATE", // B3: resolver o reabrir un error (un trigger limita las columnas a `status`)
@@ -503,15 +510,17 @@ describe("aislamiento · roles, RLS y privilegios (Postgres real, rol app)", () 
           "OnboardingChecklistItem:UPDATE",
           "OnboardingRun:SELECT",
           "OnboardingRun:UPDATE",
+          "OutboxJob:INSERT", // superadmin_export_insert (M8-04: solo el job `export`)
           "OutboxJob:INSERT", // superadmin_revalidate_insert: solo `revalidate` de un tenant (M9-02)
           "OutboxJob:SELECT",
           "OutboxJob:UPDATE", // B3: solo failed -> pending (superadmin_retry)
+          "Payment:SELECT", // superadmin_read (D20: el backoffice lee pagos; M8-02)
           "RefreshToken:INSERT",
           "RefreshToken:SELECT",
           "RefreshToken:UPDATE",
+          "Subscription:SELECT", // superadmin_read (D20; M8-02)
           "Tenant:ALL",
-          "Subscription:SELECT", // M8 (026): superadmin_read
-          // M9-02 (033): el superadmin administra add-ons y features a medida; un tenant no.
+          // M9-02 (045): el superadmin administra add-ons y features a medida; un tenant no.
           "TenantFeature:DELETE",
           "TenantFeature:INSERT",
           "TenantFeature:SELECT",

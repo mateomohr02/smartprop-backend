@@ -41,6 +41,7 @@ import {
 import { denyAllSiteFeatures, type SiteFeatureSource } from "../public-site/public-site.config.js";
 import { createSiteEditorService } from "./site-editor.service.js";
 import { createSitePreviewExchange } from "./site-preview.exchange.js";
+import { createPreviewSessions } from "./site-preview.sessions.js";
 
 export interface SiteEditorModuleDeps {
   sequelize: Sequelize;
@@ -53,9 +54,12 @@ export interface SiteEditorModuleDeps {
   config?: Partial<AdminConfig> | undefined;
   /** Tope por minuto del canje, por IP (antes de la firma) y por tenant (despues). */
   exchangePerMinute?: number;
+  /** Lecturas de sesion por minuto (por IP antes de la firma y por tenant despues). */
+  sessionReadPerMinute?: number;
 }
 
 const DEFAULT_EXCHANGE_PER_MINUTE = 600;
+const DEFAULT_SESSION_READ_PER_MINUTE = 1_200;
 
 const versionParam: RequestHandler = (req, res, next) => {
   const parsed = SiteVersionParamSchema.safeParse({ version: req.params.version });
@@ -82,14 +86,17 @@ export function registerSiteEditorRoutes(
 ): void {
   const config = resolveAdminConfig(deps.config);
   const service = createSiteEditorService({
+    sequelize: deps.sequelize,
     billing: deps.billing ?? createSqlAdminBillingSource(deps.sequelize),
     clock: deps.clock,
     previewKey: deps.previewKey,
   });
+  const sessions = createPreviewSessions({ clock: deps.clock });
   const exchange = createSitePreviewExchange({
     previewKey: deps.previewKey,
     features: deps.features ?? denyAllSiteFeatures,
     clock: deps.clock,
+    sessions,
   });
   const idParam = requireUuidParam("id");
   const read: RouteRateLimit = {
@@ -236,6 +243,25 @@ export function registerSiteEditorRoutes(
         const body = req.body as ExchangeSitePreviewRequest;
         const dto = await exchange.exchange(body.token);
         // La vista previa nunca se cachea ni se indexa (L07; D3 punto 5: tampoco cuenta en las metricas).
+        res.setHeader("Cache-Control", PREVIEW_CACHE_CONTROL);
+        res.setHeader("X-Robots-Tag", PREVIEW_ROBOTS_TAG);
+        sendResponse(res, 200, dto);
+      }),
+    })
+    .defineRoute({
+      method: "get",
+      path: "/api/v1/public/site/preview/:sessionId",
+      surface: "public",
+      rateLimit: {
+        scope: "public-site:preview-session:ip",
+        limit: deps.sessionReadPerMinute ?? DEFAULT_SESSION_READ_PER_MINUTE,
+        windowMs: MINUTE_MS,
+      },
+      // El sitio la consulta en cada pagina de la vista previa: por tenant admite mas que el canje, pero acotado.
+      tenantRateLimit: { limit: DEFAULT_SESSION_READ_PER_MINUTE, windowMs: MINUTE_MS },
+      handler: catchAsync(async (req, res) => {
+        // Un id con otra forma (o inexistente, vencido, de otro tenant) responde el MISMO 404. El id jamas se loguea.
+        const dto = await sessions.read(String(req.params.sessionId));
         res.setHeader("Cache-Control", PREVIEW_CACHE_CONTROL);
         res.setHeader("X-Robots-Tag", PREVIEW_ROBOTS_TAG);
         sendResponse(res, 200, dto);

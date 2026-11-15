@@ -6,6 +6,8 @@ import { pino } from "pino";
 import type { Sequelize } from "sequelize";
 import { createApp } from "../src/app.js";
 import { MODEL_REGISTRY, tenantColumnTables } from "../src/db/tenant-models.js";
+import { FakeExportStorage } from "../src/integrations/export-storage/index.js";
+import { FakeMercadoPagoClient } from "../src/integrations/mercadopago/index.js";
 import { FakeTurnstileVerifier } from "../src/integrations/turnstile/index.js";
 import type { SiteFeatureSource } from "../src/modules/public-site/public-site.config.js";
 import type { FakeClock } from "../src/shared/clock/index.js";
@@ -81,6 +83,10 @@ export interface IsolationWorld {
   readonly adminIds: Record<TenantKey, string>;
   readonly adminEmails: Record<TenantKey, string>;
   readonly siteKeys: Record<TenantKey, string>;
+  /** Mercado Pago FALSO que usa la app (M8-03) y el secreto con que se firman sus webhooks de prueba. */
+  readonly billing: { provider: FakeMercadoPagoClient; webhookSecret: string };
+  /** Almacen FALSO de las exportaciones a pedido (M8-04). */
+  readonly exportStorage: FakeExportStorage;
   /** Contrasenas en claro de los usuarios sembrados (owner y agent de A y B, y el superadmin). */
   readonly passwords: AuthHarness["passwords"];
   /** La app de produccion (sin rutas extra). */
@@ -94,6 +100,8 @@ export interface IsolationWorld {
   /** Token de un usuario de `userOf` pero con el claim `tid` de OTRO tenant (token manipulado). */
   forgedTenantToken(userOf: TenantKey, claimTenant: TenantKey): string;
   superadminToken(): string;
+  /** Codigo TOTP del superadmin sembrado, `offsetSteps` pasos de 30 s respecto del reloj actual (D25: 2FA en cada descarga). */
+  superadminTotp(offsetSteps?: number): string;
   signedHeaders(options: SignOptions): Record<string, string>;
   /** Deja la base como recien sembrada (otros ids), contadores en cero, admins, claves y sesiones. */
   reset(): Promise<void>;
@@ -111,6 +119,11 @@ export async function startIsolationWorld(): Promise<IsolationWorld> {
   const { pg, migrator, sequelize, clock, cipher, jwt } = harness;
   const appClient = await pg.connect("app");
   const siteKeys: Record<TenantKey, string> = { a: "", b: "" };
+  const billing = {
+    provider: new FakeMercadoPagoClient(),
+    webhookSecret: randomBytes(24).toString("hex"),
+  };
+  const exportStorage = new FakeExportStorage();
   const adminIds = {} as Record<TenantKey, string>;
   const adminEmails = {} as Record<TenantKey, string>;
   let sessions = new Map<string, string>();
@@ -147,6 +160,10 @@ export async function startIsolationWorld(): Promise<IsolationWorld> {
         leads: { turnstile: new FakeTurnstileVerifier() },
         // Ingesta de metricas (M6-02) con el cableado de produccion.
         metrics: {},
+        // Facturacion (M8-03): rutas del panel y webhook con Mercado Pago FALSO (nunca se llama a Mercado Pago).
+        billing: { provider: billing.provider, webhookSecrets: [billing.webhookSecret] },
+        // Exportacion a pedido (M8-04): rutas del backoffice con el almacen FALSO.
+        exports: { storage: exportStorage },
         // Contacto comercial de SmartProp (M10-02): sin tenant; exige la IP del visitante firmada con la clave del servidor.
         smartpropServerSecrets: [ISO_SERVER_SECRET],
         commercial: { turnstile: new FakeTurnstileVerifier() },
@@ -215,6 +232,8 @@ export async function startIsolationWorld(): Promise<IsolationWorld> {
     adminIds,
     adminEmails,
     siteKeys,
+    billing,
+    exportStorage,
     get passwords() {
       return harness.passwords;
     },
@@ -236,6 +255,9 @@ export async function startIsolationWorld(): Promise<IsolationWorld> {
     superadminToken() {
       const userId = harness.seed.superadminId;
       return jwt.sign({ sub: userId, sid: sid(userId), tid: null, role: "superadmin", mfa: true });
+    },
+    superadminTotp(offsetSteps = 0) {
+      return harness.totp(offsetSteps);
     },
     signedHeaders(options) {
       const key =
@@ -263,6 +285,8 @@ export async function startIsolationWorld(): Promise<IsolationWorld> {
     },
     async reset() {
       await harness.reset();
+      billing.provider.reset();
+      exportStorage.reset();
       await prepare();
     },
     async createUser(tenant, role) {

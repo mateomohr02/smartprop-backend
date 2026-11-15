@@ -22,7 +22,7 @@ import {
   type TenantSiteVersionDetailDto,
   type TenantSiteVersionDto,
 } from "@smartprop/shared";
-import { Op, UniqueConstraintError } from "sequelize";
+import { Op, UniqueConstraintError, type Sequelize } from "sequelize";
 import { TenantSiteModel } from "../../db/models/tenant-site.model.js";
 import { TenantSiteVersionModel } from "../../db/models/tenant-site-version.model.js";
 import { TenantModel } from "../../db/models/tenant.model.js";
@@ -36,6 +36,7 @@ import { enqueueSiteRevalidation } from "./site-editor.revalidation.js";
 import { issuePreviewToken } from "./site-preview.token.js";
 
 export interface SiteEditorServiceDeps {
+  sequelize: Sequelize;
   billing: AdminBillingSource;
   clock: Clock;
   /** Clave con que se firma la vista previa (derivada; ver `site-preview.token.ts`). */
@@ -56,7 +57,12 @@ const conflict = (message: string): CodedError => new CodedError(message, 409, "
  * historial no se reescribe). Cada fila de TenantSite se bloquea (`FOR UPDATE`) mientras se edita: dos
  * superadmins no se pisan (ademas, `expectedUpdatedAt` detecta el borrador cambiado por otro).
  */
-export function createSiteEditorService({ billing, clock, previewKey }: SiteEditorServiceDeps) {
+export function createSiteEditorService({
+  sequelize,
+  billing,
+  clock,
+  previewKey,
+}: SiteEditorServiceDeps) {
   async function findTenant(tenantId: string): Promise<TenantModel> {
     const tenant = await TenantModel.findOne({
       where: { id: tenantId },
@@ -194,6 +200,7 @@ export function createSiteEditorService({ billing, clock, previewKey }: SiteEdit
         idempotencyKey: buildSitePublishRevalidation(tenantId, version).idempotencyKey,
       },
       clock,
+      sequelize,
     );
     return now;
   }

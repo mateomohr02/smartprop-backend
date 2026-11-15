@@ -1,0 +1,138 @@
+import { signMercadoPagoWebhook } from "../../../src/integrations/mercadopago/index.js";
+import type { IsolationWorld } from "../../../test-utils/isolation-world.js";
+import { diffSnapshots, snapshotTenant } from "../../../test-utils/isolation-world.js";
+import type { CustomCase, PanelCase, RouteCase } from "../engine/cases.js";
+import { tenantMarkers } from "../engine/routes-engine.js";
+import request from "supertest";
+
+/**
+ * FACTURACION (M8-03): SEC-01 con las rutas REALES de P8 y el webhook de Mercado Pago (SEC-03).
+ *  - `GET /billing/subscription` y `/billing/payments` listan SOLO lo del tenant de la sesion: el estado de A trae su plan
+ *    y su pago, y ninguna respuesta contiene un id de suscripcion, de pago o del proveedor de B.
+ *  - `GET /billing/plans` es el catalogo global (el mismo para todos): sin datos de ningun tenant.
+ *  - `POST /billing/checkout` opera sobre la suscripcion del tenant de la sesion; B no cambia.
+ *  - `POST /webhooks/mercadopago` (publico, sin sesion ni firma del sitio): sin la firma de Mercado Pago, 4xx (caso generico
+ *    del motor) y, con firma valida, el pago de A cambia SOLO a A (caso propio).
+ * El comportamiento fino (idempotencia, estados, referencia cruzada) esta en `billing-webhook.int.test.ts`.
+ */
+const webhookCase: CustomCase = {
+  kind: "custom",
+  covers: ["SEC-03", "SEC-09"],
+  async run(world: IsolationWorld, route) {
+    const out: string[] = [];
+    const key = `${route.method.toUpperCase()} ${route.path}`;
+    const { provider, webhookSecret } = world.billing;
+    const send = (
+      dataId: string,
+      options: { secret?: string | null; requestId?: string } = {},
+    ): request.Test => {
+      const requestId = options.requestId ?? "req-iso-1";
+      const ts = String(Math.floor(world.clock.now().getTime() / 1000));
+      let req = request(world.app).post(`${route.path}?data.id=${encodeURIComponent(dataId)}`);
+      if (options.secret !== null) {
+        req = req.set(
+          "x-signature",
+          signMercadoPagoWebhook({
+            secret: options.secret ?? webhookSecret,
+            dataId,
+            requestId,
+            ts,
+          }),
+        );
+      }
+      return req
+        .set("x-request-id", requestId)
+        .send({ type: "payment", action: "payment.updated", data: { id: dataId } });
+    };
+    const priceOf = async (tenant: "a" | "b"): Promise<number> =>
+      (
+        await world.migrator.query<{ priceSnapshot: number }>(
+          `SELECT "priceSnapshot" FROM "Subscription" WHERE "tenantId" = $1`,
+          [world.seed[tenant].id],
+        )
+      ).rows[0]!.priceSnapshot;
+
+    // Estado de partida: A vencido, con el pago aprobado esperando en el proveedor.
+    await world.migrator.query("BEGIN");
+    try {
+      await world.migrator.query(`SELECT set_config('app.role', 'superadmin', true)`);
+      await world.migrator.query(`UPDATE "Tenant" SET "status" = 'past_due' WHERE "id" = $1`, [
+        world.seed.a.id,
+      ]);
+      await world.migrator.query("COMMIT");
+    } catch (error) {
+      await world.migrator.query("ROLLBACK");
+      throw error;
+    }
+    await world.migrator.query(
+      `UPDATE "Subscription" SET "currentPeriodEnd" = '2026-11-10' WHERE "tenantId" = $1`,
+      [world.seed.a.id],
+    );
+    const payment = {
+      providerPaymentId: "mp-pay-iso-a-1",
+      status: "approved" as const,
+      amount: await priceOf("a"),
+      currency: "ARS" as const,
+      externalReference: `sub:${world.seed.a.subscriptionId}`,
+      providerSubscriptionId: world.seed.a.providerSubscriptionId,
+      createdAt: world.clock.now().toISOString(),
+      approvedAt: world.clock.now().toISOString(),
+    };
+    provider.setPayment(payment);
+    provider.setSubscription({
+      providerSubscriptionId: world.seed.a.providerSubscriptionId,
+      status: "authorized",
+      amount: payment.amount,
+      currency: "ARS",
+      externalReference: payment.externalReference,
+      nextPaymentDay: "2026-12-10",
+    });
+
+    const beforeB = await snapshotTenant(world.migrator, world.seed.b.id);
+    // Sin firma o con la de otro secreto: 401 y NO se consulta a Mercado Pago.
+    for (const secret of [null, "secreto-que-no-es-el-de-mercado-pago"]) {
+      const res = await send(payment.providerPaymentId, { secret });
+      if (res.status !== 401)
+        out.push(`${key}: firma invalida respondio ${res.status}, se esperaba 401`);
+    }
+    if (provider.calls.length > 0)
+      out.push(`${key}: se consulto a Mercado Pago con una firma invalida`);
+    // El pago de A cambia solo a A.
+    const ok = await send(payment.providerPaymentId);
+    if (ok.status !== 200)
+      out.push(`${key}: el webhook firmado respondio ${ok.status}, se esperaba 200`);
+    const status = (
+      await world.migrator.query<{ status: string }>(
+        `SELECT "status" FROM "Tenant" WHERE "id" = $1`,
+        [world.seed.a.id],
+      )
+    ).rows[0]!.status;
+    if (status !== "active") out.push(`${key}: el pago aprobado de A no reactivo a A (${status})`);
+    const changed = diffSnapshots(beforeB, await snapshotTenant(world.migrator, world.seed.b.id));
+    if (changed.length > 0)
+      out.push(`${key}: el tenant B CAMBIO tras el pago de A: ${changed.join(", ")}`);
+    // La respuesta al proveedor no contiene datos de ningun tenant.
+    const leaked = [...tenantMarkers(world, "a"), ...tenantMarkers(world, "b")].filter((marker) =>
+      ok.text.includes(marker),
+    );
+    if (leaked.length > 0)
+      out.push(`${key}: la respuesta contiene datos de un tenant: ${leaked.join(", ")}`);
+    return out;
+  },
+};
+
+const panelBilling = (extra: Partial<PanelCase> = {}): PanelCase => ({
+  kind: "panel",
+  ownStatus: [200],
+  ...extra,
+});
+
+export const BILLING_CASES: Record<string, RouteCase> = {
+  "GET /api/v1/billing/subscription": panelBilling({ expectOwnMarkers: () => ["Premium"] }),
+  "GET /api/v1/billing/payments": panelBilling({
+    expectOwnMarkers: (world) => [world.seed.a.providerPaymentId],
+  }),
+  "GET /api/v1/billing/plans": panelBilling(),
+  "POST /api/v1/billing/checkout": panelBilling({ body: { planSlug: "base" }, ownStatus: [201] }),
+  "POST /api/v1/webhooks/mercadopago": webhookCase,
+};

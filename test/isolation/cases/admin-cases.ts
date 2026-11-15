@@ -1,4 +1,5 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { PublicSitePreviewDtoSchema, toPublicSiteDto } from "@smartprop/shared";
 import type { IsolationWorld } from "../../../test-utils/isolation-world.js";
 import { defaultSiteConfig } from "../../../src/db/seeds/data/default-site-config.js";
 import type { AdminCase, PublicCase } from "../engine/cases.js";
@@ -302,4 +303,43 @@ export const ADMIN_PUBLIC_CASES: Record<string, PublicCase> = {
     body: { token: "no-es-un-token" },
     ownStatus: [422],
   },
+};
+
+/** Ids de sesion fijos de A y de B (43 caracteres base64url: el formato del contrato). */
+const SESSION_A = "A".repeat(43);
+const SESSION_B = "B".repeat(43);
+
+/** Siembra (como `migrator`, idempotente) una sesion de vista previa por tenant con un borrador reconocible. */
+async function seedPreviewSessions(world: IsolationWorld): Promise<void> {
+  for (const [key, id] of [
+    ["a", SESSION_A],
+    ["b", SESSION_B],
+  ] as const) {
+    const draft = PublicSitePreviewDtoSchema.parse({
+      ...toPublicSiteDto(defaultSiteConfig({ brandName: `Marca de sesion ${key.toUpperCase()}` }), {
+        version: 2,
+        canonicalHost: `inmo-${key}.example.com`,
+        features: [],
+      }),
+      preview: true,
+    });
+    await world.migrator.query(
+      `INSERT INTO "SitePreviewSession" ("tenantId","sessionHash","draft","expiresAt")
+       VALUES ($1,$2,$3::jsonb, now() + interval '30 days') ON CONFLICT DO NOTHING`,
+      [world.seed[key].id, createHash("sha256").update(id).digest("hex"), JSON.stringify(draft)],
+    );
+  }
+}
+
+/**
+ * `GET /public/site/preview/:sessionId`: el motor pide la sesion de B con la firma de A y exige el MISMO 404 que un id
+ * inexistente, sin nada de B en la respuesta; y SEC-02 (sin firma, firma de A declarando B, clave inventada, firma vencida).
+ */
+ADMIN_PUBLIC_CASES["GET /api/v1/public/site/preview/:sessionId"] = {
+  kind: "public",
+  prepare: seedPreviewSessions,
+  params: () => ({ sessionId: { own: SESSION_A, foreign: SESSION_B } }),
+  ownStatus: [200],
+  expectOwnMarkers: () => ["Marca de sesion A"],
+  forbidMarkers: () => ["Marca de sesion B", SESSION_B],
 };

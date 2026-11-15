@@ -38,6 +38,7 @@ const EXPECTED_TABLES = [
   "Contact",
   "Country",
   "DailySalt",
+  "DataExport",
   "Department",
   "Deployment",
   "ErrorLog",
@@ -58,6 +59,8 @@ const EXPECTED_TABLES = [
   "OnboardingRun",
   "OutboxJob",
   "PasswordResetToken",
+  "Payment",
+  "Plan",
   "Post",
   "PostListing",
   "PostTranslation",
@@ -71,8 +74,11 @@ const EXPECTED_TABLES = [
   "RoomType",
   "SearchEvent",
   "SearchSummary",
+  "SitePreviewSession",
   "SitePreviewUse",
+  "Subscription",
   "Tenant",
+  "TenantFeature",
   "TenantSite",
   "TenantSiteVersion",
   "User",
@@ -87,6 +93,7 @@ const EXPECTED_TENANT_ID_TABLES: Record<string, "NOT NULL" | "NULLABLE"> = {
   AuditLog: "NULLABLE",
   Consent: "NOT NULL",
   Contact: "NOT NULL",
+  DataExport: "NOT NULL",
   Deployment: "NOT NULL",
   ErrorLog: "NULLABLE",
   Invitation: "NOT NULL",
@@ -103,6 +110,7 @@ const EXPECTED_TENANT_ID_TABLES: Record<string, "NOT NULL" | "NULLABLE"> = {
   OnboardingRun: "NOT NULL",
   OutboxJob: "NULLABLE",
   PasswordResetToken: "NOT NULL",
+  Payment: "NOT NULL",
   Post: "NOT NULL",
   PostListing: "NOT NULL",
   PostTranslation: "NOT NULL",
@@ -113,7 +121,10 @@ const EXPECTED_TENANT_ID_TABLES: Record<string, "NOT NULL" | "NULLABLE"> = {
   RefreshToken: "NULLABLE",
   SearchEvent: "NOT NULL",
   SearchSummary: "NOT NULL",
+  SitePreviewSession: "NOT NULL",
   SitePreviewUse: "NOT NULL",
+  Subscription: "NOT NULL",
+  TenantFeature: "NOT NULL",
   TenantSite: "NOT NULL",
   TenantSiteVersion: "NOT NULL",
   User: "NULLABLE",
@@ -502,7 +513,7 @@ describe("esquema base · migraciones, CHECKs y modelos (Postgres real)", () => 
           `inv-ok-${index}`,
         ]);
       }
-      // `owner`: lo invita solo el script `onboard` (migracion 035); la API del panel sigue sin poder.
+      // `owner`: lo invita solo el script `onboard` (migracion 047); la API del panel sigue sin poder.
       await client.query(invitation, [tenantA, "inv-owner@example.com", "owner", "inv-ok-owner"]);
       for (const role of ["superadmin"]) {
         await expectViolation(

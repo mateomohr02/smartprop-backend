@@ -3,6 +3,10 @@ import {
   PREVIEW_CACHE_CONTROL,
   PREVIEW_ROBOTS_TAG,
   PREVIEW_TOKEN_TTL_SECONDS,
+  ExchangeSitePreviewResponseSchema,
+  PREVIEW_SESSION_TTL_SECONDS,
+  PREVIEW_SESSIONS_MAX_PER_TENANT,
+  PreviewSessionResponseSchema,
   PublicSitePreviewResponseSchema,
   SiteDraftResponseSchema,
   SitePreviewResponseSchema,
@@ -13,6 +17,7 @@ import {
   buildSiteRevalidationTags,
   type TenantSite,
 } from "@smartprop/shared";
+import { createHash } from "node:crypto";
 import request from "supertest";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { startAdminWorld, type AdminWorld } from "../../test-utils/admin-world.js";
@@ -206,7 +211,7 @@ describe("modulo site-editor · borrador, publicacion, rollback y vista previa (
       expect((await send("patch", site(b, "/draft"), { config: current.config })).status).toBe(200);
     });
 
-    it("dos primeros guardados simultaneos de un tenant sin fila: uno crea y el otro recibe 409 (no 500)", async () => {
+    it("dos primeros guardados simultaneos de un tenant sin fila: uno crea y el otro recibe 409 o 422, nunca 500", async () => {
       const current = await draftOf(a);
       await w.q(`DELETE FROM "TenantSiteVersion" WHERE "tenantId" = $1`, [b]);
       await w.q(`DELETE FROM "TenantSite" WHERE "tenantId" = $1`, [b]);
@@ -217,7 +222,10 @@ describe("modulo site-editor · borrador, publicacion, rollback y vista previa (
           send("patch", site(b, "/draft"), { config: current.config }),
         ])
       ).map((r) => r.status);
-      expect(statuses.every((code) => code === 200 || code === 409)).toBe(true);
+      expect(
+        statuses.every((code) => [200, 409, 422].includes(code)), // 409: choco al insertar; 422: ya vio el borrador del otro
+        JSON.stringify(statuses),
+      ).toBe(true);
       expect(statuses).toContain(200);
       expect(await w.q(`SELECT 1 FROM "TenantSite" WHERE "tenantId" = $1`, [b])).toHaveLength(1);
     });
@@ -566,6 +574,126 @@ describe("modulo site-editor · borrador, publicacion, rollback y vista previa (
       expect(
         await w.q(`SELECT "jti" FROM "SitePreviewUse" WHERE "tenantId" = $1`, [a]),
       ).toHaveLength(2); // la semilla + el canje
+    });
+
+    const SESSION = "/api/v1/public/site/preview";
+    const sha = (value: string) => createHash("sha256").update(value).digest("hex");
+    /** Un canje nuevo (token nuevo) que devuelve la respuesta ya validada con el contrato. */
+    async function newSession(options?: Parameters<AdminWorld["sitePost"]>[2]) {
+      const token = tokenOf(SitePreviewResponseSchema.parse((await preview(a)).body).data.url);
+      const res = await exchange(token, options);
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      return ExchangeSitePreviewResponseSchema.parse(res.body).data;
+    }
+
+    it("el canje crea una sesion guardada por la API: devuelve su id y su vencimiento (900 s) y solo guarda el hash", async () => {
+      await saveDraft(a, "Borrador de la sesion");
+      const session = await newSession();
+      expect(session.sessionId).toHaveLength(43);
+      expect(session.sessionExpiresAt).toBe(
+        new Date(w.h.clock.now().getTime() + PREVIEW_SESSION_TTL_SECONDS * 1000).toISOString(),
+      );
+      expect(session.brand.name).toBe("Borrador de la sesion");
+      const rows = await w.q(`SELECT * FROM "SitePreviewSession" WHERE "tenantId" = $1`, [a]);
+      const mine = rows.find((r) => r.sessionHash === sha(session.sessionId));
+      expect(mine).toBeDefined();
+      // El id (credencial) no esta en ninguna columna ni en el borrador guardado.
+      expect(JSON.stringify(rows)).not.toContain(session.sessionId);
+      expect(JSON.stringify(await w.q(`SELECT * FROM "AuditLog"`))).not.toContain(
+        session.sessionId,
+      );
+    });
+
+    it("GET /public/site/preview/:sessionId devuelve el borrador mientras viva, sin consumir el jti ni extender la vida", async () => {
+      await saveDraft(a, "Borrador consultable");
+      const session = await newSession();
+      const before = await w.q(`SELECT * FROM "SitePreviewUse" WHERE "tenantId" = $1`, [a]);
+      const expiresBefore = (
+        await w.q(`SELECT "expiresAt" FROM "SitePreviewSession" WHERE "sessionHash" = $1`, [
+          sha(session.sessionId),
+        ])
+      )[0]!.expiresAt;
+      for (const advance of [0, 300_000, 590_000]) {
+        w.h.clock.advance(advance);
+        const res = await w.siteGet(`${SESSION}/${session.sessionId}`);
+        expect(res.status, JSON.stringify(res.body)).toBe(200);
+        expect(res.headers["cache-control"]).toBe(PREVIEW_CACHE_CONTROL);
+        expect(res.headers["x-robots-tag"]).toBe(PREVIEW_ROBOTS_TAG);
+        const dto = PreviewSessionResponseSchema.parse(res.body).data;
+        expect(dto.brand.name).toBe("Borrador consultable");
+        expect(JSON.stringify(res.body)).not.toContain("sessionId");
+      }
+      expect(await w.q(`SELECT * FROM "SitePreviewUse" WHERE "tenantId" = $1`, [a])).toEqual(
+        before,
+      );
+      expect(
+        (
+          await w.q(`SELECT "expiresAt" FROM "SitePreviewSession" WHERE "sessionHash" = $1`, [
+            sha(session.sessionId),
+          ])
+        )[0]!.expiresAt,
+      ).toEqual(expiresBefore);
+    });
+
+    it("la sesion vence a los 900 s (en el instante exacto ya no existe): 404", async () => {
+      const session = await newSession();
+      w.h.clock.advance(PREVIEW_SESSION_TTL_SECONDS * 1000 - 1);
+      expect((await w.siteGet(`${SESSION}/${session.sessionId}`)).status).toBe(200);
+      w.h.clock.advance(1);
+      const expired = await w.siteGet(`${SESSION}/${session.sessionId}`);
+      expect(expired.status).toBe(404);
+    });
+
+    it("inexistente, vencida, de otro tenant y con formato invalido responden el MISMO 404; sin firma, 401", async () => {
+      const session = await newSession();
+      const missing = await w.siteGet(`${SESSION}/${"x".repeat(43)}`);
+      const otherTenant = await w.siteGet(`${SESSION}/${session.sessionId}`, { tenant: "b" });
+      const badFormat = await w.siteGet(`${SESSION}/corto`);
+      const traversal = await w.siteGet(`${SESSION}/..%2F..%2Fsite`);
+      for (const res of [missing, otherTenant, badFormat, traversal]) {
+        expect(res.status).toBe(404);
+        expect(res.body).toEqual(missing.body);
+      }
+      w.h.clock.advance(PREVIEW_SESSION_TTL_SECONDS * 1000);
+      const expired = await w.siteGet(`${SESSION}/${session.sessionId}`);
+      expect(expired.status).toBe(404);
+      expect(expired.body).toEqual(missing.body);
+      // La firma manda: sin firma valida, o declarando otro tenant, 401 (SEC-02).
+      expect(
+        (await w.siteGet(`${SESSION}/${session.sessionId}`, { signWith: "none" })).status,
+      ).toBe(401);
+      expect((await w.siteGet(`${SESSION}/${session.sessionId}`, { declare: b })).status).toBe(401);
+    });
+
+    it("tope por tenant: al crear la sesion 21 se descarta la mas vieja; las vencidas se limpian al crear; B no se toca", async () => {
+      const ids: string[] = [];
+      for (let i = 0; i < PREVIEW_SESSIONS_MAX_PER_TENANT; i += 1) {
+        ids.push((await newSession()).sessionId);
+        w.h.clock.advance(1_000);
+      }
+      const count = async () =>
+        (await w.q(`SELECT 1 FROM "SitePreviewSession" WHERE "tenantId" = $1`, [a])).length;
+      const seededB = (await w.q(`SELECT 1 FROM "SitePreviewSession" WHERE "tenantId" = $1`, [b]))
+        .length;
+      // 20 propias + la de la semilla (vive 15 min reales, no vencida para el reloj falso de 2026-11-11)
+      expect(await count()).toBeLessThanOrEqual(PREVIEW_SESSIONS_MAX_PER_TENANT + 1);
+      const extra = await newSession();
+      expect((await w.siteGet(`${SESSION}/${ids[0]!}`)).status).toBe(404); // la mas vieja se fue
+      expect((await w.siteGet(`${SESSION}/${extra.sessionId}`)).status).toBe(200);
+      expect((await w.siteGet(`${SESSION}/${ids[ids.length - 1]!}`)).status).toBe(200);
+      // Todas vencen: la siguiente sesion limpia las vencidas.
+      w.h.clock.advance(PREVIEW_SESSION_TTL_SECONDS * 1000 + 60_000);
+      await w.signInRoot(); // el access token (900 s) tambien vencio con el reloj falso
+      const fresh = await newSession();
+      const alive = await w.q<{ sessionHash: string }>(
+        `SELECT "sessionHash" FROM "SitePreviewSession" WHERE "tenantId" = $1 AND "sessionHash" = ANY($2::text[])`,
+        [a, [...ids, extra.sessionId].map(sha)],
+      );
+      expect(alive).toEqual([]);
+      expect((await w.siteGet(`${SESSION}/${fresh.sessionId}`)).status).toBe(200);
+      expect(
+        (await w.q(`SELECT 1 FROM "SitePreviewSession" WHERE "tenantId" = $1`, [b])).length,
+      ).toBe(seededB);
     });
 
     it("un token vencido (mas alla de los 30 s de tolerancia) no se canjea; dentro de la tolerancia si", async () => {

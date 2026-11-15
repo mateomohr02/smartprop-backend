@@ -3,7 +3,7 @@ import type { Client } from "pg";
 import { pino } from "pino";
 import type { Sequelize } from "sequelize";
 import type request from "supertest";
-import { createApp, type SecurityDeps } from "../src/app.js";
+import { createApp, type AppDeps, type SecurityDeps } from "../src/app.js";
 import { initModels } from "../src/db/models/index.js";
 import { resolveAuthConfig, type AuthConfig } from "../src/modules/auth/auth.config.js";
 import { COOKIE_NAMES } from "../src/modules/auth/cookies.js";
@@ -81,6 +81,7 @@ export interface AuthHarness {
     env?: { TRUST_PROXY_HOPS?: number },
     moreRoutes?: (registry: RouteRegistry) => void,
     securityExtra?: Partial<SecurityDeps>,
+    appExtra?: Pick<AppDeps, "errorLog">,
   ): {
     app: ReturnType<typeof createApp>;
     registry: RouteRegistry;
@@ -184,6 +185,7 @@ export async function startAuthHarness(
     envExtra: { TRUST_PROXY_HOPS?: number } = {},
     moreRoutes?: (registry: RouteRegistry) => void,
     securityExtra: Partial<SecurityDeps> = {},
+    appExtra: Pick<AppDeps, "errorLog"> = {},
   ) => {
     const registry = createRouteRegistry();
     const app = createApp({
@@ -192,6 +194,7 @@ export async function startAuthHarness(
       clock,
       registry,
       rateLimiter: limiter,
+      ...appExtra,
       security: {
         sequelize,
         jwt,

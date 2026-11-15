@@ -157,7 +157,13 @@ export function tenantMarkers(world: IsolationWorld, key: TenantKey): string[] {
   // unico por tenant + idioma, no global): no identifican a ninguno y serian falsos positivos en las
   // respuestas propias. Se excluyen SOLO estas claves, por nombre: un valor repetido por error en otra clave
   // (un id, un email) sigue detectandose como fuga.
-  const sharedByDesign: ReadonlySet<string> = new Set(["translationSlug"]);
+  // Idem el plan y la clave de feature sembrados (M8-02): son del CATALOGO publico de planes (`GET /billing/plans` los lista
+  // para todos), no un dato del tenant; los ids de la suscripcion y del proveedor SI lo son y se siguen buscando.
+  const sharedByDesign: ReadonlySet<string> = new Set([
+    "translationSlug",
+    "planSlug",
+    "tenantFeatureKey",
+  ]);
   const values = [
     ...Object.entries(tenant)
       .filter(([name]) => !sharedByDesign.has(name))

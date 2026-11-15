@@ -54,6 +54,23 @@ describe("describeAdminAlert", () => {
     expect(() => describeAdminAlert(EMAIL_FAILED, null)).toThrow(/tenantId no nulo/);
   });
 
+  it("reconoce el aviso de exportacion de datos (D25: solicitud y descarga) de un job de tenant, solo con el id del pedido", () => {
+    for (const event of ["export.requested", "export.downloaded"]) {
+      expect(describeAdminAlert({ exportId: ID, event }, TENANT)).toEqual({
+        alert: event,
+        ids: { exportId: ID },
+      });
+      expect(() => describeAdminAlert({ exportId: ID, event }, null)).toThrow(/tenantId no nulo/);
+    }
+    // Un campo de mas (por ejemplo un dato del tenant) o un evento desconocido se rechaza.
+    expect(() =>
+      describeAdminAlert({ exportId: ID, event: "export.requested", note: "x" }, TENANT),
+    ).toThrow(AdminAlertPayloadError);
+    expect(() => describeAdminAlert({ exportId: ID, event: "export.deleted" }, TENANT)).toThrow(
+      AdminAlertPayloadError,
+    );
+  });
+
   it("cruza el payload con el tenant del job: el aviso de barrio sin tenant y el de 2FA con tenant fallan", () => {
     expect(() => describeAdminAlert(NEIGHBORHOOD, null)).toThrow(/tenantId no nulo/);
     expect(() => describeAdminAlert(LOCKED, TENANT)).toThrow(/tenantId nulo/);

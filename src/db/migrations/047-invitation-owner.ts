@@ -15,7 +15,7 @@ import { type Migration, sqlList } from "../sql.js";
 const WITH_OWNER = ["owner", ...ASSIGNABLE_ROLES] as const;
 
 export const migration: Migration = {
-  name: "035-invitation-owner",
+  name: "047-invitation-owner",
   async up(run) {
     await run(`
       ALTER TABLE "Invitation" DROP CONSTRAINT "Invitation_role_check";

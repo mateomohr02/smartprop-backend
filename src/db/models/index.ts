@@ -6,6 +6,7 @@ import { CommercialInquiryModel } from "./commercial-inquiry.model.js";
 import { ConsentModel } from "./consent.model.js";
 import { ContactModel } from "./contact.model.js";
 import { CountryModel } from "./country.model.js";
+import { DataExportModel } from "./data-export.model.js";
 import { DailySaltModel } from "./daily-salt.model.js";
 import { DeploymentModel } from "./deployment.model.js";
 import { DepartmentModel } from "./department.model.js";
@@ -27,6 +28,8 @@ import { OnboardingChecklistItemModel } from "./onboarding-checklist-item.model.
 import { OnboardingRunModel } from "./onboarding-run.model.js";
 import { OutboxJobModel } from "./outbox-job.model.js";
 import { PasswordResetTokenModel } from "./password-reset-token.model.js";
+import { PaymentModel } from "./payment.model.js";
+import { PlanModel } from "./plan.model.js";
 import { PostListingModel } from "./post-listing.model.js";
 import { PostModel } from "./post.model.js";
 import { PostTranslationModel } from "./post-translation.model.js";
@@ -40,6 +43,9 @@ import { RefreshTokenModel } from "./refresh-token.model.js";
 import { RoomTypeModel } from "./room-type.model.js";
 import { SearchEventModel } from "./search-event.model.js";
 import { SearchSummaryModel } from "./search-summary.model.js";
+import { SubscriptionModel } from "./subscription.model.js";
+import { TenantFeatureModel } from "./tenant-feature.model.js";
+import { SitePreviewSessionModel } from "./site-preview-session.model.js";
 import { SitePreviewUseModel } from "./site-preview-use.model.js";
 import { TenantModel } from "./tenant.model.js";
 import { TenantSiteModel } from "./tenant-site.model.js";
@@ -55,6 +61,7 @@ export {
   ContactModel,
   CountryModel,
   DailySaltModel,
+  DataExportModel,
   DeploymentModel,
   DepartmentModel,
   ErrorLogModel,
@@ -75,6 +82,8 @@ export {
   OnboardingRunModel,
   OutboxJobModel,
   PasswordResetTokenModel,
+  PaymentModel,
+  PlanModel,
   PostListingModel,
   PostModel,
   PostTranslationModel,
@@ -88,6 +97,9 @@ export {
   RoomTypeModel,
   SearchEventModel,
   SearchSummaryModel,
+  SubscriptionModel,
+  TenantFeatureModel,
+  SitePreviewSessionModel,
   SitePreviewUseModel,
   TenantModel,
   TenantSiteModel,
@@ -121,6 +133,7 @@ export function initModels(sequelize: Sequelize) {
     // Backoffice y editor del sitio (M9-02): versiones, vista previa, onboarding, checklist y despliegues.
     TenantSiteVersionModel,
     SitePreviewUseModel,
+    SitePreviewSessionModel,
     OnboardingRunModel,
     OnboardingChecklistItemModel,
     DeploymentModel,
@@ -138,6 +151,13 @@ export function initModels(sequelize: Sequelize) {
     MetricSummaryModel,
     SearchSummaryModel,
     MetricSummaryDayModel,
+    // Planes, suscripcion, features y pagos (M8-02): de tenant con guard y RLS; `Plan` es catalogo global sin RLS.
+    PlanModel,
+    SubscriptionModel,
+    TenantFeatureModel,
+    PaymentModel,
+    // Exportacion a pedido (M8-04): de tenant con guard y RLS; el superadmin la crea y la lee.
+    DataExportModel,
     // Blog (M7-02): notas, traducciones y menciones; modelos de tenant con guard y RLS.
     PostModel,
     PostTranslationModel,

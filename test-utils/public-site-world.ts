@@ -114,7 +114,14 @@ export interface PublicSiteWorld {
 }
 
 export async function startPublicSiteWorld(
-  options: { rateLimit?: Partial<PublicSiteConfig> } = {},
+  options: {
+    rateLimit?: Partial<PublicSiteConfig>;
+    /**
+     * M8-02: NO inyecta la fuente falsa de features; el sitio lee `Subscription.featuresSnapshot` + `TenantFeature` de la
+     * base, como en produccion. Por defecto (`false`) se mantiene la fuente falsa (`setFeatures`).
+     */
+    realFeatures?: boolean;
+  } = {},
 ): Promise<PublicSiteWorld> {
   const h = await startAuthHarness();
   const { migrator, cipher, clock } = h;
@@ -128,7 +135,7 @@ export async function startPublicSiteWorld(
   const { app } = h.build({}, undefined, {
     publicSite: {
       locationKey,
-      features: featureSource,
+      ...(options.realFeatures ? {} : { features: featureSource }),
       ...(options.rateLimit ? { config: options.rateLimit } : {}),
     },
   });

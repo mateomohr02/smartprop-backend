@@ -26,7 +26,7 @@ import { type Migration, sqlList } from "../sql.js";
 const WAVES = "(0, 1)";
 
 export const migration: Migration = {
-  name: "032-onboarding-deployment",
+  name: "044-onboarding-deployment",
   async up(run) {
     await run(`
       CREATE TABLE "OnboardingRun" (
@@ -44,6 +44,8 @@ export const migration: Migration = {
         CONSTRAINT "OnboardingRun_smoke_check" CHECK ("smoke" IS NULL OR jsonb_typeof("smoke") = 'object'),
         CONSTRAINT "OnboardingRun_runs_check" CHECK ("runs" >= 1)
       );
+      -- Indice compuesto que empieza por tenantId (regla de las tablas de tenant; el UNIQUE solo no cuenta).
+      CREATE INDEX "OnboardingRun_tenantId_updatedAt_idx" ON "OnboardingRun" ("tenantId", "updatedAt");
       GRANT SELECT, UPDATE ON "OnboardingRun" TO app;
 
       CREATE TABLE "OnboardingChecklistItem" (
