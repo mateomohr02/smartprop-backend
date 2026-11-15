@@ -16,7 +16,7 @@ Editor del `TenantSite` del backoffice (B2, L07; M9-02): borrador, publicación 
 
 ## Sesión de vista previa
 
-El borrador no vive en la memoria de una instancia del sitio (en Vercel hay varias): lo guarda la API (`SitePreviewSession`, migración 036).
+El borrador no vive en la memoria de una instancia del sitio (en Vercel hay varias): lo guarda la API (`SitePreviewSession`, migración 048).
 
 - **Id** de 256 bits de CSPRNG (43 caracteres base64url). En la base solo está su **SHA-256** (`sessionHash`); el id nunca se guarda ni se loguea ni va al `AuditLog`.
 - **Vida** 900 s desde el canje, sin renovación. Consultar no consume el `jti` ni extiende la sesión. En el instante exacto del vencimiento ya no existe.

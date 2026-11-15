@@ -237,6 +237,7 @@ describe("outbox · alertas globales (tenantId nulo) bajo contexto system (Postg
       expect(await policies()).toEqual([
         "OutboxJob.system_null_select",
         "OutboxJob.system_null_update",
+        "Subscription.system_provider_lookup",
         "Tenant.system_read",
         "Tenant.system_update",
       ]);
@@ -259,6 +260,8 @@ describe("outbox · alertas globales (tenantId nulo) bajo contexto system (Postg
       expect(await policies()).toEqual([
         "OutboxJob.system_null_select",
         "OutboxJob.system_null_update",
+        // M8-02 (D24): la lectura puntual de Subscription por id del proveedor es posterior a la 010 y vuelve con el `up`.
+        "Subscription.system_provider_lookup",
         "Tenant.system_read",
         "Tenant.system_update",
       ]);

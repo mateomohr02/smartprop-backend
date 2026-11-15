@@ -112,6 +112,39 @@ describe("createApp en produccion", () => {
     ).toThrow(/solo de pruebas/);
   });
 
+  it("rechaza las fuentes de features inyectadas (compuerta y sitio): una permisiva regalaria funcionalidades de pago", () => {
+    const base = () => ({
+      sequelize: createSequelize("postgresql://u:p@127.0.0.1:1/x"),
+      jwt: createJwtService({ secrets: [secret], issuer: "iss", ttlSeconds: 900, clock }),
+      challenge: createChallengeService({ secrets: [secret], ttlSeconds: 300, clock }),
+      cipher: createAesGcmCipher([randomBytes(32).toString("base64")]),
+      rateLimitSalt: "sal-de-prueba-0123456789",
+    });
+    const allow = { isEnabled: () => Promise.resolve(true) };
+    for (const extra of [
+      { featureGate: allow },
+      {
+        publicSite: {
+          locationKey: "k".repeat(32),
+          features: { enabledFeatures: () => Promise.resolve([]) },
+        },
+      },
+    ]) {
+      expect(() =>
+        createApp({ env: prod, logger, rateLimiter: limiter, security: { ...base(), ...extra } }),
+      ).toThrow(/featureGate y publicSite.features/);
+      // Fuera de produccion siguen disponibles (arneses de prueba).
+      expect(() =>
+        createApp({
+          env: { NODE_ENV: "test", CORS_ORIGINS: [] },
+          logger,
+          rateLimiter: limiter,
+          security: { ...base(), ...extra },
+        }),
+      ).not.toThrow();
+    }
+  });
+
   it("arranca sin los ganchos de prueba", () => {
     const registry = createRouteRegistry();
     expect(() => createApp({ env: prod, logger, registry })).not.toThrow();

@@ -15,7 +15,7 @@ export type SiteRevalidationEvent = (typeof SITE_REVALIDATION_EVENTS)[number];
 /**
  * L07 · encola, EN LA TRANSACCION DEL SUPERADMIN que publica, el `revalidate` del sitio de UN tenant. El `enqueue` comun
  * del outbox solo acepta `admin_alert` sin tenant fuera de un contexto de tenant; el backoffice necesita el job de
- * `revalidate` del tenant que edita: lo permite la politica `superadmin_revalidate_insert` (migracion 031) y el guard
+ * `revalidate` del tenant que edita: lo permite la politica `superadmin_revalidate_insert` (migracion 043) y el guard
  * (`superadminInsertTypes`). El payload lleva SOLO la etiqueta del evento (sin ids ni datos: el tenant es la columna
  * `tenantId` del job, que es lo que usa el worker para abrir su transaccion).
  *

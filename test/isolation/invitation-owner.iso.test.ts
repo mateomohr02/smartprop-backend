@@ -3,7 +3,7 @@ import { countRows, expectSqlState, inContext } from "../../test-utils/db-contex
 import { startIsolationWorld } from "../../test-utils/isolation-world.js";
 
 /**
- * M9-02/M9-03 · Invitacion del titular. La migracion 035 admite `owner` en `Invitation.role` (lo invita el script `onboard`)
+ * M9-02/M9-03 · Invitacion del titular. La migracion 047 admite `owner` en `Invitation.role` (lo invita el script `onboard`)
  * y agrega una politica RESTRICTIVA de INSERT (`role <> 'owner'`) que vale para el rol `app` en TODOS los contextos: la API
  * (usuario del panel, superadmin, system) no puede crear una invitacion de titular ni por un bug. El script usa `migrator`
  * (no pasa por RLS) y sigue pudiendo (lo prueba `scripts/onboard` contra estas mismas migraciones).

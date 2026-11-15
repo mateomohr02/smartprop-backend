@@ -15,7 +15,7 @@ import type { Migration } from "../sql.js";
  *   `source = 'plan'`.
  */
 export const migration: Migration = {
-  name: "033-admin-features-policies",
+  name: "045-admin-features-policies",
   async up(run) {
     await run(`
       DO $do$
@@ -27,7 +27,7 @@ export const migration: Migration = {
         FROM unnest(ARRAY['Plan', 'Subscription', 'TenantFeature']) AS name
         WHERE to_regclass(format('public.%I', name)) IS NULL;
         IF missing IS NOT NULL THEN
-          RAISE EXCEPTION '033-admin-features-policies: faltan las tablas de planes de M8 (%): aplique las migraciones 026-029 antes', missing;
+          RAISE EXCEPTION '045-admin-features-policies: faltan las tablas de planes de M8 (%): aplique las migraciones 026-029 antes', missing;
         END IF;
 
         FOREACH t IN ARRAY ARRAY['Subscription', 'TenantFeature'] LOOP

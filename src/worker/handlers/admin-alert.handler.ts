@@ -31,6 +31,7 @@ import {
  * - revalidacion agotada (M3-05):  `{ propertyId, event: "revalidation.failed" }`, job del tenant del inmueble; para una
  *   nota del blog (M7-02): `{ postId, event: "revalidation.failed" }`.
  * - email agotado (M5-03):         `{ leadId, template, event: "email.delivery_failed" }`, job del tenant del lead.
+ * - exportacion de datos (D25):   `{ exportId, event: "export.requested" | "export.downloaded" }`, job del tenant exportado.
  * - 2FA bloqueado (M1-10, D21.1):  `{ template: "superadmin_2fa_locked", userId, kind }`, job global (`tenantId` NULO).
  * Cualquier otra forma, una clave que sugiera datos personales o un tenant que no corresponde se rechaza: el job falla
  * en vez de descartarse en silencio.
@@ -57,6 +58,15 @@ const EmailDeliveryFailedAlert = z.strictObject({
   leadId: z.uuid(),
   template: z.enum(["lead_new", "lead_visitor_confirmation"]),
   event: z.literal("email.delivery_failed"),
+});
+
+/**
+ * D25 (M8-04): el superadmin solicito o descargo la exportacion de datos de un tenant. Job del tenant exportado; solo el id del
+ * pedido y la etiqueta del evento (el slug del tenant lo agrega el handler).
+ */
+const DataExportAlert = z.strictObject({
+  exportId: z.uuid(),
+  event: z.enum(["export.requested", "export.downloaded"]),
 });
 
 const SuperadminTwoFactorLockedAlert = z.strictObject({
@@ -135,6 +145,15 @@ export function describeAdminAlert(
       alert: "email.delivery_failed",
       ids: { leadId: emailFailed.data.leadId, template: emailFailed.data.template },
     };
+  }
+  const dataExport = DataExportAlert.safeParse(payload);
+  if (dataExport.success) {
+    if (tenantId === null) {
+      throw new AdminAlertPayloadError(
+        "export.requested y export.downloaded exigen un job de tenant (tenantId no nulo)",
+      );
+    }
+    return { alert: dataExport.data.event, ids: { exportId: dataExport.data.exportId } };
   }
   const locked = SuperadminTwoFactorLockedAlert.safeParse(payload);
   if (locked.success) {

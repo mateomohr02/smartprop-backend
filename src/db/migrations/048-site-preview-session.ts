@@ -18,7 +18,7 @@ import type { Migration } from "../sql.js";
  * fuera del tenant lee sesiones. El job de limpieza trabaja una transaccion por tenant.
  */
 export const migration: Migration = {
-  name: "036-site-preview-session",
+  name: "048-site-preview-session",
   async up(run) {
     await run(`
       CREATE TABLE "SitePreviewSession" (

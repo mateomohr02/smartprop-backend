@@ -26,7 +26,7 @@ import { type Migration, sqlList } from "../sql.js";
 const WAVES = "(0, 1)";
 
 export const migration: Migration = {
-  name: "032-onboarding-deployment",
+  name: "044-onboarding-deployment",
   async up(run) {
     await run(`
       CREATE TABLE "OnboardingRun" (

@@ -25,6 +25,9 @@ const cloudProd = {
   CLOUDINARY_CLOUD_NAME: "nube-de-prueba",
   CLOUDINARY_API_KEY: "1".repeat(15),
   CLOUDINARY_API_SECRET: ["cs", "k".repeat(24)].join("-"),
+  // Mercado Pago (M8-03): token y secreto del webhook de prueba, armados en runtime.
+  MP_ACCESS_TOKEN: ["TEST", "m".repeat(24)].join("-"),
+  MP_WEBHOOK_SECRET: ["wh", "w".repeat(24)].join("-"),
 };
 
 describe("loadEnv", () => {
@@ -177,7 +180,7 @@ describe("loadEnv", () => {
     describe("almacen falso (M3-04b): solo NODE_ENV=test o MEDIA_STORAGE=fake, con base de loopback", () => {
       const remoteDb = "postgresql://u:p@db.ejemplo.com:5432/x";
       // Cloudinary y Turnstile se prueban por separado: aca Turnstile siempre esta resuelto con el falso explicito.
-      const sec = { ...valid, ...secretsOnly, TURNSTILE_VERIFIER: "fake" };
+      const sec = { ...valid, ...secretsOnly, TURNSTILE_VERIFIER: "fake", MERCADOPAGO: "fake" };
 
       it("NODE_ENV=test con base local arranca con el falso (cloudinary undefined)", () => {
         expect(
@@ -217,7 +220,7 @@ describe("loadEnv", () => {
 
     describe("Turnstile (M5-02): clave real, o verificador falso solo con NODE_ENV=test o TURNSTILE_VERIFIER=fake y base local", () => {
       const remoteDb = "postgresql://u:p@db.ejemplo.com:5432/x";
-      const base = { ...valid, ...secretsOnly, MEDIA_STORAGE: "fake" };
+      const base = { ...valid, ...secretsOnly, MEDIA_STORAGE: "fake", MERCADOPAGO: "fake" };
       const key = ["ts", "q".repeat(24)].join("-");
       // La cuenta de Cloudinary sola (sin la clave de Turnstile que `cloud` agrega para los casos de produccion).
       const cloudOnly = {
@@ -260,7 +263,12 @@ describe("loadEnv", () => {
       });
 
       it("en produccion el falso nunca se admite (arrancar sin la clave real, o con TURNSTILE_VERIFIER, falla)", () => {
-        const real = { ...prod, ...cloudOnly };
+        const real = {
+          ...prod,
+          ...cloudOnly,
+          MP_ACCESS_TOKEN: cloud.MP_ACCESS_TOKEN,
+          MP_WEBHOOK_SECRET: cloud.MP_WEBHOOK_SECRET,
+        };
         expect(() => requireSecurityEnv(loadEnv(real))).toThrow(
           /TURNSTILE_SECRET_KEY.*obligatoria/,
         );
@@ -431,7 +439,13 @@ describe("loadEnv", () => {
     expect(requireSecurityEnv(ok).smartpropServerSecrets).toEqual([serverSecret, "pp".repeat(20)]);
     // Fuera de produccion es opcional: sin ella los headers firmados se ignoran.
     const dev = requireSecurityEnv(
-      loadEnv({ ...valid, ...secretsOnly, MEDIA_STORAGE: "fake", TURNSTILE_VERIFIER: "fake" }),
+      loadEnv({
+        ...valid,
+        ...secretsOnly,
+        MEDIA_STORAGE: "fake",
+        TURNSTILE_VERIFIER: "fake",
+        MERCADOPAGO: "fake",
+      }),
     );
     expect(dev.smartpropServerSecrets).toEqual([]);
   });
@@ -509,7 +523,13 @@ describe("loadEnv", () => {
     });
     expect(requireSecurityEnv(ok).publicLocationSecret).toBe(locationSecret);
     const dev = requireSecurityEnv(
-      loadEnv({ ...valid, ...secretsOnly, MEDIA_STORAGE: "fake", TURNSTILE_VERIFIER: "fake" }),
+      loadEnv({
+        ...valid,
+        ...secretsOnly,
+        MEDIA_STORAGE: "fake",
+        TURNSTILE_VERIFIER: "fake",
+        MERCADOPAGO: "fake",
+      }),
     );
     expect(Buffer.byteLength(dev.publicLocationSecret)).toBeGreaterThanOrEqual(32);
   });
@@ -705,6 +725,7 @@ describe("loadEnv", () => {
       SITE_PREVIEW_SECRET: previewSecret,
       MEDIA_STORAGE: "fake",
       TURNSTILE_VERIFIER: "fake",
+      MERCADOPAGO: "fake",
     });
     expect(requireSecurityEnv(env)).toMatchObject({
       jwtAccessSecrets: ["a".repeat(32), "b".repeat(32)],
@@ -919,5 +940,117 @@ describe("loadBootstrapEnv", () => {
         }),
       ).sitePreviewSecret,
     ).toBe(previewSecret);
+  });
+});
+
+describe("loadEnv · Mercado Pago (M8-03): credenciales reales o cliente falso solo con NODE_ENV=test o MERCADOPAGO=fake y base local", () => {
+  const remoteDb = "postgresql://u:p@db.ejemplo.com:5432/x";
+  const base = { ...valid, ...secretsOnly, MEDIA_STORAGE: "fake", TURNSTILE_VERIFIER: "fake" };
+  const token = cloudProd.MP_ACCESS_TOKEN;
+  const secret = cloudProd.MP_WEBHOOK_SECRET;
+  // Cloudinary y Turnstile reales (con base remota no hay falsos), sin Mercado Pago.
+  const { MP_ACCESS_TOKEN: _t, MP_WEBHOOK_SECRET: _w, ...cloudWithoutMp } = cloudProd;
+  const prod = {
+    ...valid,
+    ...secretsOnly,
+    ...cloudProd,
+    NODE_ENV: "production",
+    TRUST_PROXY_HOPS: "1",
+    SMARTPROP_SERVER_SECRET: serverSecret,
+    PUBLIC_LOCATION_SECRET: locationSecret,
+    RATE_LIMIT_HASH_SALT: "s".repeat(16),
+  };
+
+  it("con credenciales las entrega: token, secretos del webhook (vigente primero) y URL de retorno", () => {
+    const mp = requireSecurityEnv(
+      loadEnv({
+        ...base,
+        MP_ACCESS_TOKEN: token,
+        MP_WEBHOOK_SECRET: secret,
+        MP_WEBHOOK_SECRET_PREVIOUS: ["wh", "p".repeat(24)].join("-"),
+        MP_API_BASE_URL: "http://127.0.0.1:9/mp",
+        BILLING_BACK_URL: "https://smartbusiness.ar/smartprop/panel/billing",
+      }),
+    ).mercadoPago;
+    expect(mp).toEqual({
+      credentials: { accessToken: token, apiBaseUrl: "http://127.0.0.1:9/mp" },
+      webhookSecrets: [secret, ["wh", "p".repeat(24)].join("-")],
+      backUrl: "https://smartbusiness.ar/smartprop/panel/billing",
+    });
+  });
+
+  it("MERCADOPAGO=fake explicito usa el cliente falso aunque haya token, y conserva el secreto del webhook", () => {
+    const mp = requireSecurityEnv(
+      loadEnv({ ...base, MP_ACCESS_TOKEN: token, MP_WEBHOOK_SECRET: secret, MERCADOPAGO: "fake" }),
+    ).mercadoPago;
+    expect(mp.credentials).toBeUndefined();
+    expect(mp.webhookSecrets).toEqual([secret]);
+  });
+
+  it("NODE_ENV=test con base local arranca con el falso; sin secreto del webhook no hay ninguno (el webhook rechaza todo)", () => {
+    const mp = requireSecurityEnv(loadEnv({ ...base, NODE_ENV: "test" })).mercadoPago;
+    expect(mp).toEqual({ credentials: undefined, webhookSecrets: [], backUrl: undefined });
+  });
+
+  it("desarrollo sin credenciales y sin MERCADOPAGO=fake NO arranca (nombra la variable, no valores)", () => {
+    expect(() => requireSecurityEnv(loadEnv(base))).toThrow(/MP_ACCESS_TOKEN.*obligatoria/);
+  });
+
+  it("con una base que no es de loopback no hay cliente falso ni con NODE_ENV=test ni con MERCADOPAGO=fake", () => {
+    for (const extra of [{ NODE_ENV: "test" }, { MERCADOPAGO: "fake" }]) {
+      expect(() =>
+        requireSecurityEnv(
+          loadEnv({
+            ...valid,
+            ...secretsOnly,
+            ...cloudWithoutMp,
+            DATABASE_URL: remoteDb,
+            ...extra,
+          }),
+        ),
+      ).toThrow(/MP_ACCESS_TOKEN.*obligatoria/);
+    }
+  });
+
+  it("en produccion exige el token y el secreto del webhook, y el falso nunca se admite", () => {
+    expect(requireSecurityEnv(loadEnv(prod)).mercadoPago.webhookSecrets).toEqual([secret]);
+    const { MP_ACCESS_TOKEN: _token, ...withoutToken } = prod;
+    expect(() => requireSecurityEnv(loadEnv(withoutToken))).toThrow(/MP_ACCESS_TOKEN.*obligatoria/);
+    const { MP_WEBHOOK_SECRET: _secret, ...withoutSecret } = prod;
+    expect(() => requireSecurityEnv(loadEnv(withoutSecret))).toThrow(
+      /MP_WEBHOOK_SECRET.*obligatoria/,
+    );
+    expect(() => loadEnv({ ...prod, MERCADOPAGO: "fake" })).toThrow(/MERCADOPAGO.*produccion/);
+  });
+
+  it("en produccion el token solo apunta a https://api.mercadopago.com y la URL de retorno es https", () => {
+    for (const url of [
+      "http://api.mercadopago.com",
+      "https://evil.example.com",
+      "https://api.mercadopago.com:8443",
+      "https://api.mercadopago.com.evil.example.com",
+    ]) {
+      expect(() => loadEnv({ ...prod, MP_API_BASE_URL: url }), url).toThrow(/MP_API_BASE_URL/);
+    }
+    expect(() =>
+      loadEnv({ ...prod, MP_API_BASE_URL: "https://api.mercadopago.com" }),
+    ).not.toThrow();
+    expect(() => loadEnv({ ...prod, BILLING_BACK_URL: "http://smartbusiness.ar/x" })).toThrow(
+      /BILLING_BACK_URL.*https/,
+    );
+  });
+
+  it("el token y los secretos deben ser distintos de los demas secretos (sin imprimir los valores) y el secreto no es corto", () => {
+    const attempt = () => loadEnv({ ...base, MP_ACCESS_TOKEN: secretsOnly.JWT_ACCESS_SECRET });
+    expect(attempt).toThrow(/distintos entre si/);
+    try {
+      attempt();
+    } catch (error) {
+      expect((error as Error).message).not.toContain(secretsOnly.JWT_ACCESS_SECRET);
+    }
+    expect(() => loadEnv({ ...base, MP_WEBHOOK_SECRET: "corto" })).toThrow(/MP_WEBHOOK_SECRET/);
+    expect(() => loadEnv({ ...base, MP_WEBHOOK_SECRET: secret, MP_ACCESS_TOKEN: secret })).toThrow(
+      /distintos entre si/,
+    );
   });
 });

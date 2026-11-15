@@ -11,7 +11,7 @@ import { requireContext } from "../../shared/tenancy/index.js";
  * Lo que el backoffice necesita de planes y features (M9-02): resumen de la suscripcion, snapshot de features y
  * add-ons (`TenantFeature`). Las tablas `Plan`, `Subscription` y `TenantFeature` son de M8 (migracion 026): este
  * puerto aisla al backoffice de ellas. Todo corre en la transaccion del contexto `superadmin` (politicas
- * `superadmin_read` de M8; la escritura de `TenantFeature` es de la migracion 033).
+ * `superadmin_read` de M8; la escritura de `TenantFeature` es de la migracion 045).
  */
 export interface SubscriptionInfo {
   summary: AdminSubscriptionSummaryDto;
@@ -44,7 +44,7 @@ export interface AdminBillingSource {
 
 /**
  * Adaptador SQL sobre `Plan`, `Subscription` y `TenantFeature` (migracion 026 de M8, que siempre corre antes que las de M9:
- * orden numerico). La migracion 033 falla si falta alguna. Politicas: `Plan` es global (solo SELECT para `app`);
+ * orden numerico). La migracion 045 falla si falta alguna. Politicas: `Plan` es global (solo SELECT para `app`);
  * `Subscription` y `TenantFeature` tienen `superadmin_read` (026) y la escritura de `TenantFeature` es de la 033.
  */
 export function createSqlAdminBillingSource(sequelize: Sequelize): AdminBillingSource {

@@ -5,7 +5,7 @@ import { startAuthHarness, type AuthHarness } from "../../test-utils/auth-harnes
 
 /**
  * Adaptador SQL del backoffice contra las tablas REALES de M8 (`Plan`, `Subscription`, `TenantFeature`; migracion 026) con
- * el rol `app` y `app.role = 'superadmin'` (M9-02, migracion 033). Prueba la lectura (resumen, plan, add-ons), la escritura
+ * el rol `app` y `app.role = 'superadmin'` (M9-02, migracion 045). Prueba la lectura (resumen, plan, add-ons), la escritura
  * de add-ons con RLS, que NUNCA se pisan ni se borran las filas `source = 'plan'` y que un contexto de tenant no escribe.
  */
 describe("adaptador SQL de planes y features (tablas reales de M8)", () => {

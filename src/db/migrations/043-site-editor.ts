@@ -27,7 +27,7 @@ const STORED_VERSION_STATUSES = SITE_VERSION_STATUSES;
  * RLS `ENABLE` + `FORCE` y politica `tenant_isolation*` en esta migracion. Ninguna funcion `SECURITY DEFINER`.
  */
 export const migration: Migration = {
-  name: "031-site-editor",
+  name: "043-site-editor",
   async up(run) {
     await run(`
       ALTER TABLE "TenantSite"
