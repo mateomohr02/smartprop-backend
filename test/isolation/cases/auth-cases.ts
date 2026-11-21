@@ -624,7 +624,200 @@ const transferOwnership: CustomCase = {
   },
 };
 
+// --- D28 · inicio de sesion con Google ---------------------------------------------------------------------------------
+
+const GOOGLE_FAILURE = "https://panel.example.test/smartprop/ingresar?error=google";
+
+/** Inicio + callback con una identidad de Google (proveedor falso). Devuelve la respuesta del callback. */
+async function googleCallback(
+  world: IsolationWorld,
+  identity: { email: string; sub: string; emailVerified?: boolean },
+): Promise<request.Response> {
+  const started = await request(world.app).get("/api/v1/auth/google/start");
+  const cookie = /sp_google=([^;]*)/.exec(String(started.headers["set-cookie"]))?.[1] ?? "";
+  const state = world.google.provider.lastRequest?.state ?? "";
+  const code = randomBytes(12).toString("base64url");
+  world.google.provider.registerCode(code, { emailVerified: true, ...identity });
+  return request(world.app)
+    .get(`/api/v1/auth/google/callback?code=${code}&state=${state}`)
+    .set("Cookie", `sp_google=${cookie}`);
+}
+
+const googleTicketOf = (res: request.Response): string | null => {
+  const location = String(res.headers.location ?? "");
+  const prefix = "https://panel.example.test/smartprop/sesion/google?ticket=";
+  return location.startsWith(prefix) ? decodeURIComponent(location.slice(prefix.length)) : null;
+};
+
+const googleProviders: CustomCase = {
+  kind: "custom",
+  covers: ["SEC-01", "D28"],
+  async run(world) {
+    const out: string[] = [];
+    await world.reset();
+    const beforeB = await bState(world);
+    const res = await request(world.app).get("/api/v1/auth/providers");
+    const data = (res.body as { data?: unknown }).data;
+    if (res.status !== 200 || JSON.stringify(data) !== JSON.stringify({ google: true })) {
+      out.push("providers: debia responder solo { google: true }");
+    }
+    leaks("providers", res.text, world, out);
+    const changed = diffSnapshots(beforeB, await bState(world));
+    if (changed.length > 0) out.push(`providers: el tenant B CAMBIO: ${changed.join(", ")}`);
+    return out;
+  },
+};
+
+const googleStart: CustomCase = {
+  kind: "custom",
+  covers: ["SEC-01", "D28"],
+  async run(world) {
+    const out: string[] = [];
+    await world.reset();
+    const beforeB = await bState(world);
+    // El inicio no recibe tenant ni usuario: ni la query ni los headers lo cambian.
+    const res = await request(world.app)
+      .get(`/api/v1/auth/google/start?tenantId=${world.seed.b.id}&email=${world.seed.b.ownerEmail}`)
+      .set("X-Tenant-Id", world.seed.b.id);
+    if (res.status !== 302) out.push(`inicio: respondio ${res.status}, se esperaba 302`);
+    leaks(
+      "inicio",
+      `${String(res.headers.location ?? "")}${res.text}${String(res.headers["set-cookie"])}`,
+      world,
+      out,
+    );
+    const changed = diffSnapshots(beforeB, await bState(world));
+    if (changed.length > 0) out.push(`inicio: el tenant B CAMBIO: ${changed.join(", ")}`);
+    return out;
+  },
+};
+
+const googleCallbackCase: CustomCase = {
+  kind: "custom",
+  covers: ["SEC-01", "SEC-14", "SEC-15", "D28"],
+  async run(world) {
+    const out: string[] = [];
+    await world.reset();
+    const beforeB = await bState(world);
+    const subOf = async (userId: string) =>
+      (
+        await world.migrator.query<{ googleSub: string | null }>(
+          `SELECT "googleSub" FROM "User" WHERE "id" = $1`,
+          [userId],
+        )
+      ).rows[0]?.googleSub ?? null;
+
+    // A entra con su cuenta: se vincula el sub de A y B no cambia.
+    const ok = await googleCallback(world, { email: world.seed.a.ownerEmail, sub: "iso-sub-a" });
+    if (!googleTicketOf(ok)) out.push("callback de A: no entrego ticket");
+    if ((await subOf(world.seed.a.ownerId)) !== "iso-sub-a") {
+      out.push("callback de A: no vinculo el sub de A");
+    }
+    leaks(
+      "callback de A",
+      `${String(ok.headers.location ?? "")}${String(ok.headers["set-cookie"])}`,
+      world,
+      out,
+    );
+    if (diffSnapshots(beforeB, await bState(world)).length > 0) {
+      out.push("callback de A: el tenant B CAMBIO");
+    }
+
+    // SEC-14: el sub de A no abre la cuenta de B (existente), tampoco una inexistente ni el superadmin: misma respuesta y nada cambia.
+    const attempts = [
+      await googleCallback(world, { email: world.seed.b.ownerEmail, sub: "iso-sub-a" }),
+      await googleCallback(world, { email: "nadie-existe@example.com", sub: "iso-sub-a" }),
+      await googleCallback(world, { email: world.seed.superadminEmail, sub: "iso-sub-a" }),
+      await googleCallback(world, { email: world.seed.a.ownerEmail, sub: "iso-otro-sub" }),
+    ];
+    for (const res of attempts) {
+      if (res.status !== 302 || res.headers.location !== GOOGLE_FAILURE) {
+        out.push(
+          `rechazo: respondio ${res.status} ${String(res.headers.location)}, se esperaba 302 al error generico`,
+        );
+      }
+      if (
+        JSON.stringify(res.headers["set-cookie"]) !==
+        JSON.stringify(attempts[0]?.headers["set-cookie"])
+      ) {
+        out.push("rechazo: las cookies de dos rechazos se distinguen");
+      }
+    }
+    if ((await subOf(world.seed.b.ownerId)) !== null)
+      out.push("B quedo con un sub vinculado por A");
+    if ((await subOf(world.seed.superadminId)) !== null) {
+      out.push("el superadmin quedo con un sub");
+    }
+    if ((await subOf(world.seed.a.ownerId)) !== "iso-sub-a") out.push("el sub de A cambio");
+    if (diffSnapshots(beforeB, await bState(world)).length > 0) {
+      out.push("rechazos del callback: el tenant B CAMBIO");
+    }
+    return out;
+  },
+};
+
+const googleExchange: CustomCase = {
+  kind: "custom",
+  covers: ["SEC-01", "SEC-14", "D28"],
+  async run(world) {
+    const out: string[] = [];
+    await world.reset();
+    const exchange = (ticket: string) =>
+      request(world.app).post("/api/v1/auth/google/exchange").send({ ticket });
+
+    const real = googleTicketOf(
+      await googleCallback(world, { email: world.seed.a.ownerEmail, sub: "iso-sub-x" }),
+    );
+    if (!real) return ["el callback de preparacion no entrego ticket"];
+    const beforeB = await bState(world);
+    const { tickets } = world.google;
+    const bad = await post(world, PATHS.login, {
+      email: world.seed.a.ownerEmail,
+      password: `incorrecta-${randomBytes(4).toString("hex")}`,
+    });
+    const forged: [string, string][] = [
+      [
+        "tenant cruzado",
+        tickets.issue({ userId: world.seed.a.ownerId, tenantId: world.seed.b.id }),
+      ],
+      [
+        "usuario de B con el tenant de A",
+        tickets.issue({ userId: world.seed.b.ownerId, tenantId: world.seed.a.id }),
+      ],
+      ["superadmin", tickets.issue({ userId: world.seed.superadminId, tenantId: world.seed.a.id })],
+      ["basura", "x".repeat(60)],
+    ];
+    for (const [label, ticket] of forged) {
+      const res = await exchange(ticket);
+      if (
+        res.status !== 401 ||
+        JSON.stringify(res.body) !== JSON.stringify(bad.body) ||
+        res.headers["set-cookie"] !== undefined
+      ) {
+        out.push(
+          `intercambio (${label}): debia ser el 401 generico sin cookies (respondio ${res.status})`,
+        );
+      }
+    }
+    const good = await exchange(real);
+    if (good.status !== 200) out.push(`intercambio valido: respondio ${good.status}`);
+    else if (tokenTenant(parseSetCookies(good).sp_access?.value ?? "") !== world.seed.a.id) {
+      out.push("intercambio de A: la sesion no es del tenant A");
+    }
+    leaks("intercambio de A", good.text, world, out);
+    if ((await exchange(real)).status !== 401) out.push("el ticket se pudo usar dos veces");
+    if (diffSnapshots(beforeB, await bState(world)).length > 0) {
+      out.push("intercambio: el tenant B CAMBIO");
+    }
+    return out;
+  },
+};
+
 export const AUTH_CASES: Record<string, CustomCase> = {
+  "GET /api/v1/auth/providers": googleProviders,
+  "GET /api/v1/auth/google/start": googleStart,
+  "GET /api/v1/auth/google/callback": googleCallbackCase,
+  "POST /api/v1/auth/google/exchange": googleExchange,
   "POST /api/v1/auth/login": login,
   "POST /api/v1/auth/login/2fa": twoFactor,
   "POST /api/v1/auth/refresh": refresh,

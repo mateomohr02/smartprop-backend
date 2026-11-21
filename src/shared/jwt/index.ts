@@ -7,6 +7,12 @@ export {
   type TokenAudience,
 } from "./jwt.js";
 export {
+  createTicketService,
+  type TicketService,
+  type TicketServiceOptions,
+  type VerifiedTicket,
+} from "./ticket.js";
+export {
   createChallengeService,
   type ChallengeService,
   type ChallengeServiceOptions,

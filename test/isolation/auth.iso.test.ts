@@ -41,6 +41,11 @@ describe("aislamiento de auth y user", () => {
   describe("registro de rutas", () => {
     // Si se agrega una ruta a auth o user, esta lista tiene que crecer: una ruta nueva sin caso falla.
     const EXPECTED = [
+      // D28: inicio de sesion con Google (su suite propia es `auth-google.iso.test.ts`).
+      "get /api/v1/auth/providers|auth",
+      "get /api/v1/auth/google/start|auth",
+      "get /api/v1/auth/google/callback|auth",
+      "post /api/v1/auth/google/exchange|auth",
       "post /api/v1/auth/invitations/accept|auth",
       "post /api/v1/auth/login|auth",
       "post /api/v1/auth/login/2fa|auth",

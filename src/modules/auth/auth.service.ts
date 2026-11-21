@@ -121,7 +121,24 @@ export interface AuthService {
   verifyTwoFactor(input: { challenge: string | undefined; code: string }): Promise<IssuedSession>;
   refresh(refreshToken: string | undefined): Promise<IssuedSession>;
   logout(refreshToken: string | undefined): Promise<void>;
+  /**
+   * D28 · abre la MISMA sesion que el login con contrasena para un usuario de inmobiliaria cuya identidad ya se probo por
+   * otra via (Google): refresh token, access token y `AuditLog` con el metodo. `null` si el usuario ya no existe, esta
+   * desactivado, es superadmin o su inmobiliaria no admite ingresar. Solo lo llama el modulo `google` tras validar el ticket.
+   */
+  openSessionForUser(input: {
+    userId: string;
+    tenantId: string;
+    method: "google";
+  }): Promise<IssuedSession | null>;
 }
+
+/** D28 · estados de inmobiliaria desde los que NO se entra con Google (el login con contrasena si entra para pagar). */
+const GOOGLE_BLOCKED_TENANT_STATUSES: ReadonlySet<string> = new Set(["blocked", "purged"]);
+
+/** D28 · la inmobiliaria admite iniciar sesion con Google. */
+export const tenantAllowsGoogleLogin = (tenant: TenantModel | null): tenant is TenantModel =>
+  tenant !== null && !GOOGLE_BLOCKED_TENANT_STATUSES.has(tenant.status);
 
 export function createAuthService(deps: AuthServiceDeps): AuthService {
   const { sequelize, jwt, challenge, cipher, clock, limiter, config } = deps;
@@ -281,6 +298,33 @@ export function createAuthService(deps: AuthServiceDeps): AuthService {
   }
 
   return {
+    // ---------------------------------------------------------------- sesion tras Google (D28)
+    async openSessionForUser({ userId, tenantId, method }) {
+      const result = await withTenantContext(
+        sequelize,
+        tenantId,
+        async (): Promise<ContextResult<IssuedSession | null>> => {
+          const user = await UserModel.findOne({ where: { id: userId, tenantId } });
+          if (!user?.isActive || user.role === "superadmin") return { value: null };
+          const tenant = await TenantModel.findOne({ where: { id: tenantId } });
+          if (!tenantAllowsGoogleLogin(tenant)) return { value: null };
+          const refresh = await insertRefreshToken(
+            { userId: user.id, tenantId },
+            { expiresAt: new Date(clock.now().getTime() + config.refreshTtlDays * DAY_MS) },
+          );
+          await writeAudit({
+            userId: user.id,
+            entity: "User",
+            entityId: user.id,
+            action: "auth.login",
+            after: { method },
+          });
+          return { value: buildIssued(user, tenant, refresh) };
+        },
+      );
+      return result.value;
+    },
+
     // ---------------------------------------------------------------- login (L12)
     async login({ email, password }) {
       // El rate limit por IP y por email ya corrio (middleware) ANTES de llegar aca.

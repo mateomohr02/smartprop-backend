@@ -17,7 +17,12 @@ import { derivePreviewKey } from "./modules/site-editor/site-preview.token.js";
 import { createTurnstileVerifier } from "./integrations/turnstile/index.js";
 import { createRejectionRecorder } from "./modules/metrics/metrics.rejections.js";
 import { createErrorLogService } from "./shared/errorlog/index.js";
-import { createChallengeService, createJwtService } from "./shared/jwt/index.js";
+import { createGoogleOAuthProvider } from "./integrations/google-oauth/index.js";
+import {
+  createChallengeService,
+  createJwtService,
+  createTicketService,
+} from "./shared/jwt/index.js";
 import { createRateLimiter } from "./shared/ratelimit/index.js";
 
 function main(): void {
@@ -84,6 +89,9 @@ function main(): void {
     alertIntervalMs: env.ERROR_ALERT_INTERVAL_MS,
   });
 
+  const googleProvider = createGoogleOAuthProvider(secrets.google, clock);
+  if (!googleProvider) logger.info("Inicio de sesion con Google sin configurar: desactivado");
+
   // M6-03: acumulador de rechazos del formulario de leads; se descarga en el apagado ordenado.
   const rejectionRecorder = createRejectionRecorder({ sequelize, clock, logger });
 
@@ -109,6 +117,20 @@ function main(): void {
       }),
       cipher: createAesGcmCipher(secrets.encryptionKeys),
       rateLimitSalt: salt,
+      // D28 · Google: sin las tres variables queda apagado (404 y sin boton). `GOOGLE_OIDC_BASE_URL` solo en demo y E2E.
+      ...(googleProvider && secrets.google
+        ? {
+            google: {
+              provider: googleProvider,
+              ticket: createTicketService({
+                secrets: secrets.jwtAccessSecrets,
+                ttlSeconds: secrets.google.ticketTtlSeconds,
+                clock,
+              }),
+              appBaseUrl: secrets.google.appBaseUrl,
+            },
+          }
+        : {}),
       auth: {
         loginMaxAttempts: env.LOGIN_RATE_LIMIT_MAX,
         loginWindowMs: env.LOGIN_RATE_LIMIT_WINDOW_MS,

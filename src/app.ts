@@ -88,6 +88,8 @@ export interface SecurityDeps {
   rateLimitSalt: string;
   /** Ajustes del modulo `auth` (limites de login, vida de la sesion, etc.). */
   auth?: AuthModuleDeps["config"];
+  /** Inicio de sesion con Google (D28). Sin esto la funcion esta apagada (inicio y callback responden 404). */
+  google?: AuthModuleDeps["google"];
   /** Ajustes del modulo `catalog` (cuota de barrios, rate limits, umbrales de busqueda). */
   catalog?: Partial<CatalogConfig>;
   /**
@@ -247,6 +249,7 @@ export function registerModuleRoutes(
     rateLimitSalt: security.rateLimitSalt,
     config: { allowedOrigins: deps.corsOrigins, ...security.auth },
     logger: deps.logger,
+    ...(security.google ? { google: security.google } : {}),
   });
   registerUserRoutes(registry, {
     clock: deps.clock,

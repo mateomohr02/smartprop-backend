@@ -23,7 +23,7 @@ import type { CredentialsService } from "./credentials.service.js";
 import { clearCookie, readCookie, setCookie } from "./cookies.js";
 
 /** Los tokens van SOLO en cookies httpOnly; el cuerpo lleva la sesion (nunca un token). */
-function setSessionCookies(res: Response, issued: IssuedSession): void {
+export function setSessionCookies(res: Response, issued: IssuedSession): void {
   setCookie(res, "access", issued.accessToken, issued.accessMaxAgeSeconds);
   setCookie(res, "refresh", issued.refreshToken, issued.refreshMaxAgeSeconds);
 }

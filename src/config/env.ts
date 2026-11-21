@@ -1,11 +1,29 @@
 import { randomBytes } from "node:crypto";
 import { MAX_MEDIA_PER_PROPERTY } from "@smartprop/shared";
+import type { GoogleSettings } from "../integrations/google-oauth/index.js";
 import type { MercadoPagoSettings } from "../integrations/mercadopago/index.js";
 import { z } from "zod";
 
 const PostgresUrl = z
   .string()
   .regex(/^postgres(ql)?:\/\/\S+$/, "debe ser una URL postgres:// o postgresql://");
+
+/**
+ * Origen publico de `apps/smartprop` (`https://smartbusiness.ar`), sin ruta, consulta ni credenciales. Lo usan los enlaces
+ * de los emails de cuenta (D29, worker) y la redireccion final del inicio de sesion con Google (D28, API): la API redirige
+ * SIEMPRE a este origen configurado, nunca a un dato del request.
+ */
+const AppBaseUrlSchema = z.url().refine((value) => {
+  const url = new URL(value);
+  return (
+    /^https?:$/.test(url.protocol) &&
+    url.pathname === "/" &&
+    !url.search &&
+    !url.hash &&
+    !url.username &&
+    !url.password
+  );
+}, "debe ser un origen http(s) sin ruta, consulta ni credenciales (ej. https://smartbusiness.ar)");
 
 const EnvSchema = z.object({
   NODE_ENV: z.enum(["development", "production", "test"]),
@@ -217,6 +235,21 @@ const EnvSchema = z.object({
   MP_API_BASE_URL: z.url().optional(),
   MERCADOPAGO: z.enum(["fake"]).optional(),
   BILLING_BACK_URL: z.url().optional(),
+  /**
+   * Inicio de sesion con Google (D28). Las tres juntas o ninguna: sin ellas la ruta de inicio responde 404 y el panel no
+   * muestra el boton. El humano crea las credenciales en Google Cloud; viajan solo por variables de entorno (nunca en el
+   * repo ni en un log). `GOOGLE_REDIRECT_URI` es la URL de `GET /api/v1/auth/google/callback` registrada en Google (https
+   * en produccion). `GOOGLE_OIDC_BASE_URL` apunta al proveedor OIDC falso del servidor de fakes (demo y E2E): NUNCA en
+   * produccion.
+   */
+  GOOGLE_CLIENT_ID: z.string().min(1).optional(),
+  GOOGLE_CLIENT_SECRET: z.string().min(1).optional(),
+  GOOGLE_REDIRECT_URI: z.url().optional(),
+  GOOGLE_OIDC_BASE_URL: z.url().optional(),
+  /** Origen publico del panel: la API redirige ahi tras el login con Google. Obligatorio si Google esta configurado. */
+  APP_BASE_URL: AppBaseUrlSchema.optional(),
+  /** Vida (s) del ticket de un solo uso con el que el panel canjea el login de Google (D28). */
+  GOOGLE_TICKET_TTL_SECONDS: z.coerce.number().int().min(10).max(300).default(60),
 });
 
 export type Env = z.infer<typeof EnvSchema>;
@@ -264,6 +297,7 @@ function assertDistinctSecrets(env: Env): void {
     ["MP_ACCESS_TOKEN", env.MP_ACCESS_TOKEN],
     ["MP_WEBHOOK_SECRET", env.MP_WEBHOOK_SECRET],
     ["MP_WEBHOOK_SECRET_PREVIOUS", env.MP_WEBHOOK_SECRET_PREVIOUS],
+    ["GOOGLE_CLIENT_SECRET", env.GOOGLE_CLIENT_SECRET],
   ];
   const seen = new Map<string, string>();
   const clashes: string[] = [];
@@ -311,6 +345,7 @@ export function loadEnv(source: Record<string, string | undefined> = process.env
     );
   }
   assertDistinctSecrets(env);
+  assertGoogleEnv(env);
   const cloudinary = [env.CLOUDINARY_CLOUD_NAME, env.CLOUDINARY_API_KEY, env.CLOUDINARY_API_SECRET];
   if (cloudinary.some(Boolean) && !cloudinary.every(Boolean)) {
     throw new EnvError(
@@ -378,6 +413,66 @@ export function loadEnv(source: Record<string, string | undefined> = process.env
   return env;
 }
 
+/**
+ * D28 · Google: las tres variables juntas o ninguna; con Google hace falta `APP_BASE_URL` (destino de la redireccion
+ * final). En produccion: redirect URI y origen del panel por https y sin proveedor OIDC falso. Los errores nombran
+ * variables, nunca valores.
+ */
+function assertGoogleEnv(env: Env): void {
+  const trio = [env.GOOGLE_CLIENT_ID, env.GOOGLE_CLIENT_SECRET, env.GOOGLE_REDIRECT_URI];
+  const fail = (detail: string): never => {
+    throw new EnvError(`Configuracion de entorno invalida: ${detail}`);
+  };
+  if (trio.some(Boolean) && !trio.every(Boolean)) {
+    fail("GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET y GOOGLE_REDIRECT_URI deben definirse juntas");
+  }
+  if (!trio.every(Boolean)) {
+    if (env.GOOGLE_OIDC_BASE_URL) {
+      fail(
+        "GOOGLE_OIDC_BASE_URL: solo se admite con GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET y GOOGLE_REDIRECT_URI",
+      );
+    }
+    return;
+  }
+  if (!env.APP_BASE_URL) fail("APP_BASE_URL: es obligatoria si Google esta configurado");
+  if (env.NODE_ENV === "production") {
+    if (!env.GOOGLE_REDIRECT_URI?.startsWith("https://")) {
+      fail("GOOGLE_REDIRECT_URI: en produccion debe ser https");
+    }
+    if (!env.APP_BASE_URL?.startsWith("https://"))
+      fail("APP_BASE_URL: en produccion debe ser https");
+    if (env.GOOGLE_OIDC_BASE_URL) {
+      fail("GOOGLE_OIDC_BASE_URL: no se admite en produccion (usa Google real)");
+    }
+  }
+}
+
+/** Google configurado (D28), o `undefined`: la funcion queda apagada (la ruta de inicio responde 404). */
+export interface GoogleLoginEnv extends GoogleSettings {
+  /** Origen del panel al que redirige el callback. */
+  appBaseUrl: string;
+  ticketTtlSeconds: number;
+}
+
+function googleLoginEnv(env: Env): GoogleLoginEnv | undefined {
+  if (
+    !env.GOOGLE_CLIENT_ID ||
+    !env.GOOGLE_CLIENT_SECRET ||
+    !env.GOOGLE_REDIRECT_URI ||
+    !env.APP_BASE_URL
+  ) {
+    return undefined;
+  }
+  return {
+    clientId: env.GOOGLE_CLIENT_ID,
+    clientSecret: env.GOOGLE_CLIENT_SECRET,
+    redirectUri: env.GOOGLE_REDIRECT_URI,
+    appBaseUrl: env.APP_BASE_URL,
+    ticketTtlSeconds: env.GOOGLE_TICKET_TTL_SECONDS,
+    ...(env.GOOGLE_OIDC_BASE_URL ? { oidcBaseUrl: env.GOOGLE_OIDC_BASE_URL } : {}),
+  };
+}
+
 /** `https:` y host `cloudinary.com` o `*.cloudinary.com`, sin credenciales ni puerto en la URL. */
 function isCloudinaryHttpsUrl(value: string): boolean {
   try {
@@ -423,6 +518,8 @@ export interface SecurityEnv {
    * el webhook rechaza todo (falla cerrado).
    */
   mercadoPago: MercadoPagoEnv;
+  /** Inicio de sesion con Google (D28). `undefined` = apagado. */
+  google: GoogleLoginEnv | undefined;
 }
 
 export interface MercadoPagoEnv {
@@ -613,6 +710,7 @@ export function requireSecurityEnv(env: Env): SecurityEnv {
       webhookSecrets: secrets(env.MP_WEBHOOK_SECRET, env.MP_WEBHOOK_SECRET_PREVIOUS),
       backUrl: env.BILLING_BACK_URL,
     },
+    google: googleLoginEnv(env),
   };
 }
 
@@ -691,20 +789,7 @@ const WorkerEnvSchema = z
      * Origen publico de `apps/smartprop` (`https://smartbusiness.ar`), sin ruta, consulta ni credenciales: base de los enlaces
      * `/smartprop/invitacion` y `/smartprop/restablecer` de los emails de cuenta (D29). Obligatoria y https en produccion.
      */
-    APP_BASE_URL: z
-      .url()
-      .refine((value) => {
-        const url = new URL(value);
-        return (
-          /^https?:$/.test(url.protocol) &&
-          url.pathname === "/" &&
-          !url.search &&
-          !url.hash &&
-          !url.username &&
-          !url.password
-        );
-      }, "debe ser un origen http(s) sin ruta, consulta ni credenciales (ej. https://smartbusiness.ar)")
-      .optional(),
+    APP_BASE_URL: AppBaseUrlSchema.optional(),
     /** Tope de cada llamada al proveedor de email (ms); debe ser menor que `WORKER_LEASE_MS`. */
     EMAIL_TIMEOUT_MS: PositiveInt(10_000),
     /** Tope de confirmaciones al visitante por inmobiliaria y por hora (L03); las que exceden no se envian. */

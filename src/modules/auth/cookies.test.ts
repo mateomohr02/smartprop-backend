@@ -62,6 +62,6 @@ describe("cookies de sesion", () => {
     expect(readCookie(req("sp_refresh=a".padEnd(5000, "a")), "refresh")).toBeUndefined();
     // Si el nombre se repite, se toma la primera.
     expect(readCookie(req("sp_refresh=uno; sp_refresh=dos"), "refresh")).toBe("uno");
-    expect(Object.values(COOKIE_NAMES)).toEqual(["sp_access", "sp_refresh", "sp_2fa"]);
+    expect(Object.values(COOKIE_NAMES)).toEqual(["sp_access", "sp_refresh", "sp_2fa", "sp_google"]);
   });
 });

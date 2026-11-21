@@ -126,6 +126,12 @@ export const SCOPES = {
    * nivel: 1 = primer bloqueo, 2 = repetido).
    */
   twoFactorLock: "auth:2fa:lock",
+  /** D28 · limites por IP de las rutas de Google y nonce del ticket de traspaso ya consumido (un solo uso). */
+  providersIp: "auth:providers:ip",
+  googleStartIp: "auth:google:start:ip",
+  googleCallbackIp: "auth:google:callback:ip",
+  googleExchangeIp: "auth:google:exchange:ip",
+  googleTicketNonce: "auth:google:ticket:nonce",
   inviteTenant: "tenant:invite:tenant",
   inviteUser: "tenant:invite:user",
 } as const;

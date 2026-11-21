@@ -13,12 +13,18 @@ export const COOKIE_NAMES = {
   refresh: "sp_refresh",
   /** Desafio de 2FA del superadmin. Solo viaja a `/auth/login/2fa`. */
   challenge: "sp_2fa",
+  /**
+   * D28 · `state.nonce.verifier` del inicio de sesion con Google (anti-CSRF, nonce del `id_token` y PKCE). Vida corta; solo
+   * viaja entre el navegador y la API (inicio y callback), nunca pasa por el servidor del panel.
+   */
+  google: "sp_google",
 } as const;
 
 export const COOKIE_PATHS = {
   access: "/",
   refresh: "/api/v1/auth",
   challenge: "/api/v1/auth/login/2fa",
+  google: "/api/v1/auth/google",
 } as const;
 
 type CookieKind = keyof typeof COOKIE_NAMES;

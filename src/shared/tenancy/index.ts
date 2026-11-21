@@ -20,7 +20,13 @@ export {
   type OpenContext,
   type SuperadminOptions,
 } from "./with-context.js";
-export { advanceTotpStep, markSessionMfa, readSessionMfa } from "./session-columns.js";
+export {
+  advanceTotpStep,
+  linkGoogleSub,
+  markSessionMfa,
+  readGoogleSub,
+  readSessionMfa,
+} from "./session-columns.js";
 export {
   createTenantTransactionMiddleware,
   type RequestActor,

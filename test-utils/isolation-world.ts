@@ -7,13 +7,18 @@ import type { Sequelize } from "sequelize";
 import { createApp } from "../src/app.js";
 import { MODEL_REGISTRY, tenantColumnTables } from "../src/db/tenant-models.js";
 import { FakeExportStorage } from "../src/integrations/export-storage/index.js";
+import { FakeGoogleOAuthProvider } from "../src/integrations/google-oauth/index.js";
 import { FakeMercadoPagoClient } from "../src/integrations/mercadopago/index.js";
 import { FakeTurnstileVerifier } from "../src/integrations/turnstile/index.js";
 import type { SiteFeatureSource } from "../src/modules/public-site/public-site.config.js";
 import type { FakeClock } from "../src/shared/clock/index.js";
 import type { Cipher } from "../src/shared/crypto/index.js";
 import { createRouteRegistry, type RouteRegistry } from "../src/shared/http/route-registry.js";
-import type { JwtService } from "../src/shared/jwt/index.js";
+import {
+  createTicketService,
+  type JwtService,
+  type TicketService,
+} from "../src/shared/jwt/index.js";
 import {
   SITE_HEADERS,
   signSiteRequest,
@@ -87,6 +92,12 @@ export interface IsolationWorld {
   readonly billing: { provider: FakeMercadoPagoClient; webhookSecret: string };
   /** Almacen FALSO de las exportaciones a pedido (M8-04). */
   readonly exportStorage: FakeExportStorage;
+  /** Inicio de sesion con Google (D28): proveedor FALSO en memoria y el servicio de tickets de la app. */
+  readonly google: {
+    provider: FakeGoogleOAuthProvider;
+    tickets: TicketService;
+    appBaseUrl: string;
+  };
   /** Contrasenas en claro de los usuarios sembrados (owner y agent de A y B, y el superadmin). */
   readonly passwords: AuthHarness["passwords"];
   /** La app de produccion (sin rutas extra). */
@@ -124,6 +135,15 @@ export async function startIsolationWorld(): Promise<IsolationWorld> {
     webhookSecret: randomBytes(24).toString("hex"),
   };
   const exportStorage = new FakeExportStorage();
+  const google = {
+    provider: new FakeGoogleOAuthProvider(),
+    tickets: createTicketService({
+      secrets: ["g".repeat(48)],
+      ttlSeconds: 60,
+      clock: harness.clock,
+    }),
+    appBaseUrl: "https://panel.example.test",
+  };
   const adminIds = {} as Record<TenantKey, string>;
   const adminEmails = {} as Record<TenantKey, string>;
   let sessions = new Map<string, string>();
@@ -151,6 +171,11 @@ export async function startIsolationWorld(): Promise<IsolationWorld> {
         cipher,
         rateLimitSalt,
         auth: authConfig,
+        google: {
+          provider: google.provider,
+          ticket: google.tickets,
+          appBaseUrl: google.appBaseUrl,
+        },
         siteSignatureToleranceSeconds: 60,
         featureGate: ALLOW_ALL_FEATURES,
         media: { storage: harness.mediaStorage },
@@ -229,6 +254,7 @@ export async function startIsolationWorld(): Promise<IsolationWorld> {
     clock,
     cipher,
     jwt,
+    google,
     adminIds,
     adminEmails,
     siteKeys,

@@ -104,6 +104,7 @@ describe("loadEnv", () => {
       MEDIA_GLOBAL_RATE_LIMIT_PER_HOUR: 1500,
       MEDIA_VERIFY_CONCURRENCY: 4,
       MEDIA_VERIFY_BUDGET_MS: 3000,
+      GOOGLE_TICKET_TTL_SECONDS: 60,
     });
   });
 
@@ -1055,6 +1056,104 @@ describe("loadEnv · Mercado Pago (M8-03): credenciales reales o cliente falso s
     expect(() => loadEnv({ ...base, MP_WEBHOOK_SECRET: "corto" })).toThrow(/MP_WEBHOOK_SECRET/);
     expect(() => loadEnv({ ...base, MP_WEBHOOK_SECRET: secret, MP_ACCESS_TOKEN: secret })).toThrow(
       /distintos entre si/,
+    );
+  });
+});
+
+describe("Inicio de sesion con Google (D28)", () => {
+  /** Valores de prueba armados en runtime (no son credenciales reales). */
+  const google = {
+    GOOGLE_CLIENT_ID: "cliente-de-prueba.apps.googleusercontent.fake",
+    GOOGLE_CLIENT_SECRET: ["gs", "g".repeat(20)].join("-"),
+    GOOGLE_REDIRECT_URI: "https://api.example.test/api/v1/auth/google/callback",
+    APP_BASE_URL: "https://smartbusiness.example",
+  };
+  const prod = {
+    ...valid,
+    NODE_ENV: "production",
+    TRUST_PROXY_HOPS: "1",
+    SMARTPROP_SERVER_SECRET: serverSecret,
+    PUBLIC_LOCATION_SECRET: locationSecret,
+    RATE_LIMIT_HASH_SALT: "s".repeat(16),
+    ...secretsOnly,
+    ...cloudProd,
+  };
+  const security = (env: Record<string, string>) =>
+    requireSecurityEnv(loadEnv({ ...valid, NODE_ENV: "test", ...secretsOnly, ...env }));
+
+  it("sin variables: apagado (ni error ni valores)", () => {
+    expect(security({}).google).toBeUndefined();
+  });
+
+  it("con las tres variables y APP_BASE_URL: habilitado, con el ticket de 60 s por defecto", () => {
+    expect(security(google).google).toEqual({
+      clientId: google.GOOGLE_CLIENT_ID,
+      clientSecret: google.GOOGLE_CLIENT_SECRET,
+      redirectUri: google.GOOGLE_REDIRECT_URI,
+      appBaseUrl: google.APP_BASE_URL,
+      ticketTtlSeconds: 60,
+    });
+  });
+
+  it("las tres juntas o ninguna; el error nombra variables y nunca valores", () => {
+    for (const missing of ["GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "GOOGLE_REDIRECT_URI"]) {
+      const partial: Record<string, string> = { ...google };
+      delete partial[missing];
+      let message = "";
+      try {
+        loadEnv({ ...valid, ...partial });
+      } catch (error) {
+        message = (error as Error).message;
+      }
+      expect(message).toMatch(/deben definirse juntas/);
+      expect(message).not.toContain(google.GOOGLE_CLIENT_SECRET);
+    }
+  });
+
+  it("exige APP_BASE_URL (destino de la redireccion) y que sea un origen sin ruta", () => {
+    const { APP_BASE_URL: _omit, ...withoutBase } = google;
+    expect(() => loadEnv({ ...valid, ...withoutBase })).toThrow(/APP_BASE_URL.*obligatoria/);
+    expect(() => loadEnv({ ...valid, ...google, APP_BASE_URL: "https://x.example/ruta" })).toThrow(
+      /APP_BASE_URL/,
+    );
+  });
+
+  it("el secreto de Google debe ser distinto de los demas", () => {
+    expect(() =>
+      loadEnv({
+        ...valid,
+        ...secretsOnly,
+        ...google,
+        GOOGLE_CLIENT_SECRET: secretsOnly.JWT_ACCESS_SECRET,
+      }),
+    ).toThrow(/distintos entre si/);
+  });
+
+  it("GOOGLE_OIDC_BASE_URL (proveedor falso) solo con Google configurado y nunca en produccion", () => {
+    const fake = { GOOGLE_OIDC_BASE_URL: "http://127.0.0.1:7104/google" };
+    expect(security({ ...google, ...fake }).google?.oidcBaseUrl).toBe(fake.GOOGLE_OIDC_BASE_URL);
+    expect(() => loadEnv({ ...valid, ...fake })).toThrow(/GOOGLE_OIDC_BASE_URL/);
+    expect(() => loadEnv({ ...prod, ...google, ...fake })).toThrow(
+      /GOOGLE_OIDC_BASE_URL.*no se admite en produccion/,
+    );
+    expect(() => loadEnv({ ...prod, ...google })).not.toThrow();
+  });
+
+  it("en produccion el redirect URI y el origen del panel son https", () => {
+    expect(() =>
+      loadEnv({ ...prod, ...google, GOOGLE_REDIRECT_URI: "http://api.example.test/cb" }),
+    ).toThrow(/GOOGLE_REDIRECT_URI.*https/);
+    expect(() =>
+      loadEnv({ ...prod, ...google, APP_BASE_URL: "http://smartbusiness.example" }),
+    ).toThrow(/APP_BASE_URL.*https/);
+  });
+
+  it("la vida del ticket es configurable y acotada", () => {
+    expect(security({ ...google, GOOGLE_TICKET_TTL_SECONDS: "120" }).google?.ticketTtlSeconds).toBe(
+      120,
+    );
+    expect(() => loadEnv({ ...valid, ...google, GOOGLE_TICKET_TTL_SECONDS: "9999" })).toThrow(
+      /GOOGLE_TICKET_TTL_SECONDS/,
     );
   });
 });
