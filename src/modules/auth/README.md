@@ -171,17 +171,24 @@ El outbox guarda solo IDs, asi que **el token en claro nunca esta en el outbox**
 (`worker/handlers/auth-email.handler.ts`) genera el token AL ENVIAR, con `token-issuer.ts` (que tambien usa
 `credentials.issue*Token`), dentro de una transaccion con el `app.tenant_id` del job:
 
-| `payload.template` | Payload            | Que hace el handler                                                                                                        |
-| ------------------ | ------------------ | -------------------------------------------------------------------------------------------------------------------------- |
-| `user_invitation`  | `{ invitationId }` | reemplaza el hash de la invitacion (invalida el token anterior), vence a los 30 min, enlace `/smartprop/invitacion?token=` |
-| `password_reset`   | `{ userId }`       | crea el token (solo el hash), anula los anteriores sin usar, vence a los 30 min, enlace `/smartprop/restablecer?token=`    |
+| `payload.template` | Payload            | Que hace el handler                                                                                                            |
+| ------------------ | ------------------ | ------------------------------------------------------------------------------------------------------------------------------ |
+| `user_invitation`  | `{ invitationId }` | reemplaza el hash de la invitacion (invalida el enlace anterior), el enlace vence a los 30 min, `/smartprop/invitacion?token=` |
+| `password_reset`   | `{ userId }`       | crea el token (solo el hash), anula los anteriores sin usar, vence a los 30 min, enlace `/smartprop/restablecer?token=`        |
 
 Salen de `EMAIL_FALLBACK_FROM_ADDRESS` (dominio de SmartProp, RT-09) y la base de los enlaces es `APP_BASE_URL` (origen de
 `apps/smartprop`, obligatoria y https en produccion). Si el servicio devuelve `null` (invitacion usada o vencida, usuario
 inactivo) el job termina `done` sin enviar. Reenviar una invitacion = invitar de nuevo al mismo email (`POST /users`).
 
-Sin handler todavia (fuera de D29): `password_changed` y `ownership_transferred` (avisos sin enlace) y el job global
-`admin_alert` con `template: superadmin_2fa_locked` ya tiene el suyo (`admin-alert.handler.ts`).
+El enlace de invitacion vence a los 30 min (`Invitation.tokenExpiresAt`, migracion 051); la invitacion conserva su
+vigencia de dias (`expiresAt`). Cada envio o reintento emite un enlace nuevo mientras la invitacion siga vigente, y
+`acceptInvitation` exige las dos condiciones. La emision de recuperacion bloquea la fila del usuario (`FOR UPDATE`): dos
+emisiones simultaneas dejan un solo token vigente. Con el tenant `purged` no se envia; con `blocked`, `site_suspended` o
+`canceled` si (D11, D21.3: la pantalla de pago se ve dentro de `/panel`).
+
+Avisos sin enlace con token, en el mismo handler: `password_changed` (`{ userId }`) y `ownership_transferred`
+(`{ kind, userId }`, al nuevo y al anterior titular). Solo IDs; el texto no nombra a la otra persona. El job global
+`admin_alert` con `template: superadmin_2fa_locked` tiene su propio handler (`admin-alert.handler.ts`).
 
 ## Seguridad (resumen)
 

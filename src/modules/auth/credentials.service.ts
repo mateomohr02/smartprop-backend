@@ -21,7 +21,11 @@ import { writeAudit } from "./audit.js";
 import type { AuthConfig } from "./auth.config.js";
 import { createDurationPadding, type DurationPadding } from "./duration-padding.js";
 import { revokeAllSessions } from "./session.repository.js";
-import { issueInvitationTokenInContext, issuePasswordResetTokenInContext } from "./token-issuer.js";
+import {
+  AUTH_LINK_TTL_MS,
+  issueInvitationTokenInContext,
+  issuePasswordResetTokenInContext,
+} from "./token-issuer.js";
 
 const FIVE_MINUTES_MS = 5 * 60 * 1000;
 
@@ -111,10 +115,24 @@ export function createCredentialsService(deps: CredentialsServiceDeps): Credenti
       // la invitacion: nada de eso viene del cuerpo.
       await withTenantContext(sequelize, found.tenantId, async () => {
         const invitation = await InvitationModel.findOne({
-          where: { id: found.id, tenantId: found.tenantId, acceptedAt: null },
+          where: {
+            id: found.id,
+            tenantId: found.tenantId,
+            acceptedAt: null,
+            // El enlace sigue siendo el vigente: un reenvio entre la busqueda y el bloqueo lo habria reemplazado.
+            tokenHash: hashToken(token),
+          },
           lock: true,
         });
-        if (!invitation || invitation.expiresAt.getTime() <= now.getTime()) throw invalidLink();
+        // D29 · dos condiciones: la invitacion no vencio (expiresAt, dias) Y el enlace tampoco (tokenExpiresAt, 30 min).
+        if (
+          !invitation ||
+          invitation.expiresAt.getTime() <= now.getTime() ||
+          !invitation.tokenExpiresAt ||
+          invitation.tokenExpiresAt.getTime() <= now.getTime()
+        ) {
+          throw invalidLink();
+        }
         const tenant = await TenantModel.findOne({ where: { id: found.tenantId } });
         if (!tenant || tenant.status === "purged") throw invalidLink();
 
@@ -259,6 +277,7 @@ export function createCredentialsService(deps: CredentialsServiceDeps): Credenti
           tenantId,
           invitationId,
           now: clock.now(),
+          ttlMs: AUTH_LINK_TTL_MS,
         });
         return issued && { token: issued.token, expiresAt: issued.expiresAt };
       });

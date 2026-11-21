@@ -3,7 +3,10 @@ import {
   ACCEPT_INVITATION_PATH,
   buildAuthLink,
   buildInvitationEmail,
+  buildOwnershipTransferredEmail,
+  buildPasswordChangedEmail,
   buildPasswordResetEmail,
+  FORGOT_PASSWORD_PATH,
   minutesOf,
   RESET_PASSWORD_PATH,
 } from "./auth-email-content.js";
@@ -64,6 +67,55 @@ describe("emails de cuenta (D29) · contenido", () => {
     expect(mail.text).not.toContain("con el rol de");
   });
 
+  it("aviso de cambio de contraseña: sin token, solo el enlace a la pantalla de recuperacion", () => {
+    const link = buildAuthLink("https://x.example.com", FORGOT_PASSWORD_PATH);
+    expect(link).toBe("https://x.example.com/smartprop/recuperar");
+    const mail = buildPasswordChangedEmail({
+      name: "Ana",
+      tenantName: "Inmobiliaria Alfa",
+      recoverLink: link,
+    });
+    expect(mail.subject).toBe("Cambiaste tu contraseña de SmartProp");
+    expect(mail.text).toContain("cerramos todas tus sesiones");
+    expect(mail.text).toContain(link);
+    expect(mail.text).not.toContain("token=");
+  });
+
+  it("aviso de transferencia: distinto para el nuevo y el anterior titular, sin enlaces ni nombres ajenos", () => {
+    const toNew = buildOwnershipTransferredEmail({
+      kind: "new_owner",
+      name: "Nora",
+      tenantName: "www.malo.example.net Alfa",
+    });
+    const toPrevious = buildOwnershipTransferredEmail({
+      kind: "previous_owner",
+      name: "Omar",
+      tenantName: "Alfa",
+    });
+    expect(toNew.subject).toBe("Ahora sos el titular de la cuenta de SmartProp");
+    expect(toNew.text).toContain("Hola, Nora:");
+    expect(toNew.text).not.toContain("malo.example.net");
+    expect(toPrevious.subject).toBe("Se transfirió la titularidad de la cuenta de SmartProp");
+    expect(toPrevious.text).toContain("administrador");
+    for (const mail of [toNew, toPrevious]) expect(mail.text).not.toMatch(/https?:\/\//);
+  });
+
+  it("los payloads de los avisos aceptan solo el formato que ya se encola", () => {
+    const ok = [
+      { template: "password_changed", userId: ID },
+      { template: "ownership_transferred", kind: "new_owner", userId: ID },
+      { template: "ownership_transferred", kind: "previous_owner", userId: ID },
+    ];
+    for (const payload of ok) expect(AuthEmailPayloadSchema.safeParse(payload).success).toBe(true);
+    for (const bad of [
+      { template: "ownership_transferred", kind: "otro", userId: ID },
+      { template: "ownership_transferred", userId: ID },
+      { template: "password_changed", userId: ID, email: "a@example.com" },
+    ]) {
+      expect(AuthEmailPayloadSchema.safeParse(bad).success).toBe(false);
+    }
+  });
+
   it("minutesOf redondea y nunca baja de 1", () => {
     expect(minutesOf(30 * 60_000)).toBe(30);
     expect(minutesOf(10)).toBe(1);
@@ -81,7 +133,7 @@ describe("emails de cuenta (D29) · contenido", () => {
       { template: "password_reset", userId: ID, email: "a@example.com" },
       { template: "password_reset", invitationId: ID },
       { template: "user_invitation", invitationId: ID, token: "x" },
-      { template: "password_changed", userId: ID },
+      { template: "plantilla_desconocida", userId: ID },
     ]) {
       expect(AuthEmailPayloadSchema.safeParse(bad).success).toBe(false);
     }

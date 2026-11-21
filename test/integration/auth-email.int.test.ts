@@ -226,13 +226,15 @@ describe("worker · emails de invitacion y recuperacion (D29)", () => {
       expect(mail.text).toContain("agente");
       const token = linkOf(mail, "/smartprop/invitacion");
 
-      const [row] = await q<{ tokenHash: string; expiresAt: Date }>(
-        `SELECT "tokenHash","expiresAt" FROM "Invitation" WHERE "id" = $1`,
+      const [row] = await q<{ tokenHash: string; expiresAt: Date; tokenExpiresAt: Date }>(
+        `SELECT "tokenHash","expiresAt","tokenExpiresAt" FROM "Invitation" WHERE "id" = $1`,
         [invitationId],
       );
       expect(row!.tokenHash).not.toBe(before[0]!.tokenHash);
       expect(row!.tokenHash).toBe(hashToken(token));
-      expect(row!.expiresAt.getTime()).toBe(h.clock.now().getTime() + 30 * MIN);
+      // El enlace vence a los 30 min (D29); la invitacion conserva su vigencia de dias (`INVITATION_TTL_DAYS`).
+      expect(row!.tokenExpiresAt.getTime()).toBe(h.clock.now().getTime() + 30 * MIN);
+      expect(row!.expiresAt.getTime()).toBe(h.clock.now().getTime() + 7 * 24 * 60 * MIN);
       const stored = await everyStoredText();
       expect(stored).not.toContain(token);
       expect(stored).not.toContain("nora.nueva@example.com");
@@ -285,6 +287,49 @@ describe("worker · emails de invitacion y recuperacion (D29)", () => {
       expect(row!.tokenHash).toBe(hashToken(token));
     });
 
+    it("un reintento 31 min despues del primero SI envia (la invitacion de 7 dias sigue vigente) con un enlace nuevo de 30 min", async () => {
+      const invitationId = await invite("nora.nueva@example.com");
+      sender.failNext = 1;
+      await run();
+      expect(sender.sent).toHaveLength(0);
+      h.clock.advance(31 * MIN);
+      await run();
+      expect(sender.sent).toHaveLength(1);
+      expect(
+        (await outboxRows(h.migrator, `"payload"->>'invitationId' = '${invitationId}'`))[0]!.status,
+      ).toBe("done");
+      const token = linkOf(sender.sent[0]!, "/smartprop/invitacion");
+      const [row] = await q<{ tokenExpiresAt: Date }>(
+        `SELECT "tokenExpiresAt" FROM "Invitation" WHERE "id" = $1`,
+        [invitationId],
+      );
+      expect(row!.tokenExpiresAt.getTime()).toBe(h.clock.now().getTime() + 30 * MIN);
+      expect((await accept(token)).status).toBe(201);
+    });
+
+    it("aceptar exige las dos condiciones: enlace vigente e invitacion vigente", async () => {
+      const invitationId = await invite("nora.nueva@example.com");
+      await run();
+      const token = linkOf(sender.sent[0]!, "/smartprop/invitacion");
+      // Enlace vigente pero invitacion vencida: no sirve.
+      await q(`UPDATE "Invitation" SET "expiresAt" = $2 WHERE "id" = $1`, [
+        invitationId,
+        new Date(h.clock.now().getTime() + 10 * MIN),
+      ]);
+      h.clock.advance(11 * MIN);
+      expect((await accept(token)).status).toBe(422);
+      // Invitacion vigente pero enlace vencido: tampoco.
+      await q(`UPDATE "Invitation" SET "expiresAt" = $2 WHERE "id" = $1`, [
+        invitationId,
+        new Date(h.clock.now().getTime() + 7 * 24 * 60 * MIN),
+      ]);
+      h.clock.advance(31 * MIN);
+      expect((await accept(token)).status).toBe(422);
+      expect(
+        await q(`SELECT 1 FROM "User" WHERE "emailNorm" = 'nora.nueva@example.com'`),
+      ).toHaveLength(0);
+    });
+
     it("una invitacion ya aceptada o vencida no se envia: el job termina done", async () => {
       const invitationId = await invite("nora.nueva@example.com");
       await q(`UPDATE "Invitation" SET "expiresAt" = $2 WHERE "id" = $1`, [
@@ -304,6 +349,181 @@ describe("worker · emails de invitacion y recuperacion (D29)", () => {
       const text = sender.sent[0]!.text;
       expect(text).not.toContain("malo.example.net");
       expect(text.match(/https?:\/\//g)).toHaveLength(1); // solo el enlace del sistema
+    });
+  });
+
+  describe("concurrencia de la emision (recuperacion)", () => {
+    it("emisiones simultaneas del mismo usuario dejan UN solo token vigente", async () => {
+      const issue = () =>
+        h.credentials.issuePasswordResetToken({ tenantId: h.seed.a.id, userId: h.seed.a.ownerId });
+      const issued = await Promise.all([issue(), issue(), issue(), issue()]);
+      expect(issued.every((token) => token !== null)).toBe(true);
+      const live = await q<{ tokenHash: string }>(
+        `SELECT "tokenHash" FROM "PasswordResetToken"
+          WHERE "userId" = $1 AND "usedAt" IS NULL AND "expiresAt" > $2`,
+        [h.seed.a.ownerId, h.clock.now()],
+      );
+      expect(live).toHaveLength(1);
+      expect(
+        await q(`SELECT 1 FROM "PasswordResetToken" WHERE "userId" = $1`, [h.seed.a.ownerId]),
+      ).toHaveLength(4);
+      // Solo sirve uno de los cuatro tokens entregados.
+      const statuses = await Promise.all(issued.map((token) => reset(token!.token)));
+      expect(statuses.filter((res) => res.status === 200)).toHaveLength(1);
+    });
+
+    it("dos jobs simultaneos del mismo usuario (dos workers) dejan un solo enlace vigente", async () => {
+      for (const key of ["c1", "c2"]) {
+        await insertJob(h.migrator, {
+          tenantId: h.seed.a.id,
+          key: `${h.seed.a.id}:${key}`,
+          nextRunAt: h.clock.now(),
+          payload: { template: "password_reset", userId: h.seed.a.ownerId },
+        });
+      }
+      await Promise.all([run(), run()]);
+      const live = await q(
+        `SELECT 1 FROM "PasswordResetToken" WHERE "userId" = $1 AND "usedAt" IS NULL AND "expiresAt" > $2`,
+        [h.seed.a.ownerId, h.clock.now()],
+      );
+      expect(live).toHaveLength(1);
+    });
+  });
+
+  describe("estado del tenant (D11, D21.3)", () => {
+    const setStatus = async (status: string) => {
+      await h.migrator.query("BEGIN");
+      try {
+        await h.migrator.query(`SELECT set_config('app.role', 'superadmin', true)`);
+        await h.migrator.query(`UPDATE "Tenant" SET "status" = $2 WHERE "id" = $1`, [
+          h.seed.a.id,
+          status,
+        ]);
+        await h.migrator.query("COMMIT");
+      } catch (error) {
+        await h.migrator.query("ROLLBACK");
+        throw error;
+      }
+    };
+
+    it("purged: no se envia ni se emite token (el job termina done)", async () => {
+      await forgot(h.seed.a.ownerEmail);
+      await invite("nora.nueva@example.com");
+      await setStatus("purged");
+      await run();
+      expect(
+        (await outboxRows(h.migrator, `"tenantId" = '${h.seed.a.id}'`)).map((job) => job.status),
+      ).toEqual(["done", "done"]);
+      expect(sender.sent).toHaveLength(0);
+      expect(await q(`SELECT 1 FROM "PasswordResetToken"`)).toHaveLength(0);
+    });
+
+    it.each(["blocked", "site_suspended", "canceled"])(
+      "%s: se envia igual y la invitacion se acepta (el login despues muestra la pantalla de pago)",
+      async (status) => {
+        await invite("nora.nueva@example.com");
+        await setStatus(status);
+        await run();
+        expect(sender.sent).toHaveLength(1);
+        expect((await accept(linkOf(sender.sent[0]!, "/smartprop/invitacion"))).status).toBe(201);
+      },
+    );
+  });
+
+  describe("avisos sin enlace con token (password_changed, ownership_transferred)", () => {
+    it("password_changed: tras restablecer, el usuario recibe el aviso (solo ID en el outbox, sin token)", async () => {
+      await forgot(h.seed.a.ownerEmail);
+      await run();
+      const token = linkOf(sender.sent[0]!, "/smartprop/restablecer");
+      expect((await reset(token)).status).toBe(200);
+      const [job] = await outboxRows(h.migrator, `"payload"->>'template' = 'password_changed'`);
+      expect(job!.status).toBe("pending");
+      await run();
+      expect(
+        (await outboxRows(h.migrator, `"payload"->>'template' = 'password_changed'`))[0]!.status,
+      ).toBe("done");
+      expect(sender.sent).toHaveLength(2);
+      const notice = sender.sent[1]!;
+      expect(notice.to).toEqual([h.seed.a.ownerEmail]);
+      expect(notice.from.address).toBe("avisos@smartprop.example.com");
+      expect(notice.subject).toBe("Cambiaste tu contraseña de SmartProp");
+      expect(notice.text).toContain("cerramos todas tus sesiones");
+      // El unico enlace es la pantalla de recuperacion, sin token.
+      expect(notice.text).toContain(`${BASE}/smartprop/recuperar`);
+      expect(notice.text).not.toContain("token=");
+      expect(notice.text).not.toContain(token);
+      expect(await everyStoredText()).not.toContain(h.seed.a.ownerEmail);
+    });
+
+    it("ownership_transferred: el nuevo y el anterior titular reciben su aviso, sin nombrar a la otra persona", async () => {
+      const res = await request(h.app)
+        .post("/api/v1/tenant/transfer-ownership")
+        .set({ Authorization: `Bearer ${await ownerAccess()}` })
+        .send({ userId: h.seed.a.agentId, password: h.passwords.ownerA.password });
+      expect(res.status).toBe(200);
+      const jobs = await outboxRows(h.migrator, `"payload"->>'template' = 'ownership_transferred'`);
+      expect(jobs).toHaveLength(2);
+      for (const job of jobs) {
+        expect(
+          Object.keys(
+            (
+              await q<{ payload: object }>(`SELECT "payload" FROM "OutboxJob" WHERE "id" = $1`, [
+                job.id,
+              ])
+            )[0]!.payload,
+          ).sort(),
+        ).toEqual(["kind", "template", "userId"]);
+      }
+      await run();
+      expect(sender.sent.map((mail) => mail.to[0]).sort()).toEqual(
+        [h.seed.a.ownerEmail, h.seed.a.agentEmail].sort(),
+      );
+      const toNew = sender.to(h.seed.a.agentEmail)[0]!;
+      const toPrevious = sender.to(h.seed.a.ownerEmail)[0]!;
+      expect(toNew.subject).toBe("Ahora sos el titular de la cuenta de SmartProp");
+      expect(toPrevious.subject).toBe("Se transfirió la titularidad de la cuenta de SmartProp");
+      expect(toPrevious.text).toContain("administrador");
+      for (const mail of [toNew, toPrevious]) {
+        expect(mail.text).not.toContain(h.seed.a.ownerEmail);
+        expect(mail.text).not.toContain(h.seed.a.agentEmail);
+        expect(mail.text).not.toContain("http");
+      }
+      expect(
+        (await outboxRows(h.migrator, `"payload"->>'template' = 'ownership_transferred'`)).map(
+          (job) => job.status,
+        ),
+      ).toEqual(["done", "done"]);
+    });
+
+    it("un usuario inactivo no recibe el aviso: el job termina done sin enviar", async () => {
+      await insertJob(h.migrator, {
+        tenantId: h.seed.a.id,
+        key: `${h.seed.a.id}:notice-inactive`,
+        nextRunAt: h.clock.now(),
+        payload: { template: "password_changed", userId: h.seed.a.agentId },
+      });
+      await q(`UPDATE "User" SET "isActive" = false WHERE "id" = $1`, [h.seed.a.agentId]);
+      await run();
+      expect((await outboxRows(h.migrator))[0]!.status).toBe("done");
+      expect(sender.sent).toHaveLength(0);
+    });
+
+    it("un job con otro formato (clave de mas) no rompe la pasada: ese job falla y el resto se procesa", async () => {
+      await insertJob(h.migrator, {
+        tenantId: h.seed.a.id,
+        key: `${h.seed.a.id}:legacy`,
+        nextRunAt: h.clock.now(),
+        payload: {
+          template: "password_changed",
+          userId: h.seed.a.ownerId,
+          extraId: h.seed.a.ownerId,
+        },
+      });
+      await forgot(h.seed.a.ownerEmail);
+      await run();
+      expect(sender.sent).toHaveLength(1); // el restablecer salio
+      const rows = await outboxRows(h.migrator, `"payload"->>'extraId' IS NOT NULL`);
+      expect(rows[0]!.status).not.toBe("done");
     });
   });
 

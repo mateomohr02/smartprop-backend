@@ -14,6 +14,9 @@ import { generateOpaqueToken, hashToken } from "../../shared/crypto/index.js";
  * El valor en claro solo sale por el valor de retorno: nunca se registra ni se guarda.
  */
 
+/** D29 · vigencia del enlace de invitacion y de recuperacion: 30 minutos. */
+export const AUTH_LINK_TTL_MS = 30 * 60 * 1000;
+
 export interface IssuedInvitation {
   token: string;
   expiresAt: Date;
@@ -28,15 +31,15 @@ export interface IssuedPasswordReset {
 }
 
 /**
- * Invitacion: reemplaza el hash provisional por el del token nuevo (lo que invalida cualquier token anterior) y acota el
- * vencimiento a `now + ttlMs` (nunca lo extiende). `null` si la invitacion ya se uso, vencio o no es de este tenant.
+ * Invitacion: reemplaza el hash por el del token nuevo (lo que invalida cualquier enlace anterior) y fija el vencimiento del
+ * ENLACE (`tokenExpiresAt = now + ttlMs`, 30 min). El vencimiento de la INVITACION (`expiresAt`, `INVITATION_TTL_DAYS`) no se
+ * toca: mientras siga vigente, cada envio o reintento emite un enlace nuevo. `null` si ya se uso, vencio o no es de este tenant.
  */
 export async function issueInvitationTokenInContext(input: {
   tenantId: string;
   invitationId: string;
   now: Date;
-  /** Sin valor, el vencimiento de la invitacion no cambia. */
-  ttlMs?: number;
+  ttlMs: number;
 }): Promise<IssuedInvitation | null> {
   const { tenantId, invitationId, now, ttlMs } = input;
   const invitation = await InvitationModel.findOne({
@@ -46,14 +49,11 @@ export async function issueInvitationTokenInContext(input: {
   if (!invitation || invitation.expiresAt.getTime() <= now.getTime()) return null;
   const token = generateOpaqueToken();
   invitation.tokenHash = hashToken(token);
-  if (ttlMs !== undefined) {
-    const limit = now.getTime() + ttlMs;
-    if (invitation.expiresAt.getTime() > limit) invitation.expiresAt = new Date(limit);
-  }
+  invitation.tokenExpiresAt = new Date(now.getTime() + ttlMs);
   await invitation.save();
   return {
     token,
-    expiresAt: invitation.expiresAt,
+    expiresAt: invitation.tokenExpiresAt,
     recipient: { email: invitation.emailNorm, name: invitation.name, role: invitation.role },
   };
 }
@@ -66,7 +66,9 @@ export async function issuePasswordResetTokenInContext(input: {
   ttlMs: number;
 }): Promise<IssuedPasswordReset | null> {
   const { tenantId, userId, now, ttlMs } = input;
-  const user = await UserModel.findOne({ where: { id: userId, tenantId } });
+  // `FOR UPDATE` sobre el usuario: dos emisiones simultaneas se serializan aca, y la segunda ve (y anula) el token de la
+  // primera. Sin el bloqueo, ambas anulaban "nada" y quedaban dos enlaces vigentes.
+  const user = await UserModel.findOne({ where: { id: userId, tenantId }, lock: true });
   if (!user?.isActive) return null;
   await PasswordResetTokenModel.update(
     { usedAt: now },

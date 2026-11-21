@@ -39,6 +39,7 @@ import { migration as m047 } from "./047-invitation-owner.js";
 import { migration as m048 } from "./048-site-preview-session.js";
 import { migration as m049 } from "./049-admin-write-guards.js";
 import { migration as m050 } from "./050-commercial-inquiry-rls.js";
+import { migration as m051 } from "./051-invitation-token-expiry.js";
 
 /** Registro explicito y ordenado: funciona igual con `tsx` y con `dist/` (sin globs de archivos). */
 export const MIGRATIONS: readonly Migration[] = [
@@ -82,4 +83,5 @@ export const MIGRATIONS: readonly Migration[] = [
   m048,
   m049,
   m050,
+  m051,
 ];

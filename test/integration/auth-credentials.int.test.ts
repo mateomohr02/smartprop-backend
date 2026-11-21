@@ -146,14 +146,14 @@ describe("invitaciones, recuperacion y cambio de contrasena (T8, SEC-14)", () =>
       expect(await q(`SELECT 1 FROM "User" WHERE "emailNorm" = 'dos@example.com'`)).toHaveLength(0);
     });
 
-    it("vence con el reloj: vale hasta el ultimo instante de su plazo", async () => {
+    it("vence con el reloj: el enlace vale hasta el ultimo instante de sus 30 min (D29) y la invitacion de 7 dias no lo extiende", async () => {
       const inv = await invite();
-      h.clock.advance(7 * DAY_MS - 1000);
+      h.clock.advance(30 * 60 * 1000 - 1000);
       expect(
         (await post("/invitations/accept", { token: inv.token, password: NEW_PASSWORD })).status,
       ).toBe(201);
       const late = await invite(h.seed.a.id, "tarde@example.com");
-      h.clock.advance(7 * DAY_MS);
+      h.clock.advance(30 * 60 * 1000);
       fail(
         await post("/invitations/accept", { token: late.token, password: NEW_PASSWORD }),
         422,

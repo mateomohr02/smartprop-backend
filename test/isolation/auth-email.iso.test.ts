@@ -81,6 +81,26 @@ describe("aislamiento de los emails de cuenta (D29)", () => {
     expect(await snapshot(h.seed.b.id)).toBe(before);
   });
 
+  it("SEC-12 · los avisos (password_changed, ownership_transferred) de A con el userId de B no envian nada", async () => {
+    await h.reset();
+    await clearOutbox(h.migrator);
+    sender.reset();
+    for (const [key, payload] of [
+      ["n1", { template: "password_changed", userId: h.seed.b.ownerId }],
+      ["n2", { template: "ownership_transferred", kind: "new_owner", userId: h.seed.b.ownerId }],
+    ] as const) {
+      await insertJob(h.migrator, {
+        tenantId: h.seed.a.id,
+        key: `${h.seed.a.id}:iso-${key}`,
+        nextRunAt: h.clock.now(),
+        payload,
+      });
+    }
+    await run("a");
+    expect((await outboxRows(h.migrator)).map((job) => job.status)).toEqual(["done", "done"]);
+    expect(sender.sent).toHaveLength(0);
+  });
+
   it("SEC-09 · la pasada de A no reclama ni procesa los jobs de B; el token de B queda bajo B", async () => {
     await h.reset();
     await clearOutbox(h.migrator);

@@ -20,6 +20,8 @@ export class InvitationModel extends Model<
   declare role: AssignableRole;
   declare tokenHash: string;
   declare expiresAt: Date;
+  /** D29 · vencimiento del enlace emitido por el ultimo envio (30 min). `null` = enlace nunca emitido. */
+  declare tokenExpiresAt: CreationOptional<Date | null>;
   declare acceptedAt: CreationOptional<Date | null>;
   declare createdAt: CreationOptional<Date>;
   declare updatedAt: CreationOptional<Date>;
@@ -34,6 +36,7 @@ export class InvitationModel extends Model<
         role: { type: DataTypes.TEXT, allowNull: false },
         tokenHash: { type: DataTypes.TEXT, allowNull: false },
         expiresAt: { type: DataTypes.DATE, allowNull: false },
+        tokenExpiresAt: { type: DataTypes.DATE, allowNull: true },
         acceptedAt: { type: DataTypes.DATE, allowNull: true },
         createdAt: DataTypes.DATE,
         updatedAt: DataTypes.DATE,
