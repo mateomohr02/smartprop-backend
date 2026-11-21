@@ -419,20 +419,21 @@ describe("esquema de metricas y particiones (M6-02)", () => {
 
   describe("MetricRejection y SearchEvent", () => {
     it("una fila por tenant, dia y motivo; la capa debe ser la del motivo (CHECKs)", async () => {
-      const insert = (reason: string, layer: number | null, count = 1, day = "2026-11-20") =>
+      // Días fijos y lejanos: el seed de la base de pruebas inserta rechazos del día actual.
+      const insert = (reason: string, layer: number | null, count = 1, day = "2001-01-01") =>
         migrator.query(
           `INSERT INTO "MetricRejection" ("tenantId","day","reason","layer","count") VALUES ($1,$2,$3,$4,$5)`,
           [seed.a.id, day, reason, layer, count],
         );
       await insert("bot_user_agent", 3);
       await expectSqlState(insert("bot_user_agent", 3), "23505");
-      await insert("bot_user_agent", 3, 1, "2026-11-21");
-      await expectSqlState(insert("spam_referrer", 3, 1, "2026-11-22"), "23514");
-      await expectSqlState(insert("duplicate", 4, 1, "2026-11-22"), "23514");
-      await expectSqlState(insert("invalid_payload", null, -1, "2026-11-22"), "23514");
-      await expectSqlState(insert("inventado", null, 1, "2026-11-22"), "23514");
-      await insert("visitor_rate_exceeded", 4, 5, "2026-11-22");
-      await insert("duplicate", null, 1, "2026-11-22");
+      await insert("bot_user_agent", 3, 1, "2001-01-02");
+      await expectSqlState(insert("spam_referrer", 3, 1, "2001-01-03"), "23514");
+      await expectSqlState(insert("duplicate", 4, 1, "2001-01-03"), "23514");
+      await expectSqlState(insert("invalid_payload", null, -1, "2001-01-03"), "23514");
+      await expectSqlState(insert("inventado", null, 1, "2001-01-03"), "23514");
+      await insert("visitor_rate_exceeded", 4, 5, "2001-01-03");
+      await insert("duplicate", null, 1, "2001-01-03");
     });
 
     it("SearchEvent: CHECKs de filtros, precios, cantidades y hash", async () => {
