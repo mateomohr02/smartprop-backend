@@ -5,6 +5,7 @@ import { createTicketService } from "./ticket.js";
 
 const SECRET = "s".repeat(48);
 const USER = "11111111-1111-4111-8111-111111111111";
+const BH = "h".repeat(43);
 const TENANT = "22222222-2222-4222-8222-222222222222";
 
 function setup(ttlSeconds = 60) {
@@ -15,21 +16,28 @@ function setup(ttlSeconds = 60) {
 describe("ticket de traspaso de Google (D28)", () => {
   it("emite y verifica: lleva usuario y tenant, sin otros datos", () => {
     const { tickets } = setup();
-    const verified = tickets.verify(tickets.issue({ userId: USER, tenantId: TENANT }));
-    expect(verified).toMatchObject({ userId: USER, tenantId: TENANT });
+    const verified = tickets.verify(tickets.issue({ userId: USER, tenantId: TENANT, bh: BH }));
+    expect(verified).toMatchObject({ userId: USER, tenantId: TENANT, bh: BH });
     expect(verified?.nonce).toHaveLength(22);
   });
 
   it("cada ticket tiene un nonce distinto", () => {
     const { tickets } = setup();
-    const a = tickets.verify(tickets.issue({ userId: USER, tenantId: TENANT }));
-    const b = tickets.verify(tickets.issue({ userId: USER, tenantId: TENANT }));
+    const a = tickets.verify(tickets.issue({ userId: USER, tenantId: TENANT, bh: BH }));
+    const b = tickets.verify(tickets.issue({ userId: USER, tenantId: TENANT, bh: BH }));
     expect(a?.nonce).not.toBe(b?.nonce);
+  });
+
+  it("el bh va dentro de la firma: cambiarlo invalida el ticket", () => {
+    const { tickets } = setup();
+    const parts = tickets.issue({ userId: USER, tenantId: TENANT, bh: BH }).split(".");
+    parts[4] = "j".repeat(43);
+    expect(tickets.verify(parts.join("."))).toBeNull();
   });
 
   it("vence", () => {
     const { tickets, clock } = setup(60);
-    const value = tickets.issue({ userId: USER, tenantId: TENANT });
+    const value = tickets.issue({ userId: USER, tenantId: TENANT, bh: BH });
     clock.advance(59_000);
     expect(tickets.verify(value)).not.toBeNull();
     clock.advance(2_000);
@@ -38,7 +46,7 @@ describe("ticket de traspaso de Google (D28)", () => {
 
   it("rechaza una firma alterada, otro tenant, otro secreto y basura", () => {
     const { tickets, clock } = setup();
-    const value = tickets.issue({ userId: USER, tenantId: TENANT });
+    const value = tickets.issue({ userId: USER, tenantId: TENANT, bh: BH });
     const parts = value.split(".");
     expect(
       tickets.verify(
@@ -59,13 +67,13 @@ describe("ticket de traspaso de Google (D28)", () => {
       ttlSeconds: 60,
       clock,
     });
-    expect(rotated.verify(old.issue({ userId: USER, tenantId: TENANT }))).not.toBeNull();
+    expect(rotated.verify(old.issue({ userId: USER, tenantId: TENANT, bh: BH }))).not.toBeNull();
   });
 
   it("no se confunde con un desafio de 2FA ni al reves", () => {
     const { tickets, clock } = setup();
     const challenge = createChallengeService({ secrets: [SECRET], ttlSeconds: 60, clock });
-    expect(challenge.verify(tickets.issue({ userId: USER, tenantId: TENANT }))).toBeNull();
+    expect(challenge.verify(tickets.issue({ userId: USER, tenantId: TENANT, bh: BH }))).toBeNull();
     expect(tickets.verify(challenge.issue(USER).value)).toBeNull();
   });
 
@@ -73,6 +81,6 @@ describe("ticket de traspaso de Google (D28)", () => {
     const clock = new FakeClock("2026-11-21T12:00:00Z");
     expect(() => createTicketService({ secrets: ["corto"], ttlSeconds: 60, clock })).toThrow();
     const { tickets } = setup();
-    expect(() => tickets.issue({ userId: "no-uuid", tenantId: TENANT })).toThrow();
+    expect(() => tickets.issue({ userId: "no-uuid", tenantId: TENANT, bh: BH })).toThrow();
   });
 });

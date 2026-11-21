@@ -127,6 +127,8 @@ export class GoogleOidcProvider implements GoogleOAuthProvider {
         clientId: this.options.clientId,
         nonce: input.nonce,
         now: this.options.clock.now(),
+        // El texto "true" solo con endpoints propios (proveedor falso); con Google real, solo el booleano.
+        acceptTextEmailVerified: this.options.endpoints !== undefined,
       });
       return result.ok ? result.identity : null;
     } catch {

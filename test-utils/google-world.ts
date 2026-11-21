@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import request from "supertest";
 import { FakeGoogleOAuthProvider } from "../src/integrations/google-oauth/index.js";
 import { createTicketService, type TicketService } from "../src/shared/jwt/index.js";
@@ -8,6 +8,10 @@ export const APP_BASE_URL = "https://panel.example.test";
 export const FAILURE_URL = `${APP_BASE_URL}/smartprop/ingresar?error=google`;
 export const SUCCESS_PREFIX = `${APP_BASE_URL}/smartprop/sesion/google?ticket=`;
 const TICKET_SECRET = "t".repeat(48);
+
+/** `bh` = SHA-256 (base64url) del `binding` que el panel deja en la cookie `sp_google_bind` de SU navegador. */
+export const bhOf = (binding: string): string =>
+  createHash("sha256").update(binding).digest("base64url");
 
 export interface GoogleIdentityInput {
   email: string;
@@ -29,14 +33,22 @@ export interface GoogleWorld {
     identity: GoogleIdentityInput,
     overrides?: CallbackOverrides,
   ): Promise<request.Response>;
-  start(): Promise<{ response: request.Response; state: string; cookie: string }>;
+  /** Binding (secreto de la cookie del panel) del ultimo `start`/`signInWithGoogle`: lo que el panel manda al canjear. */
+  lastBinding: string;
+  /**
+   * Inicio como lo haria el panel: genera un `binding` nuevo y manda su hash como `bh`. `bh: null` lo omite; un texto lo manda tal cual.
+   */
+  start(options?: {
+    bh?: string | null;
+  }): Promise<{ response: request.Response; state: string; cookie: string }>;
   callback(input: {
     code?: string;
     state?: string;
     cookie?: string;
     extraQuery?: Record<string, string>;
   }): Promise<request.Response>;
-  exchange(ticket: string, origin?: string): Promise<request.Response>;
+  /** Canje como el servidor del panel: `binding` por defecto el del ultimo inicio; `null` lo omite. */
+  exchange(ticket: string, origin?: string, binding?: string | null): Promise<request.Response>;
   /** Ticket de un callback exitoso. */
   ticketOf(response: request.Response): string;
   /** Reinicia el proveedor y la app (despues de `h.reset()`). */
@@ -72,8 +84,13 @@ export async function startGoogleWorld(
   };
   world.rebuild();
 
-  world.start = async () => {
-    const response = await request(world.app).get("/api/v1/auth/google/start");
+  world.lastBinding = "";
+  world.start = async (options = {}) => {
+    const binding = randomBytes(32).toString("base64url");
+    world.lastBinding = binding;
+    const bh = options.bh === undefined ? bhOf(binding) : options.bh;
+    const url = bh === null ? "/api/v1/auth/google/start" : `/api/v1/auth/google/start?bh=${bh}`;
+    const response = await request(world.app).get(url);
     const cookie = /sp_google=([^;]*)/.exec(String(response.headers["set-cookie"]))?.[1] ?? "";
     const state = world.provider.lastRequest?.state ?? "";
     return { response, state, cookie };
@@ -105,9 +122,10 @@ export async function startGoogleWorld(
     });
   };
 
-  world.exchange = (ticket, origin) => {
+  world.exchange = (ticket, origin, binding) => {
     const req = request(world.app).post("/api/v1/auth/google/exchange");
-    return (origin ? req.set("Origin", origin) : req).send({ ticket });
+    const body = binding === null ? { ticket } : { ticket, binding: binding ?? world.lastBinding };
+    return (origin ? req.set("Origin", origin) : req).send(body);
   };
 
   world.ticketOf = (response) => {

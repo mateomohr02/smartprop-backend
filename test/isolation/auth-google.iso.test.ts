@@ -193,4 +193,23 @@ describe("aislamiento · inicio de sesion con Google (D28)", () => {
       ).rowCount,
     ).toBe(0);
   });
+
+  it("login CSRF: el ticket de A canjeado con el binding de otro navegador da 401, no abre sesion y no se quema", async () => {
+    await w.h.reset();
+    w.rebuild();
+    const ticket = w.ticketOf(
+      await w.signInWithGoogle({ email: w.h.seed.a.ownerEmail, sub: "sub-a" }),
+    );
+    const victimBinding = w.lastBinding;
+    await w.start(); // el atacante inicia su propio flujo: otro binding
+    const before = (await w.h.migrator.query(`SELECT count(*)::int AS n FROM "RefreshToken"`))
+      .rows[0].n;
+    const stolen = await w.exchange(ticket, undefined, w.lastBinding);
+    expect(stolen.status).toBe(401);
+    expect(stolen.headers["set-cookie"]).toBeUndefined();
+    expect(
+      (await w.h.migrator.query(`SELECT count(*)::int AS n FROM "RefreshToken"`)).rows[0].n,
+    ).toBe(before);
+    expect((await w.exchange(ticket, undefined, victimBinding)).status).toBe(200);
+  });
 });

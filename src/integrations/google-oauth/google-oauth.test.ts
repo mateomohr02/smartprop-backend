@@ -8,7 +8,7 @@ import {
 } from "../../../test-utils/google-id-token.js";
 import { FakeClock } from "../../shared/clock/index.js";
 import { FakeGoogleOAuthProvider } from "./fake-google-oauth.js";
-import { GoogleOidcProvider } from "./google-oidc-provider.js";
+import { endpointsFromBase, GoogleOidcProvider } from "./google-oidc-provider.js";
 import { JwksCache, verifyIdToken, type IdTokenRejection } from "./id-token.js";
 
 const NOW = new Date("2026-11-21T12:00:00Z");
@@ -37,12 +37,23 @@ describe("verifyIdToken (D28)", () => {
     });
   });
 
-  it("acepta el iss sin esquema que tambien publica Google y email_verified como texto 'true'", async () => {
-    const token = signToken(
-      validClaims(nowSeconds, { iss: "accounts.google.com", email_verified: "true" }),
-      key,
-    );
+  it("acepta el iss sin esquema que tambien publica Google", async () => {
+    const token = signToken(validClaims(nowSeconds, { iss: "accounts.google.com" }), key);
     expect(await reject(token)).toBe("ok");
+  });
+
+  it("email_verified como texto 'true': solo con el proveedor falso; por defecto (Google real) solo el booleano", async () => {
+    const token = signToken(validClaims(nowSeconds, { email_verified: "true" }), key);
+    expect(await reject(token)).toBe("email_unverified");
+    const fake = await verifyIdToken(token, lookup, { ...expected, acceptTextEmailVerified: true });
+    expect(fake.ok).toBe(true);
+    // El texto "false" y cualquier otro valor siguen rechazados aun con el proveedor falso.
+    for (const value of ["false", "yes", 1]) {
+      const bad = signToken(validClaims(nowSeconds, { email_verified: value }), key);
+      expect(
+        (await verifyIdToken(bad, lookup, { ...expected, acceptTextEmailVerified: true })).ok,
+      ).toBe(false);
+    }
   });
 
   it("rechaza una firma invalida (otra clave con la misma kid)", async () => {
@@ -285,6 +296,33 @@ describe("GoogleOidcProvider", () => {
       throw new Error("ECONNRESET con datos sensibles");
     }) as unknown as typeof fetch;
     expect(await provider(down).exchangeCode(input)).toBeNull();
+  });
+
+  it("el texto 'true' en email_verified se rechaza con Google real y se admite con endpoints propios (proveedor falso)", async () => {
+    const input = { code: "c", codeVerifier: "v", nonce: "nonce-de-prueba" };
+    const fetchFor = (iss: string) =>
+      vi.fn(async (url: string | URL | Request) =>
+        String(url).includes("/token")
+          ? new Response(
+              JSON.stringify({
+                id_token: signToken(validClaims(nowSeconds, { email_verified: "true", iss }), key),
+              }),
+            )
+          : jwksResponse([key.jwk]),
+      ) as unknown as typeof fetch;
+    const real = new GoogleOidcProvider({
+      ...options,
+      clock: new FakeClock(NOW.toISOString()),
+      fetchImpl: fetchFor(TEST_ISSUER),
+    });
+    expect(await real.exchangeCode(input)).toBeNull();
+    const fake = new GoogleOidcProvider({
+      ...options,
+      clock: new FakeClock(NOW.toISOString()),
+      fetchImpl: fetchFor("http://fake.test/google"),
+      endpoints: endpointsFromBase("http://fake.test/google"),
+    });
+    expect(await fake.exchangeCode(input)).not.toBeNull();
   });
 
   it("exige client id, secreto y redirect URI", () => {

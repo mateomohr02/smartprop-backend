@@ -4,11 +4,13 @@ import {
   TotpVerifyResponseSchema,
   apiSuccessSchema,
 } from "@smartprop/shared";
+import { randomBytes } from "node:crypto";
 import request from "supertest";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { parseSetCookies } from "../../test-utils/auth-harness.js";
 import {
   APP_BASE_URL,
+  bhOf,
   FAILURE_URL,
   SUCCESS_PREFIX,
   startGoogleWorld,
@@ -78,7 +80,7 @@ describe("Inicio de sesion con Google (D28, L12)", () => {
       );
       const exchange = await request(off)
         .post("/api/v1/auth/google/exchange")
-        .send({ ticket: "t".repeat(40) });
+        .send({ ticket: "t".repeat(40), binding: "b".repeat(43) });
       expect(exchange.status).toBe(404);
     });
   });
@@ -105,13 +107,39 @@ describe("Inicio de sesion con Google (D28, L12)", () => {
           "Path=/api/v1/auth/google",
         ]),
       );
-      const [state, nonce, verifier] = cookie.split(".");
+      const [state, nonce, verifier, bh] = cookie.split(".");
+      // Cuarto segmento: el `bh` que mando el panel (hash del binding de SU navegador).
+      expect(bh).toBe(bhOf(w.lastBinding));
       expect(state).toBe(request_.state);
       expect(nonce).toBe(request_.nonce);
       // El challenge de la URL es el SHA-256 del verifier de la cookie (PKCE).
       expect(request_.codeChallenge).toBe(
         (await import("node:crypto")).createHash("sha256").update(verifier!).digest("base64url"),
       );
+    });
+
+    it("exige bh (SHA-256 base64url de 43 caracteres): sin bh o mal formado redirige al fallo, sin cookie y sin llamar a Google", async () => {
+      w.provider.lastRequest = null;
+      for (const bh of [
+        null,
+        "",
+        "corto",
+        "b".repeat(42),
+        "b".repeat(44),
+        "b".repeat(42) + "=",
+        "b".repeat(42) + ".",
+      ]) {
+        const { response } = await w.start({ bh });
+        expect(response.status, String(bh)).toBe(302);
+        expect(response.headers.location, String(bh)).toBe(FAILURE_URL);
+        expect(response.headers["set-cookie"], String(bh)).toBeUndefined();
+        expect(w.provider.lastRequest, String(bh)).toBeNull();
+      }
+      // Valores repetidos o en forma de arreglo tampoco sirven.
+      const dup = await request(w.app).get(
+        `/api/v1/auth/google/start?bh=${"b".repeat(43)}&bh=${"c".repeat(43)}`,
+      );
+      expect(dup.headers.location).toBe(FAILURE_URL);
     });
 
     it("cada inicio genera valores distintos", async () => {
@@ -411,20 +439,92 @@ describe("Inicio de sesion con Google (D28, L12)", () => {
     });
 
     it("un ticket con el tenant de otro (aunque este bien firmado) no abre sesion: RLS lo oculta", async () => {
-      const forged = w.tickets.issue({ userId: w.h.seed.a.ownerId, tenantId: w.h.seed.b.id });
-      expect((await w.exchange(forged)).status).toBe(401);
+      const binding = randomBytes(32).toString("base64url");
+      const forged = w.tickets.issue({
+        userId: w.h.seed.a.ownerId,
+        tenantId: w.h.seed.b.id,
+        bh: bhOf(binding),
+      });
+      expect((await w.exchange(forged, undefined, binding)).status).toBe(401);
     });
 
     it("un ticket de un superadmin (aunque este bien firmado) no abre sesion", async () => {
       // El superadmin no tiene tenant: no hay ticket posible; con un tenant cualquiera tampoco encuentra la fila.
-      const forged = w.tickets.issue({ userId: w.h.seed.superadminId, tenantId: w.h.seed.a.id });
-      expect((await w.exchange(forged)).status).toBe(401);
+      const binding = randomBytes(32).toString("base64url");
+      const forged = w.tickets.issue({
+        userId: w.h.seed.superadminId,
+        tenantId: w.h.seed.a.id,
+        bh: bhOf(binding),
+      });
+      expect((await w.exchange(forged, undefined, binding)).status).toBe(401);
     });
 
     it("solo lo llama el servidor del panel: un Origin ajeno da 403 y el del panel o ninguno, no", async () => {
       const ticket = w.ticketOf(await w.signInWithGoogle(ownerA()));
       expect((await w.exchange(ticket, "https://evil.example")).status).toBe(403);
       expect((await w.exchange(ticket, "http://panel.test")).status).toBe(200);
+    });
+
+    describe("binding al navegador (anti login CSRF)", () => {
+      const login401 = async () =>
+        (
+          await request(w.app)
+            .post("/api/v1/auth/login")
+            .send({ email: w.h.seed.a.ownerEmail, password: "incorrecta" })
+        ).body;
+
+      it("flujo normal: el ticket se canjea con el binding del navegador que inicio el flujo", async () => {
+        const ticket = w.ticketOf(await w.signInWithGoogle(ownerA()));
+        expect((await w.exchange(ticket)).status).toBe(200);
+      });
+
+      it("sin binding: 422 de validacion, no abre sesion y el ticket sigue sirviendo", async () => {
+        const ticket = w.ticketOf(await w.signInWithGoogle(ownerA()));
+        const res = await w.exchange(ticket, undefined, null);
+        expect(res.status).toBe(422);
+        expect(res.headers["set-cookie"]).toBeUndefined();
+        expect((await w.exchange(ticket)).status).toBe(200);
+      });
+
+      it("binding mal formado: 422", async () => {
+        const ticket = w.ticketOf(await w.signInWithGoogle(ownerA()));
+        for (const binding of ["", "corto", "b".repeat(44), "b".repeat(42) + "!"]) {
+          expect((await w.exchange(ticket, undefined, binding)).status, binding).toBe(422);
+        }
+      });
+
+      it("binding ajeno (de otro navegador): el mismo 401 generico, sin cookies y SIN consumir el ticket de la victima", async () => {
+        const victimTicket = w.ticketOf(await w.signInWithGoogle(ownerA()));
+        const victimBinding = w.lastBinding;
+        // El atacante inicio su propio flujo (otro binding) y quiere canjear el ticket de la victima.
+        await w.start();
+        const attackerBinding = w.lastBinding;
+        expect(attackerBinding).not.toBe(victimBinding);
+        const generic = await login401();
+        const stolen = await w.exchange(victimTicket, undefined, attackerBinding);
+        expect(stolen.status).toBe(401);
+        expect(stolen.body).toEqual(generic);
+        expect(stolen.headers["set-cookie"]).toBeUndefined();
+        expect(
+          (
+            await w.h.migrator.query(`SELECT 1 FROM "RefreshToken" WHERE "userId" = $1`, [
+              w.h.seed.a.ownerId,
+            ])
+          ).rowCount,
+        ).toBe(0);
+        // Un binding bien formado pero aleatorio tambien.
+        expect(
+          (await w.exchange(victimTicket, undefined, randomBytes(32).toString("base64url"))).status,
+        ).toBe(401);
+        // El ticket de la victima no se quemo: con SU binding entra.
+        expect((await w.exchange(victimTicket, undefined, victimBinding)).status).toBe(200);
+      });
+
+      it("el hash del binding no es el binding: mandar el bh del ticket como binding no sirve", async () => {
+        const ticket = w.ticketOf(await w.signInWithGoogle(ownerA()));
+        const bh = ticket.split(".")[4]!;
+        expect((await w.exchange(ticket, undefined, bh)).status).toBe(401);
+      });
     });
 
     it("un cuerpo sin ticket valido es 422", async () => {

@@ -39,6 +39,8 @@ export interface IdTokenExpectations {
   now: Date;
   /** Tolerancia de reloj (segundos) para `exp` e `iat`. */
   clockSkewSeconds?: number;
+  /** Solo el proveedor OIDC falso: acepta `email_verified: "true"` (texto). Con Google real solo vale el booleano `true`. */
+  acceptTextEmailVerified?: boolean;
 }
 
 /** Claves publicas indexadas por `kid`. */
@@ -59,9 +61,9 @@ function decodeJson(segment: string): Record<string, unknown> | null {
   }
 }
 
-function isVerified(value: unknown): boolean {
-  // Google manda un booleano en el `id_token`; algunos proveedores compatibles mandan el texto "true".
-  return value === true || value === "true";
+function isVerified(value: unknown, allowText: boolean): boolean {
+  // Google manda un booleano en el `id_token`. El texto "true" solo se acepta con el proveedor falso (demo y E2E).
+  return value === true || (allowText && value === "true");
 }
 
 export async function verifyIdToken(
@@ -127,7 +129,8 @@ export async function verifyIdToken(
   if (typeof claims.email !== "string" || claims.email.length === 0 || claims.email.length > 320) {
     return fail("email");
   }
-  if (!isVerified(claims.email_verified)) return fail("email_unverified");
+  if (!isVerified(claims.email_verified, expected.acceptTextEmailVerified === true))
+    return fail("email_unverified");
 
   return {
     ok: true,

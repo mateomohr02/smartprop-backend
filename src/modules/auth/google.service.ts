@@ -52,7 +52,11 @@ export interface GoogleStart {
 }
 
 export interface GoogleLoginService {
-  start(): GoogleStart;
+  /**
+   * Inicia el flujo. `bh` es el SHA-256 (base64url) del `binding` que el panel dejo en una cookie del navegador: va dentro de la
+   * cookie `sp_google` y despues dentro del ticket. `null` si falta o esta mal formado (no se inicia nada).
+   */
+  start(bh: string | undefined): GoogleStart | null;
   /**
    * Procesa el regreso de Google. Devuelve el ticket para el panel, o lanza el 401 generico ante CUALQUIER rechazo
    * (cookie ausente o alterada, `state` distinto, codigo invalido, `id_token` invalido, email no verificado, usuario
@@ -64,7 +68,7 @@ export interface GoogleLoginService {
     cookie: string | undefined;
   }): Promise<{ ticket: string }>;
   /** Canjea el ticket (un solo uso) por la sesion. 401 generico si no sirve. */
-  exchange(ticket: string): Promise<IssuedSession>;
+  exchange(ticket: string, binding: string): Promise<IssuedSession>;
   /** URL absoluta (en el origen del panel configurado) a la que se manda al navegador tras un callback exitoso. */
   successUrl(ticket: string): string;
   /** URL absoluta (en el origen del panel configurado) para cualquier fallo. */
@@ -106,24 +110,25 @@ export function createGoogleLoginService(deps: GoogleLoginServiceDeps): GoogleLo
   type LinkOutcome = { kind: "ok"; userId: string; tenantId: string } | { kind: "rejected" };
 
   return {
-    start() {
+    start(bh) {
+      if (typeof bh !== "string" || !B64URL_43.test(bh)) return null;
       const state = randomBytes(32).toString("base64url");
       const nonce = randomBytes(32).toString("base64url");
       const verifier = randomBytes(32).toString("base64url");
       const codeChallenge = createHash("sha256").update(verifier).digest("base64url");
       return {
         redirectUrl: provider.authorizationUrl({ state, nonce, codeChallenge }),
-        cookieValue: `${state}.${nonce}.${verifier}`,
+        cookieValue: `${state}.${nonce}.${verifier}.${bh}`,
       };
     },
 
     async handleCallback({ code, state, cookie }) {
-      // 1. La cookie (state.nonce.verifier) debe estar y venir bien formada; el `state` de la URL debe coincidir.
+      // 1. La cookie (state.nonce.verifier.bh) debe estar y venir bien formada; el `state` de la URL debe coincidir.
       const parts = (cookie ?? "").split(".");
-      if (parts.length !== 3 || !parts.every((part) => B64URL_43.test(part))) {
+      if (parts.length !== 4 || !parts.every((part) => B64URL_43.test(part))) {
         throw invalidCredentials();
       }
-      const [cookieState, nonce, codeVerifier] = parts as [string, string, string];
+      const [cookieState, nonce, codeVerifier, bh] = parts as [string, string, string, string];
       if (typeof state !== "string" || !sameText(state, cookieState)) throw invalidCredentials();
       if (typeof code !== "string" || code.length === 0 || code.length > MAX_CODE_LENGTH) {
         throw invalidCredentials();
@@ -189,12 +194,17 @@ export function createGoogleLoginService(deps: GoogleLoginServiceDeps): GoogleLo
       }
       if (outcome.kind !== "ok") throw invalidCredentials();
 
-      return { ticket: ticket.issue({ userId: outcome.userId, tenantId: outcome.tenantId }) };
+      return { ticket: ticket.issue({ userId: outcome.userId, tenantId: outcome.tenantId, bh }) };
     },
 
-    async exchange(value) {
+    async exchange(value, binding) {
       const verified = ticket.verify(value);
       if (!verified) throw invalidCredentials();
+      // Anti login CSRF: el ticket solo se canjea desde el navegador que inicio el flujo (su `binding` hasheado coincide con
+      // el `bh` firmado dentro del ticket). Va ANTES de consumir el nonce: un canje ajeno no quema el ticket de la victima.
+      if (!B64URL_43.test(binding)) throw invalidCredentials();
+      const expectedBh = createHash("sha256").update(binding).digest("base64url");
+      if (!sameText(expectedBh, verified.bh)) throw invalidCredentials();
       // Un ticket sirve UNA vez: el nonce se consume antes de abrir la sesion y se confirma aunque lo demas falle.
       if (!(await claimTicket(verified.nonce, verified.expiresAt))) throw invalidCredentials();
       const issued = await auth.openSessionForUser({

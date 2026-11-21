@@ -42,10 +42,15 @@ export function createGoogleController(deps: GoogleControllerDeps) {
       sendResponse(res, 200, body);
     }),
 
-    start: catchAsync((_req, res) => {
+    start: catchAsync((req, res) => {
       if (!google) throw notFound();
-      const started = google.start();
       noStore(res);
+      // Sin `bh` valido (el binding del navegador, calculado por el panel) no se inicia nada: mismo destino de fallo.
+      const started = google.start(queryText(req, "bh"));
+      if (!started) {
+        res.redirect(302, google.failureUrl());
+        return;
+      }
       setCookie(res, "google", started.cookieValue, GOOGLE_COOKIE_MAX_AGE_SECONDS);
       res.redirect(302, started.redirectUrl);
     }),
@@ -83,8 +88,8 @@ export function createGoogleController(deps: GoogleControllerDeps) {
 
     exchange: catchAsync(async (req, res) => {
       if (!google) throw notFound();
-      const { ticket } = req.body as GoogleExchangeInput;
-      const issued = await google.exchange(ticket);
+      const { ticket, binding } = req.body as GoogleExchangeInput;
+      const issued = await google.exchange(ticket, binding);
       deps.setSessionCookies(res, issued);
       sendResponse(res, 200, issued.response);
     }),

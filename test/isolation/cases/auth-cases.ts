@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import request from "supertest";
 import {
   cookieHeader,
@@ -628,12 +628,20 @@ const transferOwnership: CustomCase = {
 
 const GOOGLE_FAILURE = "https://panel.example.test/smartprop/ingresar?error=google";
 
+/** Binding (secreto de la cookie del panel) del ultimo `googleCallback`; `bh` es su SHA-256 en base64url. */
+let lastGoogleBinding = "";
+const bhOfBinding = (binding: string): string =>
+  createHash("sha256").update(binding).digest("base64url");
+
 /** Inicio + callback con una identidad de Google (proveedor falso). Devuelve la respuesta del callback. */
 async function googleCallback(
   world: IsolationWorld,
   identity: { email: string; sub: string; emailVerified?: boolean },
 ): Promise<request.Response> {
-  const started = await request(world.app).get("/api/v1/auth/google/start");
+  lastGoogleBinding = randomBytes(32).toString("base64url");
+  const started = await request(world.app).get(
+    `/api/v1/auth/google/start?bh=${bhOfBinding(lastGoogleBinding)}`,
+  );
   const cookie = /sp_google=([^;]*)/.exec(String(started.headers["set-cookie"]))?.[1] ?? "";
   const state = world.google.provider.lastRequest?.state ?? "";
   const code = randomBytes(12).toString("base64url");
@@ -677,7 +685,9 @@ const googleStart: CustomCase = {
     const beforeB = await bState(world);
     // El inicio no recibe tenant ni usuario: ni la query ni los headers lo cambian.
     const res = await request(world.app)
-      .get(`/api/v1/auth/google/start?tenantId=${world.seed.b.id}&email=${world.seed.b.ownerEmail}`)
+      .get(
+        `/api/v1/auth/google/start?bh=${bhOfBinding(randomBytes(32).toString("base64url"))}&tenantId=${world.seed.b.id}&email=${world.seed.b.ownerEmail}`,
+      )
       .set("X-Tenant-Id", world.seed.b.id);
     if (res.status !== 302) out.push(`inicio: respondio ${res.status}, se esperaba 302`);
     leaks(
@@ -686,6 +696,21 @@ const googleStart: CustomCase = {
       world,
       out,
     );
+    // Sin `bh` valido no se inicia nada: redireccion de fallo, sin cookie.
+    for (const bh of ["", "corto", "b".repeat(44)]) {
+      const bad = await request(world.app).get(`/api/v1/auth/google/start?bh=${bh}`);
+      if (
+        bad.status !== 302 ||
+        bad.headers.location !== GOOGLE_FAILURE ||
+        bad.headers["set-cookie"]
+      ) {
+        out.push(`inicio con bh "${bh}": debia redirigir al fallo sin cookie`);
+      }
+    }
+    const missing = await request(world.app).get("/api/v1/auth/google/start");
+    if (missing.headers.location !== GOOGLE_FAILURE || missing.headers["set-cookie"]) {
+      out.push("inicio sin bh: debia redirigir al fallo sin cookie");
+    }
     const changed = diffSnapshots(beforeB, await bState(world));
     if (changed.length > 0) out.push(`inicio: el tenant B CAMBIO: ${changed.join(", ")}`);
     return out;
@@ -762,33 +787,39 @@ const googleExchange: CustomCase = {
   async run(world) {
     const out: string[] = [];
     await world.reset();
-    const exchange = (ticket: string) =>
-      request(world.app).post("/api/v1/auth/google/exchange").send({ ticket });
+    const exchange = (ticket: string, binding: string) =>
+      request(world.app).post("/api/v1/auth/google/exchange").send({ ticket, binding });
 
     const real = googleTicketOf(
       await googleCallback(world, { email: world.seed.a.ownerEmail, sub: "iso-sub-x" }),
     );
     if (!real) return ["el callback de preparacion no entrego ticket"];
+    const realBinding = lastGoogleBinding;
     const beforeB = await bState(world);
     const { tickets } = world.google;
     const bad = await post(world, PATHS.login, {
       email: world.seed.a.ownerEmail,
       password: `incorrecta-${randomBytes(4).toString("hex")}`,
     });
+    const forgedBinding = randomBytes(32).toString("base64url");
+    const bh = bhOfBinding(forgedBinding);
     const forged: [string, string][] = [
       [
         "tenant cruzado",
-        tickets.issue({ userId: world.seed.a.ownerId, tenantId: world.seed.b.id }),
+        tickets.issue({ userId: world.seed.a.ownerId, tenantId: world.seed.b.id, bh }),
       ],
       [
         "usuario de B con el tenant de A",
-        tickets.issue({ userId: world.seed.b.ownerId, tenantId: world.seed.a.id }),
+        tickets.issue({ userId: world.seed.b.ownerId, tenantId: world.seed.a.id, bh }),
       ],
-      ["superadmin", tickets.issue({ userId: world.seed.superadminId, tenantId: world.seed.a.id })],
+      [
+        "superadmin",
+        tickets.issue({ userId: world.seed.superadminId, tenantId: world.seed.a.id, bh }),
+      ],
       ["basura", "x".repeat(60)],
     ];
     for (const [label, ticket] of forged) {
-      const res = await exchange(ticket);
+      const res = await exchange(ticket, forgedBinding);
       if (
         res.status !== 401 ||
         JSON.stringify(res.body) !== JSON.stringify(bad.body) ||
@@ -799,13 +830,25 @@ const googleExchange: CustomCase = {
         );
       }
     }
-    const good = await exchange(real);
+    // Anti login CSRF: el ticket de A canjeado con el binding de OTRO navegador da el 401 generico y NO se quema.
+    const stolen = await exchange(real, forgedBinding);
+    if (
+      stolen.status !== 401 ||
+      JSON.stringify(stolen.body) !== JSON.stringify(bad.body) ||
+      stolen.headers["set-cookie"] !== undefined
+    ) {
+      out.push(
+        `intercambio con binding ajeno: debia ser el 401 generico sin cookies (respondio ${stolen.status})`,
+      );
+    }
+    const good = await exchange(real, realBinding);
     if (good.status !== 200) out.push(`intercambio valido: respondio ${good.status}`);
     else if (tokenTenant(parseSetCookies(good).sp_access?.value ?? "") !== world.seed.a.id) {
       out.push("intercambio de A: la sesion no es del tenant A");
     }
     leaks("intercambio de A", good.text, world, out);
-    if ((await exchange(real)).status !== 401) out.push("el ticket se pudo usar dos veces");
+    if ((await exchange(real, realBinding)).status !== 401)
+      out.push("el ticket se pudo usar dos veces");
     if (diffSnapshots(beforeB, await bState(world)).length > 0) {
       out.push("intercambio: el tenant B CAMBIO");
     }
