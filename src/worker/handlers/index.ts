@@ -7,6 +7,7 @@ import { createBillingEmailHandler } from "./billing-email.handler.js";
 import { createExportHandler } from "./export.handler.js";
 import type { ExportStorage } from "../../integrations/export-storage/index.js";
 import { createEmailHandler } from "./email.handler.js";
+import { AuthEmailPayloadSchema, createAuthEmailHandler } from "./auth-email.handler.js";
 
 export interface EmailHandlersDeps {
   sequelize: Sequelize;
@@ -20,13 +21,17 @@ export interface EmailHandlersDeps {
   confirmationPerTenantPerHour: number;
   /** Tope de confirmaciones por destinatario canonico y por dia (por defecto 3). */
   confirmationPerRecipientPerDay?: number;
+  /** Origen publico de `apps/smartprop` (sin ruta): base de los enlaces de invitacion y recuperacion (D29). */
+  appBaseUrl: string;
+  /** Solo pruebas: vigencia del token de invitacion y recuperacion (por defecto 30 minutos, D29). */
+  authTokenTtlMs?: number;
   /** `ADMIN_ALERT_EMAIL` ya separado en direcciones. */
   adminAlertRecipients: readonly string[];
   /** Almacen de las exportaciones a pedido (M8-04): real con Cloudinary, falso en memoria sin credenciales. */
   exportStorage?: ExportStorage | undefined;
 }
 
-/** Registra los handlers de `email` (leads, L03) y `admin_alert` (D21.1) en el registro del worker. */
+/** Registra los handlers de `email` (leads L03, facturacion L11, cuenta D29) y `admin_alert` (D21.1) en el registro del worker. */
 export function registerEmailHandlers(registry: HandlerRegistry, deps: EmailHandlersDeps): void {
   const leadEmail = createEmailHandler({
     sequelize: deps.sequelize,
@@ -46,9 +51,21 @@ export function registerEmailHandlers(registry: HandlerRegistry, deps: EmailHand
     logger: deps.logger,
     fromAddress: deps.fallbackFromAddress,
   });
-  registry.register("email", (job) =>
-    BillingEmailPayloadSchema.safeParse(job.payload).success ? billingEmail(job) : leadEmail(job),
-  );
+  // D29: invitacion de usuario y recuperacion de contrasena. El token lo genera el handler al enviar.
+  const authEmail = createAuthEmailHandler({
+    sequelize: deps.sequelize,
+    sender: deps.sender,
+    logger: deps.logger,
+    fromAddress: deps.fallbackFromAddress,
+    appBaseUrl: deps.appBaseUrl,
+    ...(deps.authTokenTtlMs !== undefined ? { tokenTtlMs: deps.authTokenTtlMs } : {}),
+  });
+  registry.register("email", (job) => {
+    if (AuthEmailPayloadSchema.safeParse(job.payload).success) return authEmail(job);
+    return BillingEmailPayloadSchema.safeParse(job.payload).success
+      ? billingEmail(job)
+      : leadEmail(job);
+  });
   if (deps.exportStorage) {
     registry.register(
       "export",

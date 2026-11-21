@@ -687,6 +687,24 @@ const WorkerEnvSchema = z
           .filter((address) => address.length > 0),
       )
       .pipe(z.array(z.email()).max(10)),
+    /**
+     * Origen publico de `apps/smartprop` (`https://smartbusiness.ar`), sin ruta, consulta ni credenciales: base de los enlaces
+     * `/smartprop/invitacion` y `/smartprop/restablecer` de los emails de cuenta (D29). Obligatoria y https en produccion.
+     */
+    APP_BASE_URL: z
+      .url()
+      .refine((value) => {
+        const url = new URL(value);
+        return (
+          /^https?:$/.test(url.protocol) &&
+          url.pathname === "/" &&
+          !url.search &&
+          !url.hash &&
+          !url.username &&
+          !url.password
+        );
+      }, "debe ser un origen http(s) sin ruta, consulta ni credenciales (ej. https://smartbusiness.ar)")
+      .optional(),
     /** Tope de cada llamada al proveedor de email (ms); debe ser menor que `WORKER_LEASE_MS`. */
     EMAIL_TIMEOUT_MS: PositiveInt(10_000),
     /** Tope de confirmaciones al visitante por inmobiliaria y por hora (L03); las que exceden no se envian. */
@@ -730,6 +748,14 @@ const WorkerEnvSchema = z
     }
     if (env.ADMIN_ALERT_EMAIL.length === 0) {
       missing("ADMIN_ALERT_EMAIL", "es obligatoria en produccion");
+    }
+    if (!env.APP_BASE_URL) {
+      missing(
+        "APP_BASE_URL",
+        "es obligatoria en produccion (base de los enlaces de los emails de cuenta)",
+      );
+    } else if (!env.APP_BASE_URL.startsWith("https://")) {
+      missing("APP_BASE_URL", "en produccion debe ser https");
     }
     if (env.EMAIL_SENDER) missing("EMAIL_SENDER", "no se admite en produccion (usa Resend real)");
     if (!env.MP_ACCESS_TOKEN) missing("MP_ACCESS_TOKEN", "es obligatoria en produccion");

@@ -340,6 +340,7 @@ describe("modulo commercial (M10-02)", () => {
         fallbackFromAddress: "avisos@smartprop.example.com",
         confirmationPerTenantPerHour: 60,
         adminAlertRecipients: ["alertas@smartprop.example.com"],
+        appBaseUrl: "https://app.example.com",
       });
       const runner = createOutboxRunner({
         sequelize: w.h.sequelize,

@@ -194,6 +194,7 @@ describe("handler de admin_alert", () => {
       fallbackFromAddress: FROM,
       confirmationPerTenantPerHour: 60,
       adminAlertRecipients: [TO],
+      appBaseUrl: "https://app.example.com",
     };
     registerEmailHandlers(registry, deps);
     expect(registry.has("admin_alert")).toBe(true);

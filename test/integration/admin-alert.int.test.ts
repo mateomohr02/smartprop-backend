@@ -46,6 +46,7 @@ describe("worker · handler de admin_alert (outbox, runOnce)", () => {
       fallbackFromAddress: FROM,
       confirmationPerTenantPerHour: 60,
       adminAlertRecipients: recipients,
+      appBaseUrl: "https://app.example.com",
     });
     return createOutboxRunner({
       sequelize: h.sequelize,

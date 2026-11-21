@@ -105,6 +105,7 @@ describe("worker · revalidacion L08, reasignacion de barrios y barrido de huerf
       fallbackFromAddress: "avisos@smartprop.example.com",
       confirmationPerTenantPerHour: 60,
       adminAlertRecipients: ["alertas@smartprop.example.com"],
+      appBaseUrl: "https://app.example.com",
     });
     return createOutboxRunner({
       sequelize: h.sequelize,

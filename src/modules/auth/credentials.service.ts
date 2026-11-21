@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import type { Logger } from "pino";
-import { Op, type Sequelize } from "sequelize";
+import type { Sequelize } from "sequelize";
 import { InvitationModel } from "../../db/models/invitation.model.js";
 import { PasswordResetTokenModel } from "../../db/models/password-reset-token.model.js";
 import { TenantModel } from "../../db/models/tenant.model.js";
@@ -10,7 +10,6 @@ import { createLookups, type Lookups } from "../../db/lookups/index.js";
 import type { Clock } from "../../shared/clock/index.js";
 import {
   exceedsPasswordBytes,
-  generateOpaqueToken,
   hashPassword,
   hashToken,
   PASSWORD_MAX_BYTES,
@@ -22,6 +21,7 @@ import { writeAudit } from "./audit.js";
 import type { AuthConfig } from "./auth.config.js";
 import { createDurationPadding, type DurationPadding } from "./duration-padding.js";
 import { revokeAllSessions } from "./session.repository.js";
+import { issueInvitationTokenInContext, issuePasswordResetTokenInContext } from "./token-issuer.js";
 
 const FIVE_MINUTES_MS = 5 * 60 * 1000;
 
@@ -70,7 +70,7 @@ export interface CredentialsService {
   requestPasswordReset(input: { email: string }): Promise<void>;
   resetPassword(input: { token: string; password: string }): Promise<void>;
   /**
-   * PUNTO DE EXTENSION para el handler del email `invitation` (otro hito). El outbox solo lleva el id de
+   * D29 · lo llama el handler del email `user_invitation` (worker). El outbox solo lleva el id de
    * la invitacion, asi que el token en claro se genera al enviar: reemplaza el hash provisional de la
    * invitacion y devuelve el valor para el enlace. `null` si ya no corresponde enviarlo.
    */
@@ -79,7 +79,7 @@ export interface CredentialsService {
     invitationId: string;
   }): Promise<IssuedToken | null>;
   /**
-   * PUNTO DE EXTENSION para el handler del email `password_reset`: genera el token (alta entropia, solo
+   * D29 · lo llama el handler del email `password_reset` (worker): genera el token (alta entropia, solo
    * se guarda el hash, vence a los 30 min, un solo uso) y deja sin efecto los anteriores sin usar.
    * `null` si el usuario ya no esta activo.
    */
@@ -252,41 +252,27 @@ export function createCredentialsService(deps: CredentialsServiceDeps): Credenti
       });
     },
 
-    // ------------------------------------------------------------ puntos de extension del email
+    // ------------------------------------------------------------ emision del token (D29)
     async issueInvitationToken({ tenantId, invitationId }) {
       return withTenantContext(sequelize, tenantId, async () => {
-        const now = clock.now();
-        const invitation = await InvitationModel.findOne({
-          where: { id: invitationId, tenantId, acceptedAt: null },
-          lock: true,
+        const issued = await issueInvitationTokenInContext({
+          tenantId,
+          invitationId,
+          now: clock.now(),
         });
-        if (!invitation || invitation.expiresAt.getTime() <= now.getTime()) return null;
-        const token = generateOpaqueToken();
-        invitation.tokenHash = hashToken(token);
-        await invitation.save();
-        return { token, expiresAt: invitation.expiresAt };
+        return issued && { token: issued.token, expiresAt: issued.expiresAt };
       });
     },
 
     async issuePasswordResetToken({ tenantId, userId }) {
       return withTenantContext(sequelize, tenantId, async () => {
-        const now = clock.now();
-        const user = await UserModel.findOne({ where: { id: userId, tenantId } });
-        if (!user?.isActive) return null;
-        // Un solo enlace vigente por usuario: los anteriores sin usar dejan de servir.
-        await PasswordResetTokenModel.update(
-          { usedAt: now },
-          { where: { tenantId, userId, usedAt: null, expiresAt: { [Op.gt]: now } } },
-        );
-        const token = generateOpaqueToken();
-        const expiresAt = new Date(now.getTime() + config.passwordResetTtlMs);
-        await PasswordResetTokenModel.create({
+        const issued = await issuePasswordResetTokenInContext({
           tenantId,
           userId,
-          tokenHash: hashToken(token),
-          expiresAt,
+          now: clock.now(),
+          ttlMs: config.passwordResetTtlMs,
         });
-        return { token, expiresAt };
+        return issued && { token: issued.token, expiresAt: issued.expiresAt };
       });
     },
   };

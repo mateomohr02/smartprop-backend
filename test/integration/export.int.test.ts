@@ -76,6 +76,7 @@ describe("exportacion de datos a pedido (M8-04)", () => {
       fallbackFromAddress: "avisos@smartprop.example.com",
       confirmationPerTenantPerHour: 60,
       adminAlertRecipients: ["alertas@smartprop.example.com"],
+      appBaseUrl: "https://app.example.com",
       exportStorage: storage,
     });
     return createOutboxRunner({

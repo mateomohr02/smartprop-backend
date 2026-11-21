@@ -29,6 +29,9 @@ import { sweepMediaOrphans } from "./jobs/sweep-media-orphans.js";
 import { sweepPreviewSessions } from "./jobs/sweep-preview-sessions.js";
 import { cronTask, createScheduler, type ScheduledTask } from "./scheduler.js";
 
+/** Solo desarrollo y pruebas: `apps/smartprop` en local (en produccion `APP_BASE_URL` es obligatoria). */
+const DEFAULT_DEV_APP_BASE_URL = "http://localhost:3001";
+
 /**
  * Entrypoint del worker (mismo codigo que la API, proceso aparte: `pnpm start:worker`). No abre puerto
  * HTTP. Procesa el outbox con `SKIP LOCKED` (seguro con varias replicas) y deja listo el lugar de los
@@ -112,6 +115,7 @@ async function main(): Promise<void> {
     confirmationPerTenantPerHour: env.LEAD_CONFIRMATION_PER_TENANT_PER_HOUR,
     confirmationPerRecipientPerDay: env.LEAD_CONFIRMATION_PER_RECIPIENT_PER_DAY,
     adminAlertRecipients: env.ADMIN_ALERT_EMAIL,
+    appBaseUrl: env.APP_BASE_URL ?? DEFAULT_DEV_APP_BASE_URL,
     exportStorage,
   });
   const runner = createOutboxRunner({

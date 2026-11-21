@@ -65,6 +65,7 @@ describe("worker · revalidacion del sitio al publicar (L07, M9-02)", () => {
       fallbackFromAddress: "avisos@smartprop.example.com",
       confirmationPerTenantPerHour: 60,
       adminAlertRecipients: ["alertas@smartprop.example.com"],
+      appBaseUrl: "https://app.example.com",
     });
     return createOutboxRunner({
       sequelize: w.h.sequelize,

@@ -165,22 +165,23 @@ despues se promueve al destino (un indice unico parcial impide dos titulares). D
 entra y la otra da `409`. El titular anterior **pierde todas sus sesiones** (debe volver a iniciar sesion, ya como
 `admin`) y ambas partes reciben un aviso por outbox.
 
-## Email por outbox (punto de extension de otro hito)
+## Email por outbox (D29)
 
-El outbox guarda solo IDs, asi que **el token en claro nunca esta en el outbox**. Los handlers de email
-(`type: "email"`) deben llamar a los servicios de este modulo para generarlo justo antes de enviar:
+El outbox guarda solo IDs, asi que **el token en claro nunca esta en el outbox**. El handler del job `email`
+(`worker/handlers/auth-email.handler.ts`) genera el token AL ENVIAR, con `token-issuer.ts` (que tambien usa
+`credentials.issue*Token`), dentro de una transaccion con el `app.tenant_id` del job:
 
-| `payload.template`      | Payload            | Que debe hacer el handler                                                                               |
-| ----------------------- | ------------------ | ------------------------------------------------------------------------------------------------------- |
-| `user_invitation`       | `{ invitationId }` | `credentials.issueInvitationToken({ tenantId, invitationId })` → arma el enlace con el `token`          |
-| `password_reset`        | `{ userId }`       | `credentials.issuePasswordResetToken({ tenantId, userId })` → enlace con el `token` (vence en 30 min)   |
-| `password_changed`      | `{ userId }`       | solo avisa que la contraseña cambio (sin enlace)                                                        |
-| `ownership_transferred` | `{ kind, userId }` | avisa a `userId` que la titularidad se transfirio; `kind` = `previous_owner` o `new_owner` (sin enlace) |
+| `payload.template` | Payload            | Que hace el handler                                                                                                        |
+| ------------------ | ------------------ | -------------------------------------------------------------------------------------------------------------------------- |
+| `user_invitation`  | `{ invitationId }` | reemplaza el hash de la invitacion (invalida el token anterior), vence a los 30 min, enlace `/smartprop/invitacion?token=` |
+| `password_reset`   | `{ userId }`       | crea el token (solo el hash), anula los anteriores sin usar, vence a los 30 min, enlace `/smartprop/restablecer?token=`    |
 
-Ademas, el job global `admin_alert` con `template: superadmin_2fa_locked` (ver "Login de superadmin") espera su handler.
+Salen de `EMAIL_FALLBACK_FROM_ADDRESS` (dominio de SmartProp, RT-09) y la base de los enlaces es `APP_BASE_URL` (origen de
+`apps/smartprop`, obligatoria y https en produccion). Si el servicio devuelve `null` (invitacion usada o vencida, usuario
+inactivo) el job termina `done` sin enviar. Reenviar una invitacion = invitar de nuevo al mismo email (`POST /users`).
 
-`tenantId` sale de `job.tenantId`. Si el servicio devuelve `null` (invitacion usada / vencida, usuario inactivo)
-el handler no envia nada.
+Sin handler todavia (fuera de D29): `password_changed` y `ownership_transferred` (avisos sin enlace) y el job global
+`admin_alert` con `template: superadmin_2fa_locked` ya tiene el suyo (`admin-alert.handler.ts`).
 
 ## Seguridad (resumen)
 

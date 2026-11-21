@@ -68,6 +68,7 @@ describe("loadWorkerEnv · emails (M5-03)", () => {
     RESEND_API_KEY: "re_test",
     EMAIL_FALLBACK_FROM_ADDRESS: "avisos@smartprop.example.com",
     ADMIN_ALERT_EMAIL: "alertas@smartprop.example.com, otro@smartprop.example.com",
+    APP_BASE_URL: "https://app.smartprop.example.com",
     MP_ACCESS_TOKEN: ["TEST", "token", "de", "prueba", "falso"].join("-"),
     CLOUDINARY_CLOUD_NAME: "nube-de-prueba",
     CLOUDINARY_API_KEY: "1".repeat(15),
@@ -135,6 +136,47 @@ describe("loadWorkerEnv · emails (M5-03)", () => {
   });
 });
 
+describe("loadWorkerEnv · APP_BASE_URL (D29)", () => {
+  const prod = {
+    ...base,
+    NODE_ENV: "production",
+    RESEND_API_KEY: "re_test",
+    EMAIL_FALLBACK_FROM_ADDRESS: "avisos@smartprop.example.com",
+    ADMIN_ALERT_EMAIL: "alertas@smartprop.example.com",
+    MP_ACCESS_TOKEN: ["TEST", "token", "de", "prueba", "falso"].join("-"),
+    CLOUDINARY_CLOUD_NAME: "nube-de-prueba",
+    CLOUDINARY_API_KEY: "1".repeat(15),
+    CLOUDINARY_API_SECRET: ["cs", "k".repeat(24)].join("-"),
+  };
+
+  it("es opcional fuera de produccion y acepta un origen", () => {
+    expect(loadWorkerEnv(base).APP_BASE_URL).toBeUndefined();
+    expect(() => loadWorkerEnv({ ...base, APP_BASE_URL: "http://localhost:3001" })).not.toThrow();
+  });
+
+  it("rechaza una ruta, consulta, fragmento, credenciales u otro esquema", () => {
+    for (const value of [
+      "https://smartbusiness.ar/smartprop",
+      "https://smartbusiness.ar/?a=1",
+      "https://smartbusiness.ar/#x",
+      "https://user:pass@smartbusiness.ar",
+      "ftp://smartbusiness.ar",
+    ]) {
+      expect(() => loadWorkerEnv({ ...base, APP_BASE_URL: value }), value).toThrow(/APP_BASE_URL/);
+    }
+  });
+
+  it("en produccion es obligatoria y https", () => {
+    expect(() => loadWorkerEnv(prod)).toThrow(/APP_BASE_URL/);
+    expect(() => loadWorkerEnv({ ...prod, APP_BASE_URL: "http://smartbusiness.ar" })).toThrow(
+      /APP_BASE_URL/,
+    );
+    expect(() =>
+      loadWorkerEnv({ ...prod, APP_BASE_URL: "https://smartbusiness.ar" }),
+    ).not.toThrow();
+  });
+});
+
 describe("loadWorkerEnv · Mercado Pago (M8-03)", () => {
   const prod = {
     ...base,
@@ -142,6 +184,7 @@ describe("loadWorkerEnv · Mercado Pago (M8-03)", () => {
     RESEND_API_KEY: "re_test",
     EMAIL_FALLBACK_FROM_ADDRESS: "avisos@smartprop.example.com",
     ADMIN_ALERT_EMAIL: "alertas@smartprop.example.com",
+    APP_BASE_URL: "https://app.smartprop.example.com",
     MP_ACCESS_TOKEN: ["TEST", "token", "de", "prueba", "falso"].join("-"),
     CLOUDINARY_CLOUD_NAME: "nube-de-prueba",
     CLOUDINARY_API_KEY: "1".repeat(15),

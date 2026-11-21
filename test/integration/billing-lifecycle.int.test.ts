@@ -310,6 +310,7 @@ describe("job billing-lifecycle (M8-04, L11)", () => {
         fallbackFromAddress: "avisos@smartprop.example.com",
         confirmationPerTenantPerHour: 60,
         adminAlertRecipients: ["alertas@smartprop.example.com"],
+        appBaseUrl: "https://app.example.com",
         exportStorage: storage,
       });
       return createOutboxRunner({

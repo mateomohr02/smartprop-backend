@@ -59,6 +59,7 @@ describe("worker · emails de leads (L03)", () => {
       confirmationPerTenantPerHour: cap,
       confirmationPerRecipientPerDay: perRecipient,
       adminAlertRecipients: [ALERT_TO],
+      appBaseUrl: "https://app.example.com",
     });
     return createOutboxRunner({
       sequelize: h.sequelize,
