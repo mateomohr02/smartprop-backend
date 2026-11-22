@@ -166,6 +166,71 @@ describe("loadWorkerEnv · emails (M5-03)", () => {
       expect(() => loadWorkerEnv(prod)).not.toThrow();
     });
 
+    it("en produccion EMAIL_LOCAL_BASE_URL se rechaza aun con la lista y un host valido", () => {
+      expect(() =>
+        loadWorkerEnv({
+          ...prod,
+          EMAIL_ALLOWED_RECIPIENTS: "uno@example.com",
+          EMAIL_LOCAL_BASE_URL: "http://127.0.0.1:7104/resend",
+        }),
+      ).toThrow(/EMAIL_LOCAL_BASE_URL.*produccion/);
+    });
+
+    it("con una base de datos que no es local, la lista y la entrega local fallan al arrancar (aunque NODE_ENV no sea production)", () => {
+      const remote = { ...base, DATABASE_URL: "postgresql://u:p@db.ejemplo.com:5432/db" };
+      expect(() =>
+        loadWorkerEnv({ ...remote, EMAIL_ALLOWED_RECIPIENTS: "uno@example.com" }),
+      ).toThrow(/EMAIL_ALLOWED_RECIPIENTS.*base de datos local/);
+      expect(() =>
+        loadWorkerEnv({
+          ...remote,
+          EMAIL_ALLOWED_RECIPIENTS: "uno@example.com",
+          EMAIL_LOCAL_BASE_URL: "http://127.0.0.1:7104/resend",
+        }),
+      ).toThrow(/base de datos local/);
+      // `?host=` esquiva el chequeo de la autoridad: tampoco cuenta como local.
+      expect(() =>
+        loadWorkerEnv({
+          ...base,
+          DATABASE_URL: "postgresql://u:p@localhost/db?host=db.ejemplo.com",
+          EMAIL_ALLOWED_RECIPIENTS: "uno@example.com",
+        }),
+      ).toThrow(/base de datos local/);
+      expect(() => loadWorkerEnv(remote)).not.toThrow();
+    });
+
+    it("EMAIL_LOCAL_BASE_URL solo admite http(s) con host local", () => {
+      const withLocal = (url: string) => () =>
+        loadWorkerEnv({
+          ...base,
+          EMAIL_ALLOWED_RECIPIENTS: "uno@example.com",
+          EMAIL_LOCAL_BASE_URL: url,
+        });
+      for (const ok of [
+        "http://127.0.0.1:7104/resend",
+        "http://localhost:4010/resend",
+        "https://localhost/resend",
+        "http://[::1]:4010/resend",
+      ]) {
+        expect(withLocal(ok), ok).not.toThrow();
+      }
+      for (const bad of [
+        "http://evil.example.com/resend",
+        "https://api.resend.com",
+        "http://127.0.0.1.evil.example.com/resend",
+        "ftp://127.0.0.1/resend",
+        "http://u:p@127.0.0.1/resend",
+      ]) {
+        expect(withLocal(bad), bad).toThrow(/EMAIL_LOCAL_BASE_URL/);
+      }
+    });
+
+    it("EMAIL_LOCAL_BASE_URL sin EMAIL_ALLOWED_RECIPIENTS falla con un mensaje claro", () => {
+      expect(() =>
+        loadWorkerEnv({ ...base, EMAIL_LOCAL_BASE_URL: "http://127.0.0.1:7104/resend" }),
+      ).toThrow(/EMAIL_LOCAL_BASE_URL.*requiere EMAIL_ALLOWED_RECIPIENTS/);
+    });
+
     it("fuera de produccion acepta la entrega local junto con la lista", () => {
       const env = loadWorkerEnv({
         ...base,
