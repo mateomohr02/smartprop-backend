@@ -7,6 +7,7 @@ import {
 } from "@smartprop/shared";
 import { QueryTypes, type Sequelize } from "sequelize";
 import { requireContext } from "../../shared/tenancy/index.js";
+import { UNIQUE_VISITORS_SQL, eventAggregateSelect, singleWindow } from "./metric-aggregate.sql.js";
 
 /**
  * SQL del resumen nocturno de metricas (L06, M6-03). TODO corre en la transaccion del contexto de UN tenant
@@ -161,19 +162,11 @@ export function createMetricSummaryRepository(sequelize: Sequelize): MetricSumma
 
     upsertEventSummary(tenantId, window) {
       const [fromDay, toDay] = utcRange(window);
-      // `entries`: visitas que empezaron en esa pagina = `page_view` con atribucion (solo el evento de entrada la lleva).
+      // La agregacion es la MISMA que usa el panel en vivo para los dias sin marcador (`metric-aggregate.sql.ts`).
       return exec(
         `INSERT INTO "MetricSummary" ("tenantId", "day", "eventType", "pageType", "section", "entityId", "channel",
            "platform", "campaign", "device", "locale", "country", "region", "count", "uniqueVisitors", "entries")
-         SELECT e."tenantId", $2::date, e."eventType", e."pageType", e."section", COALESCE(e."listingId", e."postId"),
-                e."channel", e."platform", e."campaign", e."device", e."locale", e."country", e."region",
-                count(*)::int, count(DISTINCT e."visitorDayHash")::int,
-                (count(*) FILTER (WHERE e."eventType" = 'page_view' AND e."channel" IS NOT NULL))::int
-         FROM "MetricEvent" e
-         WHERE e."tenantId" = $1::uuid AND e."day" BETWEEN $3::date AND $4::date
-           AND e."occurredAt" >= $5::timestamptz AND e."occurredAt" < $6::timestamptz
-         GROUP BY e."tenantId", e."eventType", e."pageType", e."section", COALESCE(e."listingId", e."postId"),
-                  e."channel", e."platform", e."campaign", e."device", e."locale", e."country", e."region"
+         ${eventAggregateSelect(singleWindow("$2", "$5", "$6"), { tenant: "$1", fromDay: "$3", toDay: "$4" })}
          ON CONFLICT ON CONSTRAINT "MetricSummary_key" DO UPDATE
            SET "count" = EXCLUDED."count", "uniqueVisitors" = EXCLUDED."uniqueVisitors",
                "entries" = EXCLUDED."entries", "updatedAt" = now()`,
@@ -185,11 +178,10 @@ export function createMetricSummaryRepository(sequelize: Sequelize): MetricSumma
       const [fromDay, toDay] = utcRange(window);
       const bind = [tenantId, fromDay, toDay, window.windowStart, window.windowEnd];
       const events = await select<{ events: number; visitors: number }>(
-        `SELECT count(*)::int AS "events",
-                (count(DISTINCT "visitorDayHash") FILTER (WHERE "eventType" = 'page_view'))::int AS "visitors"
-         FROM "MetricEvent"
-         WHERE "tenantId" = $1::uuid AND "day" BETWEEN $2::date AND $3::date
-           AND "occurredAt" >= $4::timestamptz AND "occurredAt" < $5::timestamptz`,
+        `SELECT count(*)::int AS "events", (${UNIQUE_VISITORS_SQL})::int AS "visitors"
+         FROM "MetricEvent" e
+         WHERE e."tenantId" = $1::uuid AND e."day" BETWEEN $2::date AND $3::date
+           AND e."occurredAt" >= $4::timestamptz AND e."occurredAt" < $5::timestamptz`,
         bind,
       );
       const searches = await select<{ searches: number }>(

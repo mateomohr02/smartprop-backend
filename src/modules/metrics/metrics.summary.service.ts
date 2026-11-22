@@ -154,6 +154,21 @@ export function createMetricSummaryService(deps: MetricSummaryServiceDeps) {
   }
 
   return {
+    /**
+     * Busquedas de dias que todavia NO tienen marcador, agregadas en vivo con la MISMA regla del resumen (agrupar los
+     * filtros crudos, resolver slugs a ids, rangos de dormitorios y precio; lo que no se resuelve se descarta igual).
+     * Las usa el panel para la demanda insatisfecha del dia en curso; no escribe nada.
+     */
+    async liveSearchSummary(
+      tenantId: string,
+      windows: readonly DayMarker[],
+    ): Promise<SearchSummaryUpsert[]> {
+      const groups: RawSearchGroup[] = [];
+      for (const window of windows)
+        groups.push(...(await repository.searchGroups(tenantId, window)));
+      return (await resolveSearches(tenantId, groups)).rows;
+    },
+
     /** Resume los dias vencidos y pendientes del tenant (uno tras otro, contiguos). */
     async summarizeTenant(
       tenantId: string,

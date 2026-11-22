@@ -108,3 +108,45 @@ export const RAW_RETENTION_DAYS = 30;
 export function rawRetentionCutoffDay(now: Date): DayKey {
   return addDays(utcDayKey(now), -RAW_RETENTION_DAYS);
 }
+
+/**
+ * Dias del rango que el panel calcula EN VIVO del crudo (D3: el crudo sirve para el "hoy" en vivo): los que no tienen
+ * marcador de resumen y no son futuros. Cada uno recibe la ventana que el resumen nocturno le daria (`summaryWindow`,
+ * encadenada al fin del ultimo marcador), de modo que vivo(dia) == resumen(dia) para el mismo crudo (MET-06) y el numero
+ * no salta cuando el cron resume el dia. Funcion PURA: el reloj (`today`) lo da el llamador.
+ *
+ * - `last`: el ultimo marcador del tenant (su dia y el fin de su ventana), o `null` si nunca se resumio.
+ * - Los dias posteriores a `last.day` se encadenan (el primero empieza donde termino la ventana del marcador, como hace
+ *   el cron); los demas dias sin marcador (antes del primer resumen) usan su ventana natural.
+ */
+export function openDayWindows(input: {
+  from: DayKey;
+  to: DayKey;
+  marked: readonly DayKey[];
+  last: { day: DayKey; windowEnd: Date } | null;
+  timezone: string;
+  today: DayKey;
+}): SummaryWindow[] {
+  const { from, timezone, last } = input;
+  const marked = new Set(input.marked);
+  const upTo = input.to < input.today ? input.to : input.today;
+  const windows: SummaryWindow[] = [];
+  const keep = (window: SummaryWindow): void => {
+    if (window.day >= from && !marked.has(window.day)) windows.push(window);
+  };
+  // Antes del primer resumen (o todos, si nunca hubo): ventana natural del dia.
+  const naturalTo = last && last.day < upTo ? last.day : upTo;
+  for (let day = from; day <= naturalTo; day = addDays(day, 1)) {
+    keep(summaryWindow(day, timezone, null));
+  }
+  // Despues del ultimo marcador: ventanas encadenadas (se recorren desde el primero aunque `from` sea posterior).
+  if (last) {
+    let previousEnd: Date | null = last.windowEnd;
+    for (let day = addDays(last.day, 1); day <= upTo; day = addDays(day, 1)) {
+      const window = summaryWindow(day, timezone, previousEnd);
+      keep(window);
+      previousEnd = window.windowEnd;
+    }
+  }
+  return windows;
+}

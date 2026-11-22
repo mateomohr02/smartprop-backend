@@ -335,3 +335,61 @@ describe("recalculo y retencion", () => {
     expect(state.retained).toEqual(["2026-10-16"]);
   });
 });
+
+describe("busquedas en vivo de los dias sin resumir (tiempo real del panel)", () => {
+  const raw: RawSearchGroup = {
+    operation: "sale",
+    propertyType: "casa",
+    locality: "oro-verde",
+    neighborhood: null,
+    currency: "USD",
+    priceMin: null,
+    priceMax: 8_000_000,
+    bedrooms: 2,
+    searches: 4,
+    zeroResults: 3,
+  };
+  const state: Partial<FakeState> = {
+    searchGroups: [raw],
+    propertyTypes: new Map([["casa", ID(1)]]),
+    active: [
+      {
+        localityId: ID(2),
+        slug: "oro-verde",
+        provinceSlug: "entre-rios",
+        departmentSlug: "parana",
+      },
+    ],
+  };
+  const window: DayMarker = {
+    day: "2026-11-14",
+    timezone: TZ,
+    windowStart: new Date("2026-11-14T03:00:00Z"),
+    windowEnd: new Date("2026-11-15T03:00:00Z"),
+  };
+
+  it("MET-06: da exactamente las filas que el resumen nocturno escribiria para el mismo crudo", async () => {
+    const live = fake(state);
+    const liveRows = await createMetricSummaryService({
+      repository: live.repository,
+    }).liveSearchSummary(TENANT, [window]);
+    const nightly = fake({ ...state, earliest: new Date("2026-11-14T10:00:00Z") });
+    await createMetricSummaryService({ repository: nightly.repository }).summarizeTenant(
+      TENANT,
+      TZ,
+      NOW,
+    );
+    expect(liveRows).toEqual(nightly.state.searchUpserts.flatMap((u) => u.rows));
+    expect(liveRows).toHaveLength(1);
+    // En vivo no escribe nada: ni resumen ni marcador.
+    expect(live.state.searchUpserts).toEqual([]);
+    expect(live.state.markers).toEqual([]);
+  });
+
+  it("sin ventanas abiertas no hay busquedas en vivo; lo que no resuelve a ids se descarta como en el resumen", async () => {
+    const f = fake({ ...state, propertyTypes: new Map() });
+    const service = createMetricSummaryService({ repository: f.repository });
+    expect(await service.liveSearchSummary(TENANT, [])).toEqual([]);
+    expect(await service.liveSearchSummary(TENANT, [window])).toEqual([]);
+  });
+});

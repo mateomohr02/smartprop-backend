@@ -201,6 +201,57 @@ describe("aislamiento · resumen y panel de metricas (M6-03)", () => {
     }
   });
 
+  it("SEC-01 · tiempo real: el panel EN VIVO de A (dia sin resumir) nunca ve el crudo de B, ni sus busquedas ni su ultimo marcador", async () => {
+    const day = "2026-11-11"; // el dia del reloj falso del mundo: sin marcador, se calcula en vivo del crudo
+    const at = `${day}T12:00:00Z`;
+    const hash = (label: string): string => "ab".repeat(30) + label.padStart(4, "0");
+    const insertEvent = (key: TenantKey, campaign: string, visitor: string) =>
+      world.migrator.query(
+        `INSERT INTO "MetricEvent" ("id","tenantId","day","eventType","pageType","channel","platform","campaign",
+           "device","locale","visitorDayHash","occurredAt")
+         VALUES (gen_random_uuid(), $1, $2::date, 'page_view', 'home', 'organic_social', 'instagram', $3,
+                 'desktop', 'es', $4, $5::timestamptz)`,
+        [tenantId(key), day, campaign, hash(visitor), at],
+      );
+    await world.migrator.query(`DELETE FROM "MetricSummaryDay" WHERE "day" >= $1::date`, [day]);
+    await insertEvent("a", "live-campania-a", "0001");
+    await insertEvent("b", "live-campania-b", "0002");
+    await insertEvent("b", "live-campania-b", "0003");
+    await world.migrator.query(
+      `INSERT INTO "SearchEvent" ("tenantId","day","occurredAt","visitorDayHash","filtersKey","locale","operation","resultCount")
+       VALUES ($1,$2::date,$3::timestamptz,$4,'live-filters-b','es','sale',0)`,
+      [tenantId("b"), day, at, hash("0004")],
+    );
+    try {
+      const before = await snapshotTenant(world.migrator, tenantId("b"));
+      const get = (path: string) =>
+        request(world.app)
+          .get(path)
+          .set("Authorization", `Bearer ${world.panelToken("a", "owner")}`);
+      const range = `from=2026-11-10&to=${day}`;
+      const overview = await get(`/api/v1/metrics/overview?${range}`);
+      expect(overview.status).toBe(200);
+      // Solo el evento de A (el sembrado por la suite cae en el dia real de la base, fuera de este rango).
+      expect(overview.body.data.totals.pageViews).toBe(1);
+      const traffic = await get(`/api/v1/metrics/traffic?${range}&groupBy=campaign`);
+      expect(traffic.status).toBe(200);
+      expect(JSON.stringify(traffic.body)).toContain("live-campania-a");
+      expect(JSON.stringify(traffic.body)).not.toContain("live-campania-b");
+      const unmet = await get(`/api/v1/metrics/searches/unmet?${range}`);
+      expect(unmet.status).toBe(200);
+      expect(unmet.body.data.items).toEqual([]);
+      // La vista en vivo no escribe nada en B (ni en A: es solo lectura).
+      expect(diffSnapshots(before, await snapshotTenant(world.migrator, tenantId("b")))).toEqual(
+        [],
+      );
+    } finally {
+      await world.migrator.query(
+        `DELETE FROM "MetricEvent" WHERE "campaign" IN ('live-campania-a','live-campania-b');
+         DELETE FROM "SearchEvent" WHERE "filtersKey" = 'live-filters-b'`,
+      );
+    }
+  });
+
   it("la retencion (DELETE de MetricEvent) con el tenant A no toca los eventos de B", async () => {
     const before = await snapshotTenant(world.migrator, tenantId("b"));
     await inContext(world.appClient, { tenantId: tenantId("a") }, async (c) => {
