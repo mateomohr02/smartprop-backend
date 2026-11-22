@@ -303,6 +303,7 @@ export function registerModuleRoutes(
     clock: deps.clock,
     limiter: rateLimiter,
     config: security.inventory,
+    readLimits: security.metrics?.config,
   };
   registerListingRoutes(registry, inventory);
   registerPropertyRoutes(registry, inventory);

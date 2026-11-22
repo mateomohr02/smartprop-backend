@@ -35,6 +35,16 @@ export function resolveMetricsConfig(overrides: Partial<MetricsConfig> | undefin
   return { ...DEFAULT_METRICS_CONFIG, ...overrides };
 }
 
+/**
+ * Tiempo real: tope de dias ABIERTOS (sin marcador de resumen) que cada lectura del panel agrega en vivo del crudo. Con el
+ * cron al dia hay 1 o 2; con el cron caido o un tenant sin marcadores no se agregan mas que los `N` mas recientes (acota el
+ * costo por request) y la respuesta avisa con `hasPendingDays` que las fechas anteriores pueden estar incompletas.
+ */
+export const MAX_LIVE_OPEN_DAYS = 7;
+
+/** El resumen nocturno alerta (ErrorLog `MetricSummaryBacklog`) si encuentra MAS de N dias vencidos sin resumir de un tenant. */
+export const SUMMARY_BACKLOG_ALERT_DAYS = 2;
+
 /** Scope del contador por IP de las rutas de ingesta (un solo presupuesto para eventos y busquedas). */
 export const METRICS_INGEST_IP_SCOPE = "metrics-ingest:ip";
 

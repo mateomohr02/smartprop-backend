@@ -7,15 +7,15 @@ métricas por nota. Todo corre en la transacción del request, ya bajo `app.tena
 
 ## Panel (superficie `panel`, todos los roles de D10; feature `blog` obligatoria: 403 `FEATURE_NOT_AVAILABLE`)
 
-| Endpoint                     | Notas                                                                                                                                  |
-| ---------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
-| `GET /posts`                 | Paginado (tope 100, página ≤ 1000). Filtros `status`, `locale`, `q` (título sin acentos); orden `createdAt`/`updatedAt`/`publishedAt`. |
-| `POST /posts`                | Nace `draft`; autor = sesión. Exige la traducción `es`. El slug lo genera la API.                                                      |
-| `GET /posts/:id`             | Todas las traducciones con su documento y las publicaciones mencionadas.                                                               |
-| `PUT /posts/:id`             | `translations` hace upsert por idioma; `coverCloudinaryId` y `listingIds` reemplazan si viajan. Se edita en cualquier estado.          |
-| `POST /posts/:id/transition` | `{ to }`: `draft→published\|archived`, `published→archived`, `archived→draft` (`checkPostTransition`).                                 |
-| `POST /posts/media/sign`     | Firma de subida directa a Cloudinary, solo imágenes, carpeta `smartprop/<tenantId>/blog` (de la sesión).                               |
-| `GET /metrics/posts`         | Vistas, interacciones y compartidos por nota, ya resumidos. Sin feature de plan (el blog está en todos los planes, D5).                |
+| Endpoint                     | Notas                                                                                                                                                                                                       |
+| ---------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /posts`                 | Paginado (tope 100, página ≤ 1000). Filtros `status`, `locale`, `q` (título sin acentos); orden `createdAt`/`updatedAt`/`publishedAt`.                                                                      |
+| `POST /posts`                | Nace `draft`; autor = sesión. Exige la traducción `es`. El slug lo genera la API.                                                                                                                           |
+| `GET /posts/:id`             | Todas las traducciones con su documento y las publicaciones mencionadas.                                                                                                                                    |
+| `PUT /posts/:id`             | `translations` hace upsert por idioma; `coverCloudinaryId` y `listingIds` reemplazan si viajan. Se edita en cualquier estado.                                                                               |
+| `POST /posts/:id/transition` | `{ to }`: `draft→published\|archived`, `published→archived`, `archived→draft` (`checkPostTransition`).                                                                                                      |
+| `POST /posts/media/sign`     | Firma de subida directa a Cloudinary, solo imágenes, carpeta `smartprop/<tenantId>/blog` (de la sesión).                                                                                                    |
+| `GET /metrics/posts`         | Vistas, interacciones y compartidos por nota, en tiempo real (días resumidos + el día en curso en vivo del crudo, `withSummarySource`; MET-06). Sin feature de plan (el blog está en todos los planes, D5). |
 
 ## Público (superficie `public`, firma HMAC del sitio)
 

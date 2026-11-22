@@ -24,6 +24,10 @@ import {
   resolveMetricsConfig,
   type MetricsConfig,
 } from "../metrics/metrics.config.js";
+import {
+  createOpenWindowsResolver,
+  type OpenWindowsResolver,
+} from "../metrics/metrics.open-windows.js";
 import { rangeQuery } from "../metrics/metrics.panel.routes.js";
 import { resolveBlogConfig, type BlogConfig } from "./blog.config.js";
 
@@ -32,7 +36,7 @@ const count = z.number().int().min(0);
 /**
  * `GET /metrics/posts` (P6, D3: "visualizaciones, interacciones y compartidos por nota"). DTO LOCAL del modulo hasta que
  * `packages/shared` lo defina (pedido para contracts en el reporte de M7-02): AGREGADOS sin datos personales ni hash del
- * visitante. Los conteos salen del resumen diario (`MetricSummary`), por eso el dia en curso todavia no aparece.
+ * visitante. Tiempo real: los dias sin resumir (el dia en curso) se agregan en vivo del crudo con la regla del resumen.
  */
 export const PostMetricsRowDtoSchema = z.object({
   postId: z.uuid(),
@@ -61,9 +65,15 @@ export const PostMetricsResponseSchema = apiSuccessSchema(PostMetricsDtoSchema);
 export interface PostMetricsServiceDeps {
   repository: PostMetricsRepository;
   maxRows: number;
+  /** Dias del rango sin resumir (tiempo real). */
+  openWindows: OpenWindowsResolver;
 }
 
-export function createPostMetricsService({ repository, maxRows }: PostMetricsServiceDeps) {
+export function createPostMetricsService({
+  repository,
+  maxRows,
+  openWindows,
+}: PostMetricsServiceDeps) {
   return {
     /**
      * Metricas por nota en un rango de dias del calendario de `Tenant.timezone`. El tenant sale del contexto. Los eventos
@@ -72,12 +82,20 @@ export function createPostMetricsService({ repository, maxRows }: PostMetricsSer
     async byPost(query: MetricsRange): Promise<PostMetricsDto> {
       const tenantId = requireTenantId();
       const { timezone } = await loadTenantInfo();
-      const { rows, totals } = await repository.byPost(tenantId, query.from, query.to, maxRows);
+      const live = await openWindows(tenantId, query, timezone);
+      const { rows, totals } = await repository.byPost(
+        tenantId,
+        query.from,
+        query.to,
+        maxRows,
+        live.windows,
+      );
       const range: MetricsRangeDto = {
         from: query.from,
         to: query.to,
         granularity: "day",
         timezone,
+        ...(live.truncated ? { hasPendingDays: true } : {}),
       };
       return {
         range,
@@ -119,6 +137,7 @@ export function registerBlogMetricsRoutes(
   const service = createPostMetricsService({
     repository: createPostMetricsRepository(deps.sequelize),
     maxRows: resolveBlogConfig(deps.blog).metricsMaxRows,
+    openWindows: createOpenWindowsResolver({ sequelize: deps.sequelize, clock: deps.clock }),
   });
   const readLimits = sessionRateLimits(
     deps.limiter,

@@ -10,6 +10,14 @@ import {
 } from "@smartprop/shared";
 import { QueryTypes, type Sequelize } from "sequelize";
 import { requireContext } from "../../shared/tenancy/index.js";
+import {
+  UNIQUE_VISITORS_SQL,
+  manyWindows,
+  utcBounds,
+  withSummarySource,
+  type OpenWindow,
+} from "./metric-aggregate.sql.js";
+import type { SearchSummaryUpsert } from "./metric-summary.repository.js";
 
 /**
  * Lecturas del panel de metricas (P1, P6; M6-03). Todo corre en la transaccion del contexto del request (`app.tenant_id`
@@ -114,21 +122,48 @@ export interface UnmetRow {
   zeroResults: number;
 }
 
+/** Estado del resumen de un rango: que dias ya tienen marcador y cual fue el ultimo del tenant (para encadenar ventanas). */
+export interface SummaryState {
+  marked: DayKey[];
+  last: { day: DayKey; windowEnd: Date } | null;
+}
+
+/**
+ * Las lecturas de `MetricSummary` reciben `open`: las ventanas de los dias del rango que todavia NO tienen marcador. Esos
+ * dias se agregan en vivo del crudo con la MISMA regla del resumen nocturno (`metric-aggregate.sql.ts`) y se suman a los
+ * dias ya resumidos: el panel muestra el dia en curso sin esperar al cron.
+ */
 export interface MetricQueryRepository {
-  dailyViews(tenantId: string, from: DayKey, to: DayKey): Promise<DailyViews[]>;
-  dailyVisitors(tenantId: string, from: DayKey, to: DayKey): Promise<DailyVisitors[]>;
+  /** Marcadores del rango y ultimo marcador del tenant. */
+  summaryState(tenantId: string, from: DayKey, to: DayKey): Promise<SummaryState>;
+  /** Hay algun evento o busqueda cruda del tenant en `[start, end)`? (para avisar solo si el tope dejo datos afuera). */
+  hasRawBetween(tenantId: string, start: Date, end: Date): Promise<boolean>;
+  dailyViews(
+    tenantId: string,
+    from: DayKey,
+    to: DayKey,
+    open: readonly OpenWindow[],
+  ): Promise<DailyViews[]>;
+  dailyVisitors(
+    tenantId: string,
+    from: DayKey,
+    to: DayKey,
+    open: readonly OpenWindow[],
+  ): Promise<DailyVisitors[]>;
   /** Conteo por tipo de evento (solo los pedidos) en el rango. */
   eventCounts(
     tenantId: string,
     from: DayKey,
     to: DayKey,
     eventTypes: readonly string[],
+    open: readonly OpenWindow[],
   ): Promise<Map<string, number>>;
   topListings(
     tenantId: string,
     from: DayKey,
     to: DayKey,
     limit: number,
+    open: readonly OpenWindow[],
   ): Promise<Array<{ listingId: string; views: number }>>;
   listingTitles(tenantId: string, listingIds: readonly string[]): Promise<Map<string, string>>;
   /** Leads creados por dia local (en `timezone`) dentro de `[start, end)`. */
@@ -144,6 +179,7 @@ export interface MetricQueryRepository {
     to: DayKey,
     eventType: string,
     limit: number,
+    open: readonly OpenWindow[],
   ): Promise<string[]>;
   traffic(
     tenantId: string,
@@ -154,6 +190,7 @@ export interface MetricQueryRepository {
     topCampaigns: readonly string[] | null,
     /** RT-12: oculta cada celda-DIA con menos de 3 visitantes unicos (cota inferior) ANTES de sumar los dias. */
     maskDaily: boolean,
+    open: readonly OpenWindow[],
   ): Promise<{ rows: TrafficGroupRow[]; anyHidden: boolean }>;
   leadGroups(
     tenantId: string,
@@ -169,6 +206,7 @@ export interface MetricQueryRepository {
     to: DayKey,
     start: Date,
     end: Date,
+    open: readonly OpenWindow[],
   ): Promise<FunnelCounts>;
   leadsPerformance(tenantId: string, start: Date, end: Date): Promise<LeadsPerformance>;
   firstResponse(tenantId: string, start: Date, end: Date): Promise<FirstResponseStats>;
@@ -183,6 +221,10 @@ export interface MetricQueryRepository {
     to: DayKey,
     limit: number,
     offset: number,
+    /** Busquedas de los dias sin marcador, ya agregadas y resueltas a ids con la regla del resumen. */
+    live: readonly SearchSummaryUpsert[],
+    /** Dias abiertos que `live` ya cubre: la parte resumida los excluye (un dia nunca se cuenta dos veces). */
+    openDays: readonly DayKey[],
   ): Promise<{ rows: UnmetRow[]; total: number }>;
   rejections(
     tenantId: string,
@@ -211,42 +253,103 @@ export function createMetricQueryRepository(sequelize: Sequelize): MetricQueryRe
       : `x."${column}" AS "${alias}"`;
 
   return {
-    async dailyViews(tenantId, from, to) {
-      return select<DailyViews>(
-        `SELECT "day"::text AS "day", sum("count")::float8 AS "pageViews"
-         FROM "MetricSummary"
-         WHERE "tenantId" = $1::uuid AND "day" BETWEEN $2::date AND $3::date AND "eventType" = 'page_view'
-         GROUP BY "day"`,
-        [tenantId, from, to],
-      );
-    },
-
-    async dailyVisitors(tenantId, from, to) {
-      return select<DailyVisitors>(
-        `SELECT "day"::text AS "day", "uniqueVisitors" FROM "MetricSummaryDay"
+    async summaryState(tenantId, from, to) {
+      const marked = await select<{ day: DayKey }>(
+        `SELECT "day"::text AS "day" FROM "MetricSummaryDay"
          WHERE "tenantId" = $1::uuid AND "day" BETWEEN $2::date AND $3::date`,
         [tenantId, from, to],
       );
+      const last = await select<{ day: DayKey; windowEnd: Date }>(
+        `SELECT "day"::text AS "day", "windowEnd" FROM "MetricSummaryDay"
+         WHERE "tenantId" = $1::uuid ORDER BY "day" DESC LIMIT 1`,
+        [tenantId],
+      );
+      return {
+        marked: marked.map((row) => row.day),
+        last: last[0] ? { day: last[0].day, windowEnd: new Date(last[0].windowEnd) } : null,
+      };
     },
 
-    async eventCounts(tenantId, from, to, eventTypes) {
+    async hasRawBetween(tenantId, start, end) {
+      const [fromDay, toDay] = [
+        start.toISOString().slice(0, 10),
+        new Date(Math.max(start.getTime(), end.getTime() - 1)).toISOString().slice(0, 10),
+      ];
+      const rows = await select<{ found: boolean }>(
+        `SELECT (EXISTS (SELECT 1 FROM "MetricEvent"
+                         WHERE "tenantId" = $1::uuid AND "day" BETWEEN $2::date AND $3::date
+                           AND "occurredAt" >= $4::timestamptz AND "occurredAt" < $5::timestamptz)
+                OR EXISTS (SELECT 1 FROM "SearchEvent"
+                           WHERE "tenantId" = $1::uuid AND "day" BETWEEN $2::date AND $3::date
+                             AND "occurredAt" >= $4::timestamptz AND "occurredAt" < $5::timestamptz)) AS "found"`,
+        [tenantId, fromDay, toDay, start, end],
+      );
+      return rows[0]?.found === true;
+    },
+
+    async dailyViews(tenantId, from, to, open) {
+      const bind: unknown[] = [tenantId, from, to];
+      const head = withSummarySource(open, bind);
+      return select<DailyViews>(
+        `${head}SELECT "day"::text AS "day", sum("count")::float8 AS "pageViews"
+         FROM "ms"
+         WHERE "tenantId" = $1::uuid AND "day" BETWEEN $2::date AND $3::date AND "eventType" = 'page_view'
+         GROUP BY "day"`,
+        bind,
+      );
+    },
+
+    async dailyVisitors(tenantId, from, to, open) {
+      // Dias resumidos: el marcador. Dias abiertos: el mismo conteo que guarda el marcador (hashes distintos con `page_view`).
+      const bind: unknown[] = [tenantId, from, to];
+      let live = "";
+      if (open.length > 0) {
+        const [minDay, maxDay] = utcBounds(open);
+        bind.push(
+          open.map((window) => window.day),
+          open.map((window) => window.windowStart),
+          open.map((window) => window.windowEnd),
+          minDay,
+          maxDay,
+        );
+        live = `UNION ALL
+         SELECT w."day"::text AS "day", (${UNIQUE_VISITORS_SQL})::int AS "uniqueVisitors"
+         FROM ${manyWindows("$4", "$5", "$6")}
+         JOIN "MetricEvent" e ON e."tenantId" = $1::uuid
+          AND e."occurredAt" >= w."windowStart" AND e."occurredAt" < w."windowEnd"
+         WHERE e."day" BETWEEN $7::date AND $8::date
+         GROUP BY w."day"`;
+      }
+      return select<DailyVisitors>(
+        `SELECT "day"::text AS "day", "uniqueVisitors" FROM "MetricSummaryDay"
+         WHERE "tenantId" = $1::uuid AND "day" BETWEEN $2::date AND $3::date
+         ${live}`,
+        bind,
+      );
+    },
+
+    async eventCounts(tenantId, from, to, eventTypes, open) {
+      const bind: unknown[] = [tenantId, from, to, [...eventTypes]];
+      const head = withSummarySource(open, bind);
       const rows = await select<{ eventType: string; total: number }>(
-        `SELECT "eventType", sum("count")::float8 AS "total" FROM "MetricSummary"
+        `${head}SELECT "eventType", sum("count")::float8 AS "total" FROM "ms"
          WHERE "tenantId" = $1::uuid AND "day" BETWEEN $2::date AND $3::date
            AND "eventType" = ANY($4::text[])
          GROUP BY "eventType"`,
-        [tenantId, from, to, [...eventTypes]],
+        bind,
       );
       return new Map(rows.map((row) => [row.eventType, row.total]));
     },
 
-    async topListings(tenantId, from, to, limit) {
+    async topListings(tenantId, from, to, limit, open) {
+      const bind: unknown[] = [tenantId, from, to, limit];
+      const head = withSummarySource(open, bind);
       return select<{ listingId: string; views: number }>(
-        `SELECT "entityId" AS "listingId", sum("count")::float8 AS "views" FROM "MetricSummary"
+        `${head}SELECT "entityId" AS "listingId", sum("count")::float8 AS "views" FROM "ms"
          WHERE "tenantId" = $1::uuid AND "day" BETWEEN $2::date AND $3::date
            AND "eventType" = 'property_view' AND "entityId" IS NOT NULL
          GROUP BY "entityId" ORDER BY "views" DESC, "entityId" LIMIT $4::integer`,
-        [tenantId, from, to, limit],
+        bind,
       );
     },
 
@@ -271,18 +374,20 @@ export function createMetricQueryRepository(sequelize: Sequelize): MetricQueryRe
       );
     },
 
-    async topCampaigns(tenantId, from, to, eventType, limit) {
+    async topCampaigns(tenantId, from, to, eventType, limit, open) {
+      const bind: unknown[] = [tenantId, from, to, eventType, limit];
+      const head = withSummarySource(open, bind);
       const rows = await select<{ campaign: string }>(
-        `SELECT "campaign" FROM "MetricSummary"
+        `${head}SELECT "campaign" FROM "ms"
          WHERE "tenantId" = $1::uuid AND "day" BETWEEN $2::date AND $3::date AND "eventType" = $4
            AND "campaign" IS NOT NULL
          GROUP BY "campaign" ORDER BY sum("count") DESC, "campaign" LIMIT $5::integer`,
-        [tenantId, from, to, eventType, limit],
+        bind,
       );
       return rows.map((row) => row.campaign);
     },
 
-    async traffic(tenantId, from, to, eventType, groupBy, topCampaigns, maskDaily) {
+    async traffic(tenantId, from, to, eventType, groupBy, topCampaigns, maskDaily, open) {
       const cols = columns(groupBy, "summary");
       const campaignBind = topCampaigns === null ? null : 5;
       const select1 = cols.map((c) => expression(c, c, campaignBind)).join(", ");
@@ -290,6 +395,8 @@ export function createMetricQueryRepository(sequelize: Sequelize): MetricQueryRe
       const outer = cols.map((c) => `"${c}"`).join(", ");
       const bind: unknown[] = [tenantId, from, to, eventType];
       if (topCampaigns !== null) bind.push([...topCampaigns]);
+      const hiddenBind = bind.slice(0, 4);
+      const head = withSummarySource(open, bind);
       // Visitantes unicos: el resumen guarda unicos por fila fina (un visitante que ve dos tipos de pagina esta en dos
       // filas), asi que no se pueden sumar sin mas. Por dia y grupo: (1) en `page_view` se suman solo las filas de ENTRADA
       // (`channel` no nulo: una por visita, el visitante esta en una) y (2) el MAXIMO por fila es una cota INFERIOR de los
@@ -302,7 +409,7 @@ export function createMetricQueryRepository(sequelize: Sequelize): MetricQueryRe
         : "TRUE";
       const entryOnly = eventType === "page_view" ? `FILTER (WHERE x."channel" IS NOT NULL)` : "";
       const rows = await select<Record<string, string | number | boolean | null>>(
-        `SELECT * FROM (
+        `${head}SELECT * FROM (
            SELECT ${outer},
                   (sum(c) FILTER (WHERE visible))::float8 AS "pageViews",
                   (sum(GREATEST(COALESCE(u, 0), m)) FILTER (WHERE visible))::float8 AS "uniqueVisitors",
@@ -313,7 +420,7 @@ export function createMetricQueryRepository(sequelize: Sequelize): MetricQueryRe
            FROM (
              SELECT x."day", ${select1}, sum(x."count") AS c, sum(x."uniqueVisitors") ${entryOnly} AS u,
                     max(x."uniqueVisitors") AS m, sum(x."entries") AS e, ${visibleExpr} AS visible
-             FROM "MetricSummary" x
+             FROM "ms" x
              WHERE x."tenantId" = $1::uuid AND x."day" BETWEEN $2::date AND $3::date AND x."eventType" = $4
              GROUP BY x."day", ${group1}
            ) per_day
@@ -328,12 +435,13 @@ export function createMetricQueryRepository(sequelize: Sequelize): MetricQueryRe
       // visibles: si no quedo ninguno no hay fila que lo diga, asi que se consulta aparte.
       let anyHidden = rows.some((row) => row.anyHidden === true);
       if (rows.length === 0 && maskDaily) {
+        const hiddenHead = withSummarySource(open, hiddenBind);
         const hidden = await select<{ hidden: boolean }>(
-          `SELECT EXISTS (
-             SELECT 1 FROM "MetricSummary" x
+          `${hiddenHead}SELECT EXISTS (
+             SELECT 1 FROM "ms" x
              WHERE x."tenantId" = $1::uuid AND x."day" BETWEEN $2::date AND $3::date AND x."eventType" = $4
            ) AS "hidden"`,
-          bind.slice(0, 4),
+          hiddenBind,
         );
         anyHidden = hidden[0]?.hidden === true;
       }
@@ -372,13 +480,15 @@ export function createMetricQueryRepository(sequelize: Sequelize): MetricQueryRe
       }));
     },
 
-    async funnel(tenantId, listingId, from, to, start, end) {
+    async funnel(tenantId, listingId, from, to, start, end, open) {
+      const funnelBind: unknown[] = [tenantId, from, to, listingId];
+      const head = withSummarySource(open, funnelBind);
       const events = await select<{ eventType: string; total: number }>(
-        `SELECT "eventType", sum("count")::float8 AS "total" FROM "MetricSummary"
+        `${head}SELECT "eventType", sum("count")::float8 AS "total" FROM "ms"
          WHERE "tenantId" = $1::uuid AND "day" BETWEEN $2::date AND $3::date AND "entityId" = $4::uuid
            AND "eventType" IN ('property_view', 'whatsapp_click', 'phone_click', 'contact_click', 'property_share')
          GROUP BY "eventType"`,
-        [tenantId, from, to, listingId],
+        funnelBind,
       );
       const count = (type: string): number => events.find((e) => e.eventType === type)?.total ?? 0;
       const leads = await select<{ leads: number; won: number }>(
@@ -474,21 +584,33 @@ export function createMetricQueryRepository(sequelize: Sequelize): MetricQueryRe
       );
     },
 
-    async unmet(tenantId, from, to, limit, offset) {
-      // Un barrio fusionado (alias) cuenta bajo su destino: se resuelve al leer.
-      const grouped = `
+    async unmet(tenantId, from, to, limit, offset, live, openDays) {
+      // Un barrio fusionado (alias) cuenta bajo su destino: se resuelve al leer. Las busquedas de los dias sin marcador
+      // llegan ya agregadas y resueltas con la regla del resumen (`live`) y se suman a las resumidas.
+      const liveJson = JSON.stringify(live);
+      const grouped = (liveBind: number, daysBind: number): string => `
         SELECT s."operation", s."propertyTypeId", s."localityId", COALESCE(n."aliasOfId", s."neighborhoodId") AS "neighborhoodId",
                s."bedroomsBucket", s."currency", s."priceMin", s."priceMax",
                sum(s."searches")::float8 AS "searches", sum(s."zeroResults")::float8 AS "zeroResults"
-        FROM "SearchSummary" s
+        FROM (
+          SELECT "operation", "propertyTypeId", "localityId", "neighborhoodId", "bedroomsBucket", "currency",
+                 "priceMin", "priceMax", "searches", "zeroResults"
+          FROM "SearchSummary"
+          WHERE "tenantId" = $1::uuid AND "day" BETWEEN $2::date AND $3::date
+            AND "day" <> ALL($${String(daysBind)}::date[])
+          UNION ALL
+          SELECT * FROM jsonb_to_recordset($${String(liveBind)}::jsonb) AS r(
+            "operation" text, "propertyTypeId" uuid, "localityId" uuid, "neighborhoodId" uuid,
+            "bedroomsBucket" text, "currency" text, "priceMin" bigint, "priceMax" bigint,
+            "searches" integer, "zeroResults" integer)
+        ) s
         LEFT JOIN "Neighborhood" n ON n."id" = s."neighborhoodId"
-        WHERE s."tenantId" = $1::uuid AND s."day" BETWEEN $2::date AND $3::date
         GROUP BY s."operation", s."propertyTypeId", s."localityId", COALESCE(n."aliasOfId", s."neighborhoodId"),
                  s."bedroomsBucket", s."currency", s."priceMin", s."priceMax"
         HAVING sum(s."zeroResults") > 0`;
       const total = await select<{ total: number }>(
-        `SELECT count(*)::int AS "total" FROM (${grouped}) g`,
-        [tenantId, from, to],
+        `SELECT count(*)::int AS "total" FROM (${grouped(4, 5)}) g`,
+        [tenantId, from, to, liveJson, [...openDays]],
       );
       const rows = await select<
         Omit<UnmetRow, "priceMin" | "priceMax"> & {
@@ -497,14 +619,14 @@ export function createMetricQueryRepository(sequelize: Sequelize): MetricQueryRe
         }
       >(
         `SELECT g.*, pt."name" AS "propertyTypeName", loc."name" AS "localityName", nb."name" AS "neighborhoodName"
-         FROM (${grouped}) g
+         FROM (${grouped(6, 7)}) g
          LEFT JOIN "PropertyType" pt ON pt."id" = g."propertyTypeId"
          LEFT JOIN "Locality" loc ON loc."id" = g."localityId"
          LEFT JOIN "Neighborhood" nb ON nb."id" = g."neighborhoodId"
          ORDER BY g."zeroResults" DESC, g."searches" DESC, g."operation", g."propertyTypeId", g."localityId",
                   g."neighborhoodId", g."bedroomsBucket", g."currency", g."priceMin"
          LIMIT $4::integer OFFSET $5::integer`,
-        [tenantId, from, to, limit, offset],
+        [tenantId, from, to, limit, offset, liveJson, [...openDays]],
       );
       return {
         total: total[0]?.total ?? 0,

@@ -1,7 +1,9 @@
 import { toDayKey } from "@smartprop/shared";
 import { describe, expect, it } from "vitest";
 import {
+  capOpenWindows,
   lastDueDay,
+  openDayWindows,
   pendingDays,
   rawRetentionCutoffDay,
   summaryWindow,
@@ -147,5 +149,156 @@ describe("pendingDays", () => {
 describe("retencion del crudo", () => {
   it("conserva 30 dias: el corte es hoy UTC menos 30", () => {
     expect(rawRetentionCutoffDay(new Date("2026-11-14T10:00:00Z"))).toBe("2026-10-15");
+  });
+});
+
+describe("capOpenWindows: tope del calculo en vivo (los mas recientes)", () => {
+  const windows = (n: number) =>
+    openDayWindows({
+      timezone: CORDOBA,
+      today: "2026-11-30",
+      from: "2026-11-01",
+      to: "2026-11-30",
+      marked: [],
+      last: null,
+    }).slice(0, n);
+
+  it("con menos dias que el tope no recorta ni avisa", () => {
+    const capped = capOpenWindows(windows(7), 7);
+    expect(capped.truncated).toBe(false);
+    expect(capped.windows).toHaveLength(7);
+    expect(capOpenWindows([], 7)).toEqual({ windows: [], truncated: false });
+  });
+
+  it("con 30 dias sin resumir se quedan los 7 mas recientes y avisa que hay pendientes", () => {
+    const capped = capOpenWindows(windows(30), 7);
+    expect(capped.truncated).toBe(true);
+    expect(capped.windows.map((w) => w.day)).toEqual([
+      "2026-11-24",
+      "2026-11-25",
+      "2026-11-26",
+      "2026-11-27",
+      "2026-11-28",
+      "2026-11-29",
+      "2026-11-30",
+    ]);
+  });
+
+  it("8 dias: el tope exacto es 7 (se descarta el mas viejo) y el orden de entrada no importa", () => {
+    const reversed = [...windows(8)].reverse();
+    const capped = capOpenWindows(reversed, 7);
+    expect(capped.truncated).toBe(true);
+    expect(capped.windows[0]!.day).toBe("2026-11-02");
+    expect(capped.windows.at(-1)!.day).toBe("2026-11-08");
+  });
+});
+
+describe("openDayWindows: dias del rango que el panel calcula en vivo (tiempo real)", () => {
+  const base = { timezone: CORDOBA, today: "2026-11-14" } as const;
+  const days = (windows: Array<{ day: string }>): string[] => windows.map((w) => w.day);
+
+  it("sin ningun resumen: todos los dias del rango hasta hoy, con su ventana natural", () => {
+    const windows = openDayWindows({
+      ...base,
+      from: "2026-11-12",
+      to: "2026-11-14",
+      marked: [],
+      last: null,
+    });
+    expect(days(windows)).toEqual(["2026-11-12", "2026-11-13", "2026-11-14"]);
+    expect(windows[2]!.windowStart.toISOString()).toBe("2026-11-14T03:00:00.000Z");
+    expect(windows[2]!.windowEnd.toISOString()).toBe("2026-11-15T03:00:00.000Z");
+  });
+
+  it("los dias con marcador no se calculan en vivo; el dia en curso si", () => {
+    const windows = openDayWindows({
+      ...base,
+      from: "2026-11-10",
+      to: "2026-11-14",
+      marked: ["2026-11-10", "2026-11-11", "2026-11-12", "2026-11-13"],
+      last: { day: "2026-11-13", windowEnd: new Date("2026-11-14T03:00:00Z") },
+    });
+    expect(days(windows)).toEqual(["2026-11-14"]);
+  });
+
+  it("antes de las 03:00 locales el dia de ayer todavia no tiene marcador y tambien se calcula en vivo", () => {
+    const windows = openDayWindows({
+      ...base,
+      from: "2026-11-13",
+      to: "2026-11-14",
+      marked: ["2026-11-12"],
+      last: { day: "2026-11-12", windowEnd: new Date("2026-11-13T03:00:00Z") },
+    });
+    expect(days(windows)).toEqual(["2026-11-13", "2026-11-14"]);
+  });
+
+  it("el primer dia abierto empieza donde termino la ventana del ultimo marcador (la misma cadena del cron)", () => {
+    // Cambio de zona: el ultimo marcador termino a las 02:00Z del 14 (no a la medianoche local de hoy).
+    const windows = openDayWindows({
+      ...base,
+      from: "2026-11-14",
+      to: "2026-11-14",
+      marked: [],
+      last: { day: "2026-11-13", windowEnd: new Date("2026-11-14T02:00:00Z") },
+    });
+    expect(windows[0]!.windowStart.toISOString()).toBe("2026-11-14T02:00:00.000Z");
+    expect(windows[0]!.windowEnd.toISOString()).toBe("2026-11-15T03:00:00.000Z");
+  });
+
+  it("con el cron caido varios dias, encadena los dias abiertos aunque el rango empiece despues", () => {
+    const windows = openDayWindows({
+      ...base,
+      from: "2026-11-13",
+      to: "2026-11-14",
+      marked: [],
+      last: { day: "2026-11-10", windowEnd: new Date("2026-11-11T03:00:00Z") },
+    });
+    expect(days(windows)).toEqual(["2026-11-13", "2026-11-14"]);
+    expect(windows[0]!.windowStart.toISOString()).toBe("2026-11-13T03:00:00.000Z");
+  });
+
+  it("nunca incluye dias futuros (el rango puede terminar despues de hoy)", () => {
+    const windows = openDayWindows({
+      ...base,
+      from: "2026-11-14",
+      to: "2026-11-20",
+      marked: [],
+      last: null,
+    });
+    expect(days(windows)).toEqual(["2026-11-14"]);
+  });
+
+  it("un rango enteramente resumido no pide nada en vivo; un hueco anterior al primer resumen usa su ventana natural", () => {
+    expect(
+      openDayWindows({
+        ...base,
+        from: "2026-11-10",
+        to: "2026-11-12",
+        marked: ["2026-11-10", "2026-11-11", "2026-11-12"],
+        last: { day: "2026-11-13", windowEnd: new Date("2026-11-14T03:00:00Z") },
+      }),
+    ).toEqual([]);
+    const gap = openDayWindows({
+      ...base,
+      from: "2026-11-08",
+      to: "2026-11-10",
+      marked: ["2026-11-10"],
+      last: { day: "2026-11-13", windowEnd: new Date("2026-11-14T03:00:00Z") },
+    });
+    expect(days(gap)).toEqual(["2026-11-08", "2026-11-09"]);
+    expect(gap[0]!.windowStart.toISOString()).toBe("2026-11-08T03:00:00.000Z");
+  });
+
+  it("corte de dia con la zona del tenant: a las 02:30Z del 15 en Cordoba todavia es el 14 (hoy)", () => {
+    const today = toDayKey(new Date("2026-11-15T02:30:00Z"), CORDOBA);
+    const windows = openDayWindows({
+      timezone: CORDOBA,
+      from: "2026-11-14",
+      to: "2026-11-15",
+      marked: [],
+      last: null,
+      today,
+    });
+    expect(days(windows)).toEqual(["2026-11-14"]);
   });
 });

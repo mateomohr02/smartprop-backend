@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import type { Express } from "express";
 import request from "supertest";
 import type { SecurityDeps } from "../src/app.js";
@@ -7,7 +7,9 @@ import {
   summarizeMetrics,
   type SummarizeMetricsSummary,
 } from "../src/worker/jobs/summarize-metrics.js";
+import { SITE_HEADERS, signSiteRequest } from "../src/shared/middlewares/validateSiteSignature.js";
 import { startAuthHarness, type AuthHarness } from "./auth-harness.js";
+import { HUMAN_UA } from "./metrics-world.js";
 import {
   prepareInventoryWorld,
   type InventoryWorld,
@@ -66,6 +68,8 @@ export interface MetricsPanelWorld {
   /** Cambia el estado del tenant (como el backoffice). */
   setStatus(tenant: TenantKey, status: string): Promise<void>;
   event(tenant: TenantKey, at: string, input?: RawEventInput): Promise<void>;
+  /** Ingesta REAL (`POST /public/events`, firmado con la clave del sitio del tenant) con el reloj del mundo. */
+  ingest(tenant: TenantKey, events: unknown[], clientIp?: string): request.Test;
   search(tenant: TenantKey, at: string, input?: RawSearchInput): Promise<void>;
   /** Corre el job nocturno real con el reloj en `at` (opcionalmente solo para `tenants`). */
   summarize(at: string, tenants?: readonly TenantKey[]): Promise<SummarizeMetricsSummary>;
@@ -92,10 +96,27 @@ export async function startMetricsPanelWorld(options: {
   let w!: InventoryWorld;
   const tenantId: Record<TenantKey, string> = { a: "", b: "" };
 
+  const siteKeys: Record<TenantKey, string> = { a: "", b: "" };
   const prepare = async (): Promise<void> => {
     w = await prepareInventoryWorld(h);
     tenantId.a = h.seed.a.id;
     tenantId.b = h.seed.b.id;
+    // Claves del sitio para poder ingerir como lo hace el servidor del sitio (firma HMAC).
+    await h.migrator.query("BEGIN");
+    try {
+      await h.migrator.query(`SELECT set_config('app.role', 'superadmin', true)`);
+      for (const key of ["a", "b"] as const) {
+        siteKeys[key] = randomBytes(24).toString("hex");
+        await h.migrator.query(`UPDATE "Tenant" SET "siteApiKeyEnc" = $1 WHERE "id" = $2`, [
+          h.cipher.encrypt(siteKeys[key], tenantId[key]),
+          tenantId[key],
+        ]);
+      }
+      await h.migrator.query("COMMIT");
+    } catch (error) {
+      await h.migrator.query("ROLLBACK");
+      throw error;
+    }
     // La siembra deja un evento, un rechazo y una busqueda de ejemplo por tenant: estas pruebas cuentan lo suyo.
     await clear();
   };
@@ -191,6 +212,36 @@ export async function startMetricsPanelWorld(options: {
           input.resultCount ?? 0,
         ],
       );
+    },
+    ingest(tenant, events, clientIp = "203.0.113.10") {
+      const path = "/api/v1/public/events";
+      const body = JSON.stringify({
+        events,
+        context: { userAgent: HUMAN_UA, country: "AR", region: "S" },
+      });
+      const timestamp = Math.floor(h.clock.now().getTime() / 1000);
+      const nonce = randomBytes(16).toString("hex");
+      return request(app)
+        .post(path)
+        .set("Content-Type", "application/json")
+        .set(SITE_HEADERS.tenantId, tenantId[tenant])
+        .set(SITE_HEADERS.timestamp, String(timestamp))
+        .set(SITE_HEADERS.nonce, nonce)
+        .set(SITE_HEADERS.clientIp, clientIp)
+        .set(
+          SITE_HEADERS.signature,
+          signSiteRequest(siteKeys[tenant], {
+            method: "POST",
+            url: path,
+            timestamp,
+            nonce,
+            tenantId: tenantId[tenant],
+            body,
+            clientIp,
+            userAgent: undefined,
+          }),
+        )
+        .send(body);
     },
     summarize(at, tenants) {
       h.clock.set(at);

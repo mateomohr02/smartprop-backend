@@ -19,6 +19,8 @@ interface FakeState {
   earliest: Date | null;
   eventUpserts: DayMarker[];
   searchGroups: RawSearchGroup[];
+  /** Cantidad de ventanas de cada consulta de busquedas (una consulta por llamada). */
+  searchGroupCalls: number[];
   searchUpserts: Array<{ day: DayKey; rows: SearchSummaryUpsert[] }>;
   propertyTypes: Map<string, string>;
   active: ActiveLocality[];
@@ -34,6 +36,7 @@ function fake(initial: Partial<FakeState> = {}) {
     earliest: null,
     eventUpserts: [],
     searchGroups: [],
+    searchGroupCalls: [],
     searchUpserts: [],
     propertyTypes: new Map(),
     active: [],
@@ -53,7 +56,10 @@ function fake(initial: Partial<FakeState> = {}) {
       return Promise.resolve(1);
     },
     dayTotals: () => Promise.resolve(state.totals),
-    searchGroups: () => Promise.resolve(state.searchGroups),
+    searchGroups: (_t, windows) => {
+      state.searchGroupCalls.push(windows.length);
+      return Promise.resolve(state.searchGroups);
+    },
     upsertSearchSummary: (_t, day, rows) => {
       state.searchUpserts.push({ day, rows: [...rows] });
       return Promise.resolve();
@@ -84,7 +90,7 @@ describe("resumen nocturno de un tenant (L06)", () => {
       TZ,
       NOW,
     );
-    expect(result).toEqual({ days: [], unresolvedSearches: 0 });
+    expect(result).toEqual({ days: [], unresolvedSearches: 0, backlogDays: 0 });
     expect(state.markers).toEqual([]);
   });
 
@@ -121,6 +127,17 @@ describe("resumen nocturno de un tenant (L06)", () => {
     expect(again.days).toEqual([]);
     expect(state.eventUpserts).toHaveLength(upserts);
     expect(JSON.stringify(state.markers)).toBe(markers);
+  });
+
+  it("backlogDays cuenta los dias vencidos sin resumir al empezar (cron con atraso); con el cron al dia es 0", async () => {
+    const { repository } = fake({ earliest: new Date("2026-11-10T10:00:00Z") });
+    const service = createMetricSummaryService({ repository });
+    const late = await service.summarizeTenant(TENANT, TZ, NOW); // del 10 al 14
+    expect(late.backlogDays).toBe(5);
+    expect(late.days).toHaveLength(5);
+    const nextDay = new Date("2026-11-16T06:00:00Z"); // 03:00 del 16: vence el 15
+    expect((await service.summarizeTenant(TENANT, TZ, nextDay)).backlogDays).toBe(1);
+    expect((await service.summarizeTenant(TENANT, TZ, nextDay)).backlogDays).toBe(0);
   });
 
   it("todavia no vence el dia de ayer antes de las 03:00 locales", async () => {
@@ -333,5 +350,78 @@ describe("recalculo y retencion", () => {
     const { repository, state } = fake();
     await createMetricSummaryService({ repository }).retainRaw(TENANT, NOW);
     expect(state.retained).toEqual(["2026-10-16"]);
+  });
+});
+
+describe("busquedas en vivo de los dias sin resumir (tiempo real del panel)", () => {
+  const raw: RawSearchGroup = {
+    operation: "sale",
+    propertyType: "casa",
+    locality: "oro-verde",
+    neighborhood: null,
+    currency: "USD",
+    priceMin: null,
+    priceMax: 8_000_000,
+    bedrooms: 2,
+    searches: 4,
+    zeroResults: 3,
+  };
+  const state: Partial<FakeState> = {
+    searchGroups: [raw],
+    propertyTypes: new Map([["casa", ID(1)]]),
+    active: [
+      {
+        localityId: ID(2),
+        slug: "oro-verde",
+        provinceSlug: "entre-rios",
+        departmentSlug: "parana",
+      },
+    ],
+  };
+  const window: DayMarker = {
+    day: "2026-11-14",
+    timezone: TZ,
+    windowStart: new Date("2026-11-14T03:00:00Z"),
+    windowEnd: new Date("2026-11-15T03:00:00Z"),
+  };
+
+  it("MET-06: da exactamente las filas que el resumen nocturno escribiria para el mismo crudo", async () => {
+    const live = fake(state);
+    const liveRows = await createMetricSummaryService({
+      repository: live.repository,
+    }).liveSearchSummary(TENANT, [window]);
+    const nightly = fake({ ...state, earliest: new Date("2026-11-14T10:00:00Z") });
+    await createMetricSummaryService({ repository: nightly.repository }).summarizeTenant(
+      TENANT,
+      TZ,
+      NOW,
+    );
+    expect(liveRows).toEqual(nightly.state.searchUpserts.flatMap((u) => u.rows));
+    expect(liveRows).toHaveLength(1);
+    // En vivo no escribe nada: ni resumen ni marcador.
+    expect(live.state.searchUpserts).toEqual([]);
+    expect(live.state.markers).toEqual([]);
+  });
+
+  it("varias ventanas abiertas salen de UNA sola consulta (no una por ventana)", async () => {
+    const f = fake(state);
+    const second: DayMarker = {
+      ...window,
+      day: "2026-11-15",
+      windowStart: window.windowEnd,
+      windowEnd: new Date("2026-11-16T03:00:00Z"),
+    };
+    await createMetricSummaryService({ repository: f.repository }).liveSearchSummary(TENANT, [
+      window,
+      second,
+    ]);
+    expect(f.state.searchGroupCalls).toEqual([2]);
+  });
+
+  it("sin ventanas abiertas no hay busquedas en vivo; lo que no resuelve a ids se descarta como en el resumen", async () => {
+    const f = fake({ ...state, propertyTypes: new Map() });
+    const service = createMetricSummaryService({ repository: f.repository });
+    expect(await service.liveSearchSummary(TENANT, [])).toEqual([]);
+    expect(await service.liveSearchSummary(TENANT, [window])).toEqual([]);
   });
 });

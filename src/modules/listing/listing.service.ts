@@ -26,6 +26,7 @@ import type { Clock } from "../../shared/clock/index.js";
 import { CodedError, forbidden, notFound, validationError } from "../../shared/http/errors.js";
 import type { SessionLocals } from "../../shared/http/locals.js";
 import { requireContext, requireTenantId } from "../../shared/tenancy/index.js";
+import type { OpenWindowsResolver } from "../metrics/metrics.open-windows.js";
 import { writeAudit } from "../auth/audit.js";
 import { MAX_LIST_PAGE } from "./listing.config.js";
 import { AGENT_INVALID, conflict } from "./listing.errors.js";
@@ -59,6 +60,8 @@ export interface ListingServiceDeps {
   repository: ListingRepository;
   clock: Clock;
   mediaUrls: MediaUrls;
+  /** Dias del rango sin resumir (visitas en tiempo real). */
+  openWindows: OpenWindowsResolver;
 }
 
 /** Datos comerciales con los que nace un borrador (alta o duplicado). */
@@ -89,7 +92,12 @@ const EVENT_BY_TARGET = {
  * revalidacion del sitio en la misma transaccion. Si el request termina con error 4xx, el middleware hace
  * rollback de todo: nada queda a medias.
  */
-export function createListingService({ repository, clock, mediaUrls }: ListingServiceDeps) {
+export function createListingService({
+  repository,
+  clock,
+  mediaUrls,
+  openWindows,
+}: ListingServiceDeps) {
   async function timeContext(): Promise<{ time: TimeContext; tenant: TenantInfo }> {
     const tenant = await loadTenantInfo();
     return { time: { now: clock.now(), timeZone: tenant.timezone }, tenant };
@@ -251,19 +259,26 @@ export function createListingService({ repository, clock, mediaUrls }: ListingSe
         limit: query.pageSize,
         offset: (query.page - 1) * query.pageSize,
       });
-      // Una sola agregacion por pagina (sin N+1): leads del tenant y visitas de los ultimos 30 dias YA resumidos
-      // (dias de `Tenant.timezone`; el dia en curso todavia no esta resumido).
+      // Una sola agregacion por pagina (sin N+1): leads del tenant y visitas de los ultimos 30 dias (dias de
+      // `Tenant.timezone`), en tiempo real: los dias sin resumir se agregan en vivo del crudo.
       const today = toDayKey(time.now, time.timeZone);
+      const from = addDays(today, -(VISITS_WINDOW_DAYS - 1));
+      const { windows: open } = await openWindows(
+        requireTenantId(),
+        { from, to: today },
+        time.timeZone,
+      );
       const stats = await repository.pageStats(
         rows.map((row) => row.id),
-        addDays(today, -(VISITS_WINDOW_DAYS - 1)),
+        from,
         today,
+        open,
       );
       return {
         items: rows.map((row) =>
           toListingListItemDto(row, time, (id) => mediaUrls.thumbnail(id, "image"), {
             leadCount: stats.leadCount.get(row.id) ?? 0,
-            visits30d: stats.visits === null ? null : (stats.visits.get(row.id) ?? 0),
+            visits30d: stats.visits.get(row.id) ?? 0,
           }),
         ),
         page: query.page,

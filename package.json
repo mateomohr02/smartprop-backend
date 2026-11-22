@@ -16,6 +16,7 @@
     "test": "vitest run",
     "test:integration": "vitest run --config vitest.integration.config.ts",
     "test:isolation": "vitest run --config vitest.isolation.config.ts",
+    "test:perf": "vitest run --config vitest.perf.config.ts",
     "db:bootstrap": "tsx src/db/bootstrap.ts",
     "db:migrate": "tsx src/db/migrate.ts up",
     "db:ensure-partitions": "tsx src/db/ensure-partitions.ts",

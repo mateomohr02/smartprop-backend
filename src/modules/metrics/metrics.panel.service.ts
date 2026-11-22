@@ -38,6 +38,8 @@ import type { FeatureGate } from "../../shared/middlewares/validateSubscription.
 import { requireTenantId } from "../../shared/tenancy/index.js";
 import { loadTenantInfo } from "../listing/listing.loaders.js";
 import { daysOnMarket } from "../listing/listing.days.js";
+import type { MetricSummaryService } from "./metrics.summary.service.js";
+import type { OpenWindowsResolver } from "./metrics.open-windows.js";
 import { zonedDayStart } from "./metrics.time.js";
 
 /**
@@ -45,9 +47,12 @@ import { zonedDayStart } from "./metrics.time.js";
  * `app.tenant_id`: el tenant sale del contexto (nunca del request) y un recurso de otro tenant es 404. Devuelve AGREGADOS
  * con los DTOs de `packages/shared`: sin datos personales ni el hash diario del visitante.
  *
- * Los dias se cortan en `Tenant.timezone`. El panel muestra los dias YA RESUMIDOS (el resumen corre a las 03:00 locales
- * del dia siguiente): el dia en curso y, antes de las 03:00, el de ayer todavia no aparecen en visitas; los leads, las
- * visitas y los motivos se leen en vivo de sus tablas. Los textos que vienen del visitante (campania) los escapa el panel.
+ * Los dias se cortan en `Tenant.timezone`. TIEMPO REAL (D3: el crudo "sirve para el hoy en vivo"): los dias del rango que
+ * todavia no tienen marcador de resumen (el dia en curso y, hasta que corre el cron de las 03:00 locales, el de ayer) se
+ * agregan en vivo del crudo con LA MISMA regla del resumen nocturno (`metric-aggregate.sql.ts`, `liveSearchSummary`) y
+ * se combinan con los dias ya resumidos. Un evento ingerido aparece en la respuesta siguiente, y al resumirse el dia el
+ * numero no cambia (MET-06). Los leads, las visitas y los motivos de rechazo siempre se leyeron en vivo de sus tablas.
+ * Los textos que vienen del visitante (campania) los escapa el panel.
  */
 
 export interface MetricsPanelDeps {
@@ -55,6 +60,10 @@ export interface MetricsPanelDeps {
   clock: Clock;
   /** Planes del tenant (`metrics.segmented`, `metrics.funnel`, `search.unmet.full`). Falla cerrado hasta M8. */
   gate: FeatureGate;
+  /** Agregacion en vivo de las busquedas de los dias sin resumir: la MISMA del resumen nocturno. */
+  summary: Pick<MetricSummaryService, "liveSearchSummary">;
+  /** Dias del rango sin resumir que se agregan en vivo (con tope). */
+  openWindows: OpenWindowsResolver;
 }
 
 const KEYS: Record<keyof MetricsAccess, FeatureKey> = {
@@ -97,7 +106,7 @@ export function periodsOf(from: DayKey, to: DayKey, granularity: MetricsGranular
 }
 
 export function createMetricsPanelService(deps: MetricsPanelDeps) {
-  const { repository, clock, gate } = deps;
+  const { repository, clock, gate, summary, openWindows } = deps;
 
   async function accessFor(session: SessionLocals): Promise<MetricsAccess> {
     const enabled: FeatureKey[] = [];
@@ -122,7 +131,15 @@ export function createMetricsPanelService(deps: MetricsPanelDeps) {
     range: MetricsRange,
     timezone: string,
     granularity: MetricsGranularity = "day",
-  ): MetricsRangeDto => ({ from: range.from, to: range.to, granularity, timezone });
+    /** Hay dias sin resumir mas viejos que el tope del calculo en vivo (sus numeros pueden estar incompletos). */
+    hasPendingDays = false,
+  ): MetricsRangeDto => ({
+    from: range.from,
+    to: range.to,
+    granularity,
+    timezone,
+    ...(hasPendingDays ? { hasPendingDays: true } : {}),
+  });
 
   return {
     /** Fuente unica de los accesos por plan (la usa tambien el panel para dibujar los bloqueos). */
@@ -133,19 +150,27 @@ export function createMetricsPanelService(deps: MetricsPanelDeps) {
       const tenantId = requireTenantId();
       const { timezone } = await loadTenantInfo();
       const window = windowOf(query, timezone);
+      const live = await openWindows(tenantId, query, timezone);
+      const open = live.windows;
       const [views, visitors, leads, intent, top, access] = await Promise.all([
-        repository.dailyViews(tenantId, query.from, query.to),
-        repository.dailyVisitors(tenantId, query.from, query.to),
+        repository.dailyViews(tenantId, query.from, query.to, open),
+        repository.dailyVisitors(tenantId, query.from, query.to, open),
         repository.leadsPerDay(tenantId, timezone, window.start, window.end),
-        repository.eventCounts(tenantId, query.from, query.to, [
-          "whatsapp_click",
-          "phone_click",
-          "contact_click",
-          "lead_submit",
-          "post_view",
-          "post_share",
-        ]),
-        repository.topListings(tenantId, query.from, query.to, MAX_TOP_LISTINGS),
+        repository.eventCounts(
+          tenantId,
+          query.from,
+          query.to,
+          [
+            "whatsapp_click",
+            "phone_click",
+            "contact_click",
+            "lead_submit",
+            "post_view",
+            "post_share",
+          ],
+          open,
+        ),
+        repository.topListings(tenantId, query.from, query.to, MAX_TOP_LISTINGS, open),
         accessFor(session),
       ]);
       const titles = await repository.listingTitles(
@@ -172,7 +197,7 @@ export function createMetricsPanelService(deps: MetricsPanelDeps) {
       const count = (type: string): number => intent.get(type) ?? 0;
 
       return {
-        range: rangeDto(query, timezone, query.granularity),
+        range: rangeDto(query, timezone, query.granularity, live.truncated),
         totals: {
           pageViews: sum("pageViews"),
           uniqueVisitors: sum("uniqueVisitors"),
@@ -204,6 +229,8 @@ export function createMetricsPanelService(deps: MetricsPanelDeps) {
     async traffic(query: MetricsTrafficQuery): Promise<MetricsTrafficDto> {
       const tenantId = requireTenantId();
       const { timezone } = await loadTenantInfo();
+      const live = await openWindows(tenantId, query, timezone);
+      const open = live.windows;
       const eventType = query.groupBy.includes("section") ? "section_view" : "page_view";
       const top = query.groupBy.includes("campaign")
         ? await repository.topCampaigns(
@@ -212,6 +239,7 @@ export function createMetricsPanelService(deps: MetricsPanelDeps) {
             query.to,
             eventType,
             MAX_TRAFFIC_CAMPAIGNS,
+            open,
           )
         : null;
       const found = await repository.traffic(
@@ -222,6 +250,7 @@ export function createMetricsPanelService(deps: MetricsPanelDeps) {
         query.groupBy,
         top,
         isGeoCrossed(query.groupBy),
+        open,
       );
       // Red de seguridad: `maskSmallCells` de shared sobre lo que dejo pasar el corte por dia (que ya suma solo celdas-dia
       // de 3 o mas visitantes, asi que aca no deberia quitar nada).
@@ -251,7 +280,7 @@ export function createMetricsPanelService(deps: MetricsPanelDeps) {
 
       const anyHidden = found.anyHidden || masked.hiddenCells > 0;
       return {
-        range: rangeDto(query, timezone),
+        range: rangeDto(query, timezone, "day", live.truncated),
         groupBy: query.groupBy,
         rows: visible.map((row) => {
           const lead = leadCounts?.get(
@@ -280,6 +309,7 @@ export function createMetricsPanelService(deps: MetricsPanelDeps) {
       if (!listing) throw notFound();
       const { timezone } = await loadTenantInfo();
       const window = windowOf(query, timezone);
+      const live = await openWindows(tenantId, query, timezone);
       const counts = await repository.funnel(
         tenantId,
         listingId,
@@ -287,9 +317,10 @@ export function createMetricsPanelService(deps: MetricsPanelDeps) {
         query.to,
         window.start,
         window.end,
+        live.windows,
       );
       return {
-        range: rangeDto(query, timezone),
+        range: rangeDto(query, timezone, "day", live.truncated),
         listingId,
         views: counts.views,
         interactions: {
@@ -349,15 +380,19 @@ export function createMetricsPanelService(deps: MetricsPanelDeps) {
       const limited = !access.unmetFull;
       const pageSize = limited ? UNMET_DEMAND_BASE_LIMIT : query.pageSize;
       const page = limited ? 1 : query.page;
+      const live = await openWindows(tenantId, query, timezone);
+      const open = live.windows;
       const { rows, total } = await repository.unmet(
         tenantId,
         query.from,
         query.to,
         pageSize,
         (page - 1) * pageSize,
+        open.length === 0 ? [] : await summary.liveSearchSummary(tenantId, open),
+        open.map((window) => window.day),
       );
       return {
-        range: rangeDto(query, timezone),
+        range: rangeDto(query, timezone, "day", live.truncated),
         items: rows.map((row) => ({
           operation: row.operation,
           propertyType:

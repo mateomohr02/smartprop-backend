@@ -46,6 +46,8 @@ export interface TenantSummaryResult {
   days: DayKey[];
   /** Busquedas cuyos slugs no se pudieron resolver a ids (no entran al resumen; solo se cuentan). */
   unresolvedSearches: number;
+  /** Dias vencidos que estaban SIN resumir al empezar la corrida (el cron llevaba atraso); 0 con el cron al dia. */
+  backlogDays: number;
 }
 
 export function createMetricSummaryService(deps: MetricSummaryServiceDeps) {
@@ -57,7 +59,7 @@ export function createMetricSummaryService(deps: MetricSummaryServiceDeps) {
     await repository.upsertEventSummary(tenantId, window);
     const { rows, unresolved } = await resolveSearches(
       tenantId,
-      await repository.searchGroups(tenantId, window),
+      await repository.searchGroups(tenantId, [window]),
     );
     await repository.upsertSearchSummary(tenantId, window.day, rows);
     await repository.saveMarker(tenantId, window, await repository.dayTotals(tenantId, window));
@@ -154,6 +156,20 @@ export function createMetricSummaryService(deps: MetricSummaryServiceDeps) {
   }
 
   return {
+    /**
+     * Busquedas de dias que todavia NO tienen marcador, agregadas en vivo con la MISMA regla del resumen (agrupar los
+     * filtros crudos, resolver slugs a ids, rangos de dormitorios y precio; lo que no se resuelve se descarta igual).
+     * Las usa el panel para la demanda insatisfecha del dia en curso; no escribe nada.
+     */
+    async liveSearchSummary(
+      tenantId: string,
+      windows: readonly DayMarker[],
+    ): Promise<SearchSummaryUpsert[]> {
+      // UNA consulta con las ventanas de todos los dias abiertos (no una por ventana).
+      const groups = await repository.searchGroups(tenantId, windows);
+      return (await resolveSearches(tenantId, groups)).rows;
+    },
+
     /** Resume los dias vencidos y pendientes del tenant (uno tras otro, contiguos). */
     async summarizeTenant(
       tenantId: string,
@@ -168,10 +184,14 @@ export function createMetricSummaryService(deps: MetricSummaryServiceDeps) {
       } else {
         const earliest = await repository.earliestEvent(tenantId);
         // Sin eventos no hay nada que resumir (ni que borrar).
-        if (!earliest) return { days: [], unresolvedSearches: 0 };
+        if (!earliest) return { days: [], unresolvedSearches: 0, backlogDays: 0 };
         after = addDays(toDayKey(earliest, timezone), -1);
       }
-      const result: TenantSummaryResult = { days: [], unresolvedSearches: 0 };
+      const result: TenantSummaryResult = {
+        days: [],
+        unresolvedSearches: 0,
+        backlogDays: pendingDays(after, dueThrough, Number.MAX_SAFE_INTEGER).length,
+      };
       let previousEnd = last?.windowEnd ?? null;
       for (const day of pendingDays(after, dueThrough, maxDays)) {
         const window = summaryWindow(day, timezone, previousEnd);

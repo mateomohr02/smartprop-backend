@@ -25,7 +25,15 @@ import {
   type InventoryConfig,
 } from "./listing.config.js";
 import { translateDbError } from "./listing.errors.js";
+import { resolveMetricsConfig, type MetricsConfig } from "../metrics/metrics.config.js";
+import { createOpenWindowsResolver } from "../metrics/metrics.open-windows.js";
 import { createListingService } from "./listing.service.js";
+
+/** Scopes de los contadores de lectura del listado de publicaciones (por inmobiliaria y por usuario de la sesion). */
+export const LISTING_READ_SCOPES = {
+  tenant: "listings-read:tenant",
+  user: "listings-read:user",
+} as const;
 
 export interface ListingModuleDeps {
   /** Conexion del rol `app` (las consultas corren en la transaccion del contexto del request). */
@@ -33,6 +41,8 @@ export interface ListingModuleDeps {
   clock: Clock;
   limiter: RateLimiter;
   config?: Partial<InventoryConfig> | undefined;
+  /** Limites de lectura de sesion del listado (los mismos valores que `/metrics/*`: `readPer*PerMinute`). */
+  readLimits?: Partial<MetricsConfig> | undefined;
 }
 
 const MINUTE_MS = 60_000;
@@ -72,8 +82,28 @@ export function registerListingRoutes(registry: RouteRegistry, deps: ListingModu
     repository: createListingRepository(deps.sequelize),
     clock: deps.clock,
     mediaUrls: createMediaUrls(config.mediaCloudName),
+    openWindows: createOpenWindowsResolver({ sequelize: deps.sequelize, clock: deps.clock }),
   });
   const writeLimits = inventoryWriteLimits(deps.limiter, config);
+  // El listado agrega visitas EN VIVO del crudo: mismos limites de lectura por inmobiliaria y por usuario que `/metrics/*`
+  // (contadores propios: un panel que recarga el listado no gasta el presupuesto de las metricas, ni al reves).
+  const metrics = resolveMetricsConfig(deps.readLimits);
+  const readLimits = sessionRateLimits(
+    deps.limiter,
+    {
+      tenant: {
+        scope: LISTING_READ_SCOPES.tenant,
+        limit: metrics.readPerTenantPerMinute,
+        windowMs: MINUTE_MS,
+      },
+      user: {
+        scope: LISTING_READ_SCOPES.user,
+        limit: metrics.readPerUserPerMinute,
+        windowMs: MINUTE_MS,
+      },
+    },
+    true,
+  );
   const id = (req: Request): string => String(req.params.id);
 
   registry
@@ -82,7 +112,7 @@ export function registerListingRoutes(registry: RouteRegistry, deps: ListingModu
       path: "/api/v1/listings",
       surface: "panel",
       lists: "Listing",
-      middlewares: [validateQuery(ListingListQuerySchema)],
+      middlewares: [...readLimits, validateQuery(ListingListQuerySchema)],
       handler: catchAsync(async (_req, res) => {
         sendResponse(res, 200, await service.list(res.locals.query as ListingListQuery));
       }),

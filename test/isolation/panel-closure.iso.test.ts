@@ -25,6 +25,12 @@ async function addViews(key: TenantKey, listingId: string, day: string, count: n
      VALUES ($1,$2::date,'property_view','property_detail',$3,'desktop',$4,1,0)`,
     [tenantId(key), day, listingId, count],
   );
+  // Un dia con resumen tiene su marcador (el cron escribe filas y marcador juntos): sin el, el dia se calcularia en vivo.
+  await world.migrator.query(
+    `INSERT INTO "MetricSummaryDay" ("tenantId","day","timezone","windowStart","windowEnd","events","searches","uniqueVisitors")
+     VALUES ($1,$2::date,'America/Argentina/Cordoba',$2::date,$2::date + 1,1,0,1) ON CONFLICT DO NOTHING`,
+    [tenantId(key), day],
+  );
 }
 
 async function addLeads(key: TenantKey, listingId: string, n: number) {
@@ -88,13 +94,13 @@ describe("aislamiento · leadCount y visits30d del listado de publicaciones (M5-
     expect(b.text).not.toContain(listingA);
   });
 
-  it("un tenant sin dias resumidos ve visits30d en null (nunca 0), y el de al lado no lo cambia", async () => {
+  it("un tenant sin dias resumidos ve visits30d en vivo del crudo (nunca el de B), y el de al lado no lo cambia", async () => {
     await world.migrator.query(`DELETE FROM "MetricSummaryDay" WHERE "tenantId" = $1`, [
       tenantId("a"),
     ]);
     await addViews("b", world.seed.b.listingId, "2026-11-05", 9);
     const a = await listingsAs("a");
-    expect(a.items[0]!.visits30d).toBeNull();
+    expect(a.items[0]!.visits30d).toBe(0);
     expect(typeof a.items[0]!.leadCount).toBe("number");
     expect((await listingsAs("b")).items[0]!.visits30d).toBe(9);
   });
