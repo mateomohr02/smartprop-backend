@@ -86,7 +86,7 @@ describe("cierre de la API del panel (M5-05/M6-05)", () => {
     );
   }
 
-  /** Marca un dia como resumido (sin esto `visits30d` es `null`). */
+  /** Marca un dia como resumido (el resto de los dias se agregan en vivo del crudo). */
   async function markSummarized(tenant: "a" | "b", day: string): Promise<void> {
     await w.q(
       `INSERT INTO "MetricSummaryDay" ("tenantId","day","timezone","windowStart","windowEnd","events","searches","uniqueVisitors")
@@ -323,12 +323,47 @@ describe("cierre de la API del panel (M5-05/M6-05)", () => {
     const byId = async (id: string, user: Parameters<MetricsPanelWorld["get"]>[0] = "ownerA") =>
       (await items(user)).find((item) => item.id === id)!;
 
-    it("sin dias resumidos visits30d es null (no 0); leadCount cuenta los leads de la publicacion", async () => {
+    it("sin dias resumidos visits30d sale en vivo del crudo (tiempo real, nunca null); leadCount cuenta los leads de la publicacion", async () => {
       await addLead("a", w.h.seed.a.listingId);
       await addLead("a", w.h.seed.a.listingId);
-      const item = await byId(w.h.seed.a.listingId);
-      expect(item.leadCount).toBe(2);
-      expect(item.visits30d).toBeNull();
+      const listing = w.h.seed.a.listingId;
+      expect((await byId(listing)).visits30d).toBe(0);
+      expect((await byId(listing)).leadCount).toBe(2);
+      // Una visita de hoy (el reloj del mundo es el 14, 09:00 en Cordoba) suma en la respuesta siguiente, sin cron.
+      await w.event("a", "2026-11-14T12:00:00Z", {
+        eventType: "property_view",
+        pageType: "property_detail",
+        listingId: listing,
+        visitor: "ana",
+      });
+      expect((await byId(listing)).visits30d).toBe(1);
+    });
+
+    it("MET-06: vivo == resumen; las visitas de la columna no cambian cuando el cron resume el dia, y B no suma", async () => {
+      const listing = w.h.seed.a.listingId;
+      for (const [at, visitor] of [
+        ["2026-11-13T13:00:00Z", "a"],
+        ["2026-11-13T14:00:00Z", "b"],
+        ["2026-11-14T10:00:00Z", "c"],
+      ] as const) {
+        await w.event("a", at, {
+          eventType: "property_view",
+          pageType: "property_detail",
+          listingId: listing,
+          visitor,
+        });
+      }
+      await w.event("b", "2026-11-13T13:00:00Z", {
+        eventType: "property_view",
+        pageType: "property_detail",
+        listingId: w.h.seed.b.listingId,
+        visitor: "z",
+      });
+      const live = (await byId(listing)).visits30d;
+      expect(live).toBe(3);
+      await w.summarize("2026-11-14T12:00:00Z"); // resume hasta el 13; el 14 sigue en vivo
+      expect((await byId(listing)).visits30d).toBe(live);
+      expect((await byId(w.h.seed.b.listingId, "ownerB")).visits30d).toBe(1);
     });
 
     it("suma las visitas de los ultimos 30 dias resumidos y deja afuera las anteriores", async () => {

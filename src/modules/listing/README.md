@@ -38,7 +38,7 @@ del request, ya bajo `app.tenant_id`; una publicación de otro tenant responde *
 
 ## `leadCount` y `visits30d` del listado (M5-05/M6-05)
 
-Una sola consulta por página (`repository.pageStats`, sin N+1), siempre con `tenantId` explícito y bajo RLS. `leadCount` = leads del tenant ligados a la publicación (todos los estados). `visits30d` = suma de `property_view` ya resumidos en `MetricSummary` entre hoy y los 29 días anteriores (días de `Tenant.timezone`; el día en curso todavía no está resumido). Si el tenant **no tiene ningún día resumido** (`MetricSummaryDay`), `visits30d` es `null` (el panel muestra "—", nunca 0); con resúmenes, una publicación sin visitas vale 0.
+Una sola consulta por página (`repository.pageStats`, sin N+1), siempre con `tenantId` explícito y bajo RLS. `leadCount` = leads del tenant ligados a la publicación (todos los estados). `visits30d` = suma de `property_view` entre hoy y los 29 días anteriores (días de `Tenant.timezone`), **en tiempo real**: los días resumidos salen de `MetricSummary` y los que todavía no tienen marcador (`MetricSummaryDay`), el día en curso incluido, se agregan en vivo del crudo con la misma regla del resumen nocturno (`withSummarySource` de `db/repositories/metric-aggregate.sql.ts`; ventanas de `createOpenWindowsResolver` del módulo `metrics`). Siempre es un número (una publicación sin visitas vale 0); el contrato conserva `null` por compatibilidad pero la API ya no lo emite.
 
 ## Revalidación (L08, solo el encolado)
 

@@ -88,13 +88,13 @@ describe("aislamiento · leadCount y visits30d del listado de publicaciones (M5-
     expect(b.text).not.toContain(listingA);
   });
 
-  it("un tenant sin dias resumidos ve visits30d en null (nunca 0), y el de al lado no lo cambia", async () => {
+  it("un tenant sin dias resumidos ve visits30d en vivo del crudo (nunca el de B), y el de al lado no lo cambia", async () => {
     await world.migrator.query(`DELETE FROM "MetricSummaryDay" WHERE "tenantId" = $1`, [
       tenantId("a"),
     ]);
     await addViews("b", world.seed.b.listingId, "2026-11-05", 9);
     const a = await listingsAs("a");
-    expect(a.items[0]!.visits30d).toBeNull();
+    expect(a.items[0]!.visits30d).toBe(0);
     expect(typeof a.items[0]!.leadCount).toBe("number");
     expect((await listingsAs("b")).items[0]!.visits30d).toBe(9);
   });

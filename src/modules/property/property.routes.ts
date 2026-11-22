@@ -20,6 +20,7 @@ import { resolveInventoryConfig } from "../listing/listing.config.js";
 import { translateDbError } from "../listing/listing.errors.js";
 import { inventoryWriteLimits, type ListingModuleDeps } from "../listing/listing.routes.js";
 import { createListingService } from "../listing/listing.service.js";
+import { createOpenWindowsResolver } from "../metrics/metrics.open-windows.js";
 import { createMediaUrls } from "./property.media-urls.js";
 import { createPropertyService } from "./property.service.js";
 
@@ -38,6 +39,7 @@ export function registerPropertyRoutes(registry: RouteRegistry, deps: PropertyMo
       repository: createListingRepository(deps.sequelize),
       clock: deps.clock,
       mediaUrls,
+      openWindows: createOpenWindowsResolver({ sequelize: deps.sequelize, clock: deps.clock }),
     }),
     clock: deps.clock,
     mediaUrls,

@@ -7,6 +7,7 @@ import type {
 } from "@smartprop/shared";
 import { QueryTypes, type Sequelize } from "sequelize";
 import { requireContext, requireTenantId } from "../../shared/tenancy/index.js";
+import { withSummarySource, type OpenWindow } from "./metric-aggregate.sql.js";
 
 /**
  * Acceso SQL de las publicaciones: el listado del panel (con joins) y la asignacion de slugs. SQL crudo
@@ -98,10 +99,10 @@ export function buildListingFilter(
   return { where: conditions.join(" AND "), bind };
 }
 
-/** Conteos de una pagina del listado (`leadCount`, `visits30d`). `visits` es `null` si el tenant aun no tiene dias resumidos. */
+/** Conteos de una pagina del listado (`leadCount`, `visits30d`). Las visitas son en tiempo real: siempre hay un numero. */
 export interface ListingPageStats {
   leadCount: Map<string, number>;
-  visits: Map<string, number> | null;
+  visits: Map<string, number>;
 }
 
 export function createListingRepository(sequelize: Sequelize) {
@@ -149,39 +150,35 @@ export function createListingRepository(sequelize: Sequelize) {
 
     /**
      * `leadCount` y `visits30d` de las publicaciones de UNA pagina del listado, en una sola consulta (sin N+1): leads del
-     * tenant por publicacion y visitas (`property_view`) ya resumidas en `MetricSummary` entre `fromDay` y `toDay` (dias de
-     * `Tenant.timezone`). Siempre con `tenantId`. Sin ningun dia resumido (`MetricSummaryDay`) las visitas no estan
-     * disponibles: `visits` es `null` (el panel muestra "—", nunca 0).
+     * tenant por publicacion y visitas (`property_view`) entre `fromDay` y `toDay` (dias de `Tenant.timezone`): los dias ya
+     * resumidos salen de `MetricSummary` y los que todavia no tienen marcador (`open`) se agregan en vivo del crudo con la
+     * misma regla del resumen (tiempo real, D3). Siempre con `tenantId`.
      */
     async pageStats(
       listingIds: readonly string[],
       fromDay: string,
       toDay: string,
+      open: readonly OpenWindow[],
     ): Promise<ListingPageStats> {
       if (listingIds.length === 0) return { leadCount: new Map(), visits: new Map() };
-      const rows = await query<{
-        id: string;
-        leadCount: string;
-        visits: string;
-        hasSummaries: boolean;
-      }>(
-        `WITH page AS (SELECT unnest($2::uuid[]) AS "id"),
+      const bind: unknown[] = [requireTenantId(), fromDay, toDay, [...listingIds]];
+      const head = withSummarySource(open, bind);
+      const rows = await query<{ id: string; leadCount: string; visits: string }>(
+        `${head}, page AS (SELECT unnest($4::uuid[]) AS "id"),
               leads AS (
                 SELECT "listingId" AS "id", count(*) AS "n" FROM "Lead"
-                WHERE "tenantId" = $1::uuid AND "listingId" = ANY($2::uuid[]) GROUP BY "listingId"),
+                WHERE "tenantId" = $1::uuid AND "listingId" = ANY($4::uuid[]) GROUP BY "listingId"),
               views AS (
-                SELECT "entityId" AS "id", sum("count") AS "n" FROM "MetricSummary"
-                WHERE "tenantId" = $1::uuid AND "entityId" = ANY($2::uuid[]) AND "eventType" = 'property_view'
-                  AND "day" BETWEEN $3::date AND $4::date GROUP BY "entityId")
-         SELECT page."id", COALESCE(leads."n", 0)::text AS "leadCount", COALESCE(views."n", 0)::text AS "visits",
-                EXISTS (SELECT 1 FROM "MetricSummaryDay" d WHERE d."tenantId" = $1::uuid) AS "hasSummaries"
+                SELECT "entityId" AS "id", sum("count") AS "n" FROM "ms"
+                WHERE "tenantId" = $1::uuid AND "entityId" = ANY($4::uuid[]) AND "eventType" = 'property_view'
+                  AND "day" BETWEEN $2::date AND $3::date GROUP BY "entityId")
+         SELECT page."id", COALESCE(leads."n", 0)::text AS "leadCount", COALESCE(views."n", 0)::text AS "visits"
          FROM page LEFT JOIN leads ON leads."id" = page."id" LEFT JOIN views ON views."id" = page."id"`,
-        [requireTenantId(), [...listingIds], fromDay, toDay],
+        bind,
       );
-      const hasSummaries = rows.some((row) => row.hasSummaries);
       return {
         leadCount: new Map(rows.map((row) => [row.id, Number(row.leadCount)])),
-        visits: hasSummaries ? new Map(rows.map((row) => [row.id, Number(row.visits)])) : null,
+        visits: new Map(rows.map((row) => [row.id, Number(row.visits)])),
       };
     },
 

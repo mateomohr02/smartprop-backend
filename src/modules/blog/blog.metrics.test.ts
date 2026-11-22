@@ -44,18 +44,25 @@ function service(rows: PostMetricsRow[], maxRows = 2) {
       return Promise.resolve({ rows, totals: { views: 99, interactions: 7, shares: 3 } });
     },
   };
-  return { svc: createPostMetricsService({ repository, maxRows }), calls };
+  const window = {
+    day: "2026-11-12",
+    timezone: "America/Argentina/Cordoba",
+    windowStart: new Date("2026-11-12T03:00:00Z"),
+    windowEnd: new Date("2026-11-13T03:00:00Z"),
+  };
+  const openWindows = () => Promise.resolve([window]);
+  return { svc: createPostMetricsService({ repository, maxRows, openWindows }), calls, window };
 }
 
 describe("metricas por nota (servicio)", () => {
   it("pide una fila de mas al repositorio para saber si hubo mas, y recorta a `maxRows`", async () => {
-    const { svc, calls } = service([row(1), row(2), row(3)]);
+    const { svc, calls, window } = service([row(1), row(2), row(3)]);
     const dto = await inContext(() => svc.byPost({ from: "2026-11-10", to: "2026-11-12" }));
     PostMetricsDtoSchema.parse(dto);
     expect(dto.items.map((i) => i.title)).toEqual(["Nota 1", "Nota 2"]);
     expect(dto.hasMore).toBe(true);
-    // (tenantId del contexto, from, to, maxRows): el repositorio suma 1 por su cuenta.
-    expect(calls[0]).toEqual([TENANT, "2026-11-10", "2026-11-12", 2]);
+    // (tenantId del contexto, from, to, maxRows, dias abiertos en vivo): el repositorio suma 1 por su cuenta.
+    expect(calls[0]).toEqual([TENANT, "2026-11-10", "2026-11-12", 2, [window]]);
   });
 
   it("sin mas filas que el tope: hasMore es false; el total viene del repositorio (todas las notas)", async () => {

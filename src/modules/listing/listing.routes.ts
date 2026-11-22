@@ -25,6 +25,7 @@ import {
   type InventoryConfig,
 } from "./listing.config.js";
 import { translateDbError } from "./listing.errors.js";
+import { createOpenWindowsResolver } from "../metrics/metrics.open-windows.js";
 import { createListingService } from "./listing.service.js";
 
 export interface ListingModuleDeps {
@@ -72,6 +73,7 @@ export function registerListingRoutes(registry: RouteRegistry, deps: ListingModu
     repository: createListingRepository(deps.sequelize),
     clock: deps.clock,
     mediaUrls: createMediaUrls(config.mediaCloudName),
+    openWindows: createOpenWindowsResolver({ sequelize: deps.sequelize, clock: deps.clock }),
   });
   const writeLimits = inventoryWriteLimits(deps.limiter, config);
   const id = (req: Request): string => String(req.params.id);
