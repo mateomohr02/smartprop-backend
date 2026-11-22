@@ -4,8 +4,10 @@ import {
   ExportListResponseSchema,
   ExportResponseSchema,
 } from "@smartprop/shared";
+import { randomBytes } from "node:crypto";
 import request from "supertest";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { encodeBase32, totpAad, totpCode, totpStep } from "../../src/shared/crypto/index.js";
 import { FakeEmailSender } from "../../src/integrations/email/index.js";
 import { FakeExportStorage } from "../../src/integrations/export-storage/index.js";
 import { createOutboxRunner, HandlerRegistry } from "../../src/shared/outbox/index.js";
@@ -95,6 +97,32 @@ describe("exportacion de datos a pedido (M8-04)", () => {
       .send({ code });
   /** Siguiente paso TOTP: cada descarga exige un codigo MAYOR que el ultimo usado. */
   const nextTotpStep = (): void => world.clock.advance(30_000);
+  /** Un segundo superadmin (secreto TOTP y sesion propios), para pruebas de concurrencia entre dos superadmins. */
+  const createSecondSuperadmin = async (): Promise<{ secret: Buffer; token: string }> => {
+    const secret = randomBytes(20);
+    const rows = await q<{ id: string }>(
+      `INSERT INTO "User" ("tenantId","role","email","emailNorm","name","passwordHash","totpSecretEnc")
+       VALUES (NULL,'superadmin','root2@example.com','root2@example.com','Root 2','hash-root-2','enc:totp') RETURNING "id"`,
+    );
+    const userId = rows[0]!.id;
+    await q(`UPDATE "User" SET "totpSecretEnc" = $1 WHERE "id" = $2`, [
+      world.cipher.encrypt(encodeBase32(secret), totpAad(userId)),
+      userId,
+    ]);
+    const family = await q<{ familyId: string }>(
+      `INSERT INTO "RefreshToken" ("userId","tenantId","tokenHash","familyId","expiresAt","mfaVerifiedAt")
+       VALUES ($1,NULL,'session-root2',gen_random_uuid(), now() + interval '30 days', now()) RETURNING "familyId"`,
+      [userId],
+    );
+    const token = world.jwt.sign({
+      sub: userId,
+      sid: family[0]!.familyId,
+      tid: null,
+      role: "superadmin",
+      mfa: true,
+    });
+    return { secret, token };
+  };
   /** Solicita la exportacion de A y devuelve su id. */
   const requestA = async (body: object = {}): Promise<string> => {
     const res = await post(world.seed.a.id, body).expect(202);
@@ -638,12 +666,21 @@ describe("exportacion de datos a pedido (M8-04)", () => {
     it("dos descargas simultaneas con la ultima descarga disponible: solo una cuenta", async () => {
       const exportId = await readyExport();
       await q(`UPDATE "DataExport" SET "downloadCount" = 2 WHERE "id" = $1`, [exportId]);
-      // Dos codigos validos distintos (pasos contiguos) para no chocar con la regla de un solo uso.
-      const [first, second] = await Promise.all([
-        download(exportId, world.superadminTotp(0)),
-        download(exportId, world.superadminTotp(1)),
+      // D25: el codigo debe ser de un paso MAYOR que el ultimo usado POR ESE superadmin. Con un solo superadmin, dos
+      // pedidos en paralelo con pasos s y s+1 dependen del orden de llegada (si llega primero el s+1, el s es un codigo
+      // "ya usado" -> 403) y ademas se serializan en la fila del usuario. Para probar el cupo de verdad, cada descarga la
+      // hace un superadmin propio, con su propio secreto y su propio codigo valido: no hay dependencia de orden ni de bloqueo.
+      const second = await createSecondSuperadmin();
+      const [first, other] = await Promise.all([
+        download(exportId, world.superadminTotp()),
+        downloadOf(
+          world.seed.a.id,
+          exportId,
+          totpCode(second.secret, totpStep(world.clock.now().getTime())),
+          second.token,
+        ),
       ]);
-      expect([first.status, second.status].sort()).toEqual([200, 409]);
+      expect([first.status, other.status].sort()).toEqual([200, 409]);
       expect(await countOf(exportId)).toBe(3);
     });
 
