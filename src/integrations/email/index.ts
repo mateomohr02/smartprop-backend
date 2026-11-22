@@ -9,6 +9,10 @@ export {
 } from "./email-sender.js";
 export { FakeEmailSender, type SentEmail } from "./fake-email-sender.js";
 export {
+  RecipientRoutingEmailSender,
+  type RecipientRoutingOptions,
+} from "./recipient-routing-sender.js";
+export {
   formatFrom,
   RESEND_DEFAULT_BASE_URL,
   ResendEmailSender,

@@ -590,6 +590,22 @@ function isMercadoPagoHttpsUrl(value: string): boolean {
   }
 }
 
+/** `http:` o `https:` con host de esta maquina (`127.0.0.1`, `localhost` o `::1`), sin credenciales. */
+function isLoopbackHttpUrl(value: string): boolean {
+  try {
+    const url = new URL(value);
+    const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    return (
+      (url.protocol === "http:" || url.protocol === "https:") &&
+      url.username === "" &&
+      url.password === "" &&
+      (host === "127.0.0.1" || host === "localhost" || host === "::1")
+    );
+  } catch {
+    return false;
+  }
+}
+
 /** `true` si la URL de Postgres apunta a esta misma maquina (localhost, 127.0.0.0/8 o ::1). */
 export function isLoopbackDatabaseUrl(url: string): boolean {
   try {
@@ -774,6 +790,33 @@ const WorkerEnvSchema = z
     EMAIL_SENDER: z.enum(["fake"]).optional(),
     /** Remitente de SmartProp (dominio verificado) para los emails de leads de un tenant sin dominio verificado y para las alertas. */
     EMAIL_FALLBACK_FROM_ADDRESS: z.email().optional(),
+    /**
+     * D30 · SOLO fuera de produccion (en produccion se rechaza). Lista de direcciones (separadas por coma, sin distinguir
+     * mayusculas) a las que se puede enviar por el proveedor REAL; cualquier otro destinatario va al envio local
+     * (`EMAIL_LOCAL_BASE_URL`, o el falso) y no sale a internet. Definida pero vacia = nada sale a internet.
+     */
+    EMAIL_ALLOWED_RECIPIENTS: z
+      .string()
+      .optional()
+      .transform((value) =>
+        value === undefined
+          ? undefined
+          : [
+              ...new Set(
+                value
+                  .split(",")
+                  .map((address) => address.trim().toLowerCase())
+                  .filter((address) => address.length > 0),
+              ),
+            ],
+      )
+      .pipe(z.array(z.email()).max(50).optional()),
+    /**
+     * D30 · SOLO fuera de produccion: raiz de un endpoint compatible con Resend que recibe lo desviado por
+     * `EMAIL_ALLOWED_RECIPIENTS` (el fake de Resend del servidor de fakes, que lo reenvia a Mailpit). Sin ella se usa el
+     * envio falso en memoria.
+     */
+    EMAIL_LOCAL_BASE_URL: z.url().optional(),
     /** Destinatarios de `admin_alert` (separados por coma): una o mas direcciones de SmartProp. Nunca se lee un `User`. */
     ADMIN_ALERT_EMAIL: z
       .string()
@@ -823,6 +866,35 @@ const WorkerEnvSchema = z
     path: ["REVALIDATE_TIMEOUT_MS"],
   })
   .superRefine((env, ctx) => {
+    // D30: el desvio de emails es solo de pruebas locales. Como los demas fakes, exige una base de datos local: un
+    // NODE_ENV mal puesto en un despliegue real no lo activa. La entrega local es un endpoint de ESTA maquina.
+    const routing = env.EMAIL_ALLOWED_RECIPIENTS !== undefined || env.EMAIL_LOCAL_BASE_URL;
+    if (routing && !isLoopbackDatabaseUrl(env.DATABASE_URL)) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["EMAIL_ALLOWED_RECIPIENTS"],
+        message:
+          "EMAIL_ALLOWED_RECIPIENTS y EMAIL_LOCAL_BASE_URL solo se admiten con una base de datos local (D30)",
+      });
+    }
+    if (env.EMAIL_LOCAL_BASE_URL) {
+      if (!isLoopbackHttpUrl(env.EMAIL_LOCAL_BASE_URL)) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["EMAIL_LOCAL_BASE_URL"],
+          message: "debe ser http(s) con host local (127.0.0.1, localhost o ::1)",
+        });
+      }
+      if (env.EMAIL_ALLOWED_RECIPIENTS === undefined) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["EMAIL_LOCAL_BASE_URL"],
+          message: "requiere EMAIL_ALLOWED_RECIPIENTS (sin la lista no hay nada que desviar)",
+        });
+      }
+    }
+  })
+  .superRefine((env, ctx) => {
     if (env.NODE_ENV !== "production") return;
     const missing = (path: string, message: string): void => {
       ctx.addIssue({ code: "custom", path: [path], message });
@@ -843,6 +915,13 @@ const WorkerEnvSchema = z
       missing("APP_BASE_URL", "en produccion debe ser https");
     }
     if (env.EMAIL_SENDER) missing("EMAIL_SENDER", "no se admite en produccion (usa Resend real)");
+    // D30: la lista de destinatarios permitidos es de pruebas locales; en produccion se envia a quien corresponda.
+    if (env.EMAIL_ALLOWED_RECIPIENTS !== undefined) {
+      missing("EMAIL_ALLOWED_RECIPIENTS", "no se admite en produccion (solo pruebas locales, D30)");
+    }
+    if (env.EMAIL_LOCAL_BASE_URL) {
+      missing("EMAIL_LOCAL_BASE_URL", "no se admite en produccion (solo pruebas locales, D30)");
+    }
     if (!env.MP_ACCESS_TOKEN) missing("MP_ACCESS_TOKEN", "es obligatoria en produccion");
     // Las exportaciones a pedido (M8-04) guardan sus archivos en Cloudinary: sin la cuenta no hay donde dejarlos.
     if (!env.CLOUDINARY_API_SECRET) {

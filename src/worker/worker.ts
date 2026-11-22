@@ -3,6 +3,7 @@ import { EnvError, loadWorkerEnv, type WorkerEnv } from "../config/env.js";
 import { CloudinaryStorage } from "../integrations/cloudinary/index.js";
 import {
   FakeEmailSender,
+  RecipientRoutingEmailSender,
   ResendEmailSender,
   type EmailSender,
 } from "../integrations/email/index.js";
@@ -86,11 +87,37 @@ async function main(): Promise<void> {
   // Sin clave de Resend, fuera de produccion, se usa el envio FALSO en memoria (nada sale a internet).
   let sender: EmailSender;
   if (env.RESEND_API_KEY && env.EMAIL_SENDER !== "fake") {
-    sender = new ResendEmailSender({
+    const real = new ResendEmailSender({
       apiKey: env.RESEND_API_KEY,
       ...(env.RESEND_API_BASE_URL ? { baseUrl: env.RESEND_API_BASE_URL } : {}),
       timeoutMs: env.EMAIL_TIMEOUT_MS,
     });
+    if (env.EMAIL_ALLOWED_RECIPIENTS === undefined) {
+      sender = real;
+    } else {
+      // D30 (solo fuera de produccion: `loadWorkerEnv` rechaza la lista en produccion). Lo que no esta en la lista va al
+      // envio local; el aviso lleva solo la cantidad, nunca las direcciones.
+      const local: EmailSender = env.EMAIL_LOCAL_BASE_URL
+        ? new ResendEmailSender({
+            // Clave de relleno: el servidor de fakes solo exige que haya una; la real NUNCA se manda al envio local.
+            apiKey: "local-delivery",
+            baseUrl: env.EMAIL_LOCAL_BASE_URL,
+            timeoutMs: env.EMAIL_TIMEOUT_MS,
+          })
+        : new FakeEmailSender();
+      sender = new RecipientRoutingEmailSender({
+        real,
+        local,
+        allowed: env.EMAIL_ALLOWED_RECIPIENTS,
+        onDiverted: (count) => {
+          logger.info({ diverted: count }, "[desviado] email enviado al envio local (D30)");
+        },
+      });
+      logger.warn(
+        { allowedRecipients: env.EMAIL_ALLOWED_RECIPIENTS.length },
+        "EMAIL_ALLOWED_RECIPIENTS activa: solo esas direcciones reciben emails reales; el resto va al envio local",
+      );
+    }
   } else {
     sender = new FakeEmailSender();
     logger.warn({}, "Resend no configurado: los emails usan el envio falso en memoria");
