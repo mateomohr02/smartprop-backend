@@ -1,6 +1,7 @@
 import { toDayKey } from "@smartprop/shared";
 import { describe, expect, it } from "vitest";
 import {
+  capOpenWindows,
   lastDueDay,
   openDayWindows,
   pendingDays,
@@ -148,6 +149,47 @@ describe("pendingDays", () => {
 describe("retencion del crudo", () => {
   it("conserva 30 dias: el corte es hoy UTC menos 30", () => {
     expect(rawRetentionCutoffDay(new Date("2026-11-14T10:00:00Z"))).toBe("2026-10-15");
+  });
+});
+
+describe("capOpenWindows: tope del calculo en vivo (los mas recientes)", () => {
+  const windows = (n: number) =>
+    openDayWindows({
+      timezone: CORDOBA,
+      today: "2026-11-30",
+      from: "2026-11-01",
+      to: "2026-11-30",
+      marked: [],
+      last: null,
+    }).slice(0, n);
+
+  it("con menos dias que el tope no recorta ni avisa", () => {
+    const capped = capOpenWindows(windows(7), 7);
+    expect(capped.truncated).toBe(false);
+    expect(capped.windows).toHaveLength(7);
+    expect(capOpenWindows([], 7)).toEqual({ windows: [], truncated: false });
+  });
+
+  it("con 30 dias sin resumir se quedan los 7 mas recientes y avisa que hay pendientes", () => {
+    const capped = capOpenWindows(windows(30), 7);
+    expect(capped.truncated).toBe(true);
+    expect(capped.windows.map((w) => w.day)).toEqual([
+      "2026-11-24",
+      "2026-11-25",
+      "2026-11-26",
+      "2026-11-27",
+      "2026-11-28",
+      "2026-11-29",
+      "2026-11-30",
+    ]);
+  });
+
+  it("8 dias: el tope exacto es 7 (se descarta el mas viejo) y el orden de entrada no importa", () => {
+    const reversed = [...windows(8)].reverse();
+    const capped = capOpenWindows(reversed, 7);
+    expect(capped.truncated).toBe(true);
+    expect(capped.windows[0]!.day).toBe("2026-11-02");
+    expect(capped.windows.at(-1)!.day).toBe("2026-11-08");
   });
 });
 

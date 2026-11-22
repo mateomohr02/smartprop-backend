@@ -3,6 +3,7 @@ import type { Sequelize } from "sequelize";
 import { TenantModel } from "../../db/models/tenant.model.js";
 import { createDailySaltRepository } from "../../db/repositories/daily-salt.repository.js";
 import { createMetricSummaryRepository } from "../../db/repositories/metric-summary.repository.js";
+import { SUMMARY_BACKLOG_ALERT_DAYS } from "../../modules/metrics/metrics.config.js";
 import { createMetricSummaryService } from "../../modules/metrics/metrics.summary.service.js";
 import type { Clock } from "../../shared/clock/index.js";
 import type { ErrorRecorder } from "../../shared/errorlog/index.js";
@@ -28,6 +29,8 @@ export interface SummarizeMetricsSummary {
   unresolvedSearches: number;
   /** Sales diarias descartadas (D3: a las 24 h). */
   saltsDeleted: number;
+  /** Tenants que encontraron mas de `SUMMARY_BACKLOG_ALERT_DAYS` dias vencidos sin resumir (cron con atraso; se alerta). */
+  tenantsWithBacklog: number;
   /** Tenants cuya pasada fallo (se registra y se sigue con el resto; su crudo NO se borra). */
   tenantErrors: number;
 }
@@ -58,6 +61,7 @@ export async function summarizeMetrics(
     rawDeleted: 0,
     unresolvedSearches: 0,
     saltsDeleted: 0,
+    tenantsWithBacklog: 0,
     tenantErrors: 0,
   };
   const now = clock.now();
@@ -97,6 +101,19 @@ export async function summarizeMetrics(
       );
       summary.daysSummarized += result.days.length;
       summary.unresolvedSearches += result.unresolvedSearches;
+      if (result.backlogDays > SUMMARY_BACKLOG_ALERT_DAYS) {
+        // Cron con atraso (caido o tenant sin marcadores): el panel solo calcula en vivo los dias mas recientes, asi que el
+        // backoffice tiene que verlo. Tipo y texto FIJOS: solo el id del tenant, nunca datos de la inmobiliaria ni PII.
+        summary.tenantsWithBacklog += 1;
+        await errorLog?.recordError({
+          source: "api",
+          errorType: "MetricSummaryBacklog",
+          message:
+            "El resumen nocturno de metricas tenia mas de 2 dias vencidos sin resumir para una inmobiliaria: el panel muestra en vivo solo los dias mas recientes hasta que se ponga al dia",
+          route: "worker:metrics-summary",
+          tenantId: tenant.id,
+        });
+      }
       // Solo si el resumen salio bien: el crudo con resumen de mas de 30 dias se borra.
       const deleted = await withTenantContext(sequelize, tenant.id, () =>
         service.retainRaw(tenant.id, now),

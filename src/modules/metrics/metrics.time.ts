@@ -110,6 +110,20 @@ export function rawRetentionCutoffDay(now: Date): DayKey {
 }
 
 /**
+ * Tope del calculo en vivo: se quedan los `max` dias abiertos MAS RECIENTES; si hubo mas, `truncated` es `true` y los
+ * anteriores no se calculan (sus numeros pueden estar incompletos). `windows` viene ordenado por dia ascendente.
+ */
+export function capOpenWindows(
+  windows: readonly SummaryWindow[],
+  max: number,
+): { windows: SummaryWindow[]; truncated: boolean } {
+  const sorted = [...windows].sort((a, b) => (a.day < b.day ? -1 : a.day > b.day ? 1 : 0));
+  return sorted.length > max
+    ? { windows: sorted.slice(sorted.length - max), truncated: true }
+    : { windows: sorted, truncated: false };
+}
+
+/**
  * Dias del rango que el panel calcula EN VIVO del crudo (D3: el crudo sirve para el "hoy" en vivo): los que no tienen
  * marcador de resumen y no son futuros. Cada uno recibe la ventana que el resumen nocturno le daria (`summaryWindow`,
  * encadenada al fin del ultimo marcador), de modo que vivo(dia) == resumen(dia) para el mismo crudo (MET-06) y el numero

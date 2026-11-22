@@ -36,7 +36,7 @@ const row = (n: number): PostMetricsRow => ({
   shares: 0,
 });
 
-function service(rows: PostMetricsRow[], maxRows = 2) {
+function service(rows: PostMetricsRow[], maxRows = 2, truncated = false) {
   const calls: unknown[][] = [];
   const repository: PostMetricsRepository = {
     byPost: (...args: unknown[]) => {
@@ -50,7 +50,7 @@ function service(rows: PostMetricsRow[], maxRows = 2) {
     windowStart: new Date("2026-11-12T03:00:00Z"),
     windowEnd: new Date("2026-11-13T03:00:00Z"),
   };
-  const openWindows = () => Promise.resolve([window]);
+  const openWindows = () => Promise.resolve({ windows: [window], truncated });
   return { svc: createPostMetricsService({ repository, maxRows, openWindows }), calls, window };
 }
 
@@ -82,6 +82,19 @@ describe("metricas por nota (servicio)", () => {
       timezone: "America/Argentina/Cordoba",
     });
     expect(dto.items).toEqual([]);
+  });
+
+  it("hasPendingDays solo se informa cuando hay dias abiertos mas viejos que el tope del calculo en vivo", async () => {
+    const full = service([row(1)], 2, true);
+    const pending = await inContext(() =>
+      full.svc.byPost({ from: "2026-10-01", to: "2026-11-12" }),
+    );
+    expect(pending.range.hasPendingDays).toBe(true);
+    PostMetricsDtoSchema.parse(pending);
+    const ok = await inContext(() =>
+      service([row(1)]).svc.byPost({ from: "2026-11-10", to: "2026-11-12" }),
+    );
+    expect(ok.range).not.toHaveProperty("hasPendingDays");
   });
 
   it("el tenant sale del CONTEXTO: sin contexto falla en vez de consultar sin tenant", async () => {

@@ -30,6 +30,7 @@ import { catchAsync } from "../../shared/utils/catchAsync.js";
 import { sessionRateLimits } from "../catalog/catalog.http.js";
 import { loadTenantInfo } from "../listing/listing.loaders.js";
 import { METRICS_READ_SCOPES, resolveMetricsConfig, type MetricsConfig } from "./metrics.config.js";
+import { createOpenWindowsResolver } from "./metrics.open-windows.js";
 import { createMetricsPanelService } from "./metrics.panel.service.js";
 import { createMetricSummaryService } from "./metrics.summary.service.js";
 import { createUtmLinkService } from "./metrics.utm-link.js";
@@ -104,6 +105,7 @@ export function registerMetricsPanelRoutes(
     summary: createMetricSummaryService({
       repository: createMetricSummaryRepository(deps.sequelize),
     }),
+    openWindows: createOpenWindowsResolver({ sequelize: deps.sequelize, clock: deps.clock }),
   });
   const utmLinks = createUtmLinkService();
   const readLimits = sessionRateLimits(

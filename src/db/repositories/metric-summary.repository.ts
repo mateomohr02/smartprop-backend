@@ -7,7 +7,13 @@ import {
 } from "@smartprop/shared";
 import { QueryTypes, type Sequelize } from "sequelize";
 import { requireContext } from "../../shared/tenancy/index.js";
-import { UNIQUE_VISITORS_SQL, eventAggregateSelect, singleWindow } from "./metric-aggregate.sql.js";
+import {
+  UNIQUE_VISITORS_SQL,
+  eventAggregateSelect,
+  manyWindows,
+  singleWindow,
+  utcBounds,
+} from "./metric-aggregate.sql.js";
 
 /**
  * SQL del resumen nocturno de metricas (L06, M6-03). TODO corre en la transaccion del contexto de UN tenant
@@ -73,7 +79,11 @@ export interface MetricSummaryRepository {
   upsertEventSummary(tenantId: string, window: DayMarker): Promise<number>;
   /** Totales del dia: eventos, busquedas y visitantes unicos (con `page_view`) de la ventana. */
   dayTotals(tenantId: string, window: DayMarker): Promise<DayTotals>;
-  searchGroups(tenantId: string, window: DayMarker): Promise<RawSearchGroup[]>;
+  /**
+   * Busquedas crudas agrupadas por sus filtros, de UNA O VARIAS ventanas en una sola consulta (`unnest` de ventanas; el
+   * cron pasa la de su dia y el panel en vivo las de los dias abiertos). Las ventanas se fusionan en un solo grupo.
+   */
+  searchGroups(tenantId: string, windows: readonly DayMarker[]): Promise<RawSearchGroup[]>;
   upsertSearchSummary(
     tenantId: string,
     day: DayKey,
@@ -197,23 +207,32 @@ export function createMetricSummaryRepository(sequelize: Sequelize): MetricSumma
       };
     },
 
-    async searchGroups(tenantId, window) {
-      const [fromDay, toDay] = utcRange(window);
+    async searchGroups(tenantId, windows) {
+      if (windows.length === 0) return [];
+      const [fromDay, toDay] = utcBounds(windows);
       const rows = await select<
         Omit<RawSearchGroup, "priceMin" | "priceMax"> & {
           priceMin: string | null;
           priceMax: string | null;
         }
       >(
-        `SELECT "operation", "propertyType", "locality", "neighborhood", "currency", "priceMin", "priceMax",
-                "bedrooms", count(*)::int AS "searches",
-                (count(*) FILTER (WHERE "resultCount" = 0))::int AS "zeroResults"
-         FROM "SearchEvent"
-         WHERE "tenantId" = $1::uuid AND "day" BETWEEN $2::date AND $3::date
-           AND "occurredAt" >= $4::timestamptz AND "occurredAt" < $5::timestamptz
-         GROUP BY "operation", "propertyType", "locality", "neighborhood", "currency", "priceMin", "priceMax",
-                  "bedrooms"`,
-        [tenantId, fromDay, toDay, window.windowStart, window.windowEnd],
+        `SELECT s."operation", s."propertyType", s."locality", s."neighborhood", s."currency", s."priceMin",
+                s."priceMax", s."bedrooms", count(*)::int AS "searches",
+                (count(*) FILTER (WHERE s."resultCount" = 0))::int AS "zeroResults"
+         FROM ${manyWindows("$4", "$5", "$6")}
+         JOIN "SearchEvent" s ON s."tenantId" = $1::uuid
+          AND s."occurredAt" >= w."windowStart" AND s."occurredAt" < w."windowEnd"
+         WHERE s."day" BETWEEN $2::date AND $3::date
+         GROUP BY s."operation", s."propertyType", s."locality", s."neighborhood", s."currency", s."priceMin",
+                  s."priceMax", s."bedrooms"`,
+        [
+          tenantId,
+          fromDay,
+          toDay,
+          windows.map((window) => window.day),
+          windows.map((window) => window.windowStart),
+          windows.map((window) => window.windowEnd),
+        ],
       );
       return rows.map((row) => ({
         ...row,

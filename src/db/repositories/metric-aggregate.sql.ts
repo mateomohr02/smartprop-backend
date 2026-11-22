@@ -82,7 +82,8 @@ const SUMMARY_COLUMNS = `"tenantId", "day", "eventType", "pageType", "section", 
 /**
  * Cabecera `WITH "ms" AS (...)` con el resumen de metricas del rango: las filas de `MetricSummary` de los dias ya
  * resumidos MAS la agregacion en vivo (`eventAggregateSelect`) de los dias abiertos `open`. Un dia sin marcador no tiene
- * filas en `MetricSummary` (el cron escribe filas y marcador en la misma transaccion), asi que no se duplica ni se pisa.
+ * filas en `MetricSummary` (el cron escribe filas y marcador en la misma transaccion); aun asi la parte almacenada EXCLUYE
+ * los dias abiertos (`"day" <> ALL(...)`): un dia nunca se cuenta dos veces, ni con datos inconsistentes.
  *
  * `bind` es la lista de parametros de la consulta que la usa; los parametros 1 (tenant), 2 (desde) y 3 (hasta) son
  * siempre los del rango. Agrega al final los arreglos de ventanas y devuelve el texto de la cabecera, con un espacio.
@@ -106,5 +107,5 @@ export function withSummarySource(open: readonly OpenWindow[], bind: unknown[]):
     fromDay: from,
     toDay: to,
   });
-  return `WITH "ms" AS (${stored} UNION ALL ${live}) `;
+  return `WITH "ms" AS (${stored} AND "day" <> ALL(${days}::date[]) UNION ALL ${live}) `;
 }

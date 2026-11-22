@@ -82,19 +82,20 @@ export function createPostMetricsService({
     async byPost(query: MetricsRange): Promise<PostMetricsDto> {
       const tenantId = requireTenantId();
       const { timezone } = await loadTenantInfo();
-      const open = await openWindows(tenantId, query, timezone);
+      const live = await openWindows(tenantId, query, timezone);
       const { rows, totals } = await repository.byPost(
         tenantId,
         query.from,
         query.to,
         maxRows,
-        open,
+        live.windows,
       );
       const range: MetricsRangeDto = {
         from: query.from,
         to: query.to,
         granularity: "day",
         timezone,
+        ...(live.truncated ? { hasPendingDays: true } : {}),
       };
       return {
         range,

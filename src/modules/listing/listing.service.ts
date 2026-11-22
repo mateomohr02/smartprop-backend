@@ -263,7 +263,11 @@ export function createListingService({
       // `Tenant.timezone`), en tiempo real: los dias sin resumir se agregan en vivo del crudo.
       const today = toDayKey(time.now, time.timeZone);
       const from = addDays(today, -(VISITS_WINDOW_DAYS - 1));
-      const open = await openWindows(requireTenantId(), { from, to: today }, time.timeZone);
+      const { windows: open } = await openWindows(
+        requireTenantId(),
+        { from, to: today },
+        time.timeZone,
+      );
       const stats = await repository.pageStats(
         rows.map((row) => row.id),
         from,

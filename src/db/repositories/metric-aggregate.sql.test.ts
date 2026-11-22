@@ -65,5 +65,7 @@ describe("SQL de agregacion compartido entre el resumen y el panel en vivo", () 
     expect(sql).toContain("unnest($5::date[], $6::timestamptz[], $7::timestamptz[])");
     expect(sql).toContain("BETWEEN $8::date AND $9::date");
     expect(sql).toContain(`e."tenantId" = $1::uuid`);
+    // Un dia nunca se cuenta dos veces: la parte almacenada excluye los dias abiertos (el mismo arreglo de dias, $5).
+    expect(sql).toContain('AND "day" <> ALL($5::date[])');
   });
 });

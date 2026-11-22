@@ -6,6 +6,8 @@ import {
   UnmetDemandDtoSchema,
 } from "@smartprop/shared";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { createErrorLogService } from "../../src/shared/errorlog/index.js";
+import { summarizeMetrics } from "../../src/worker/jobs/summarize-metrics.js";
 import {
   startMetricsPanelWorld,
   type MetricsPanelWorld,
@@ -26,7 +28,7 @@ describe("metricas en tiempo real (D3, MET-06)", () => {
   let listingA: string;
 
   beforeAll(async () => {
-    w = await startMetricsPanelWorld({ partitions: { from: "2026-11-01", to: "2026-11-20" } });
+    w = await startMetricsPanelWorld({ partitions: { from: "2026-10-10", to: "2026-11-20" } });
   }, 240_000);
   afterAll(async () => {
     await w?.close();
@@ -126,6 +128,134 @@ describe("metricas en tiempo real (D3, MET-06)", () => {
       await w.q(`SELECT 1 FROM "MetricSummaryDay" WHERE "tenantId" = $1`, [w.tenantId.a]),
     ).toHaveLength(1);
     expect(await overview("from=2026-11-14&to=2026-11-15")).toEqual(before);
+  });
+
+  describe("tope de dias abiertos (cron caido): solo los 7 mas recientes en vivo", () => {
+    /** 1 visita por dia desde el 16/10 hasta hoy (14/11): 30 dias sin ningun resumen. */
+    async function seedThirtyDays(): Promise<void> {
+      for (let i = 0; i < 30; i += 1) {
+        const day = new Date(Date.UTC(2026, 9, 16 + i, 15, 0, 0)).toISOString();
+        await w.event("a", day, { visitor: `v${String(i)}` });
+      }
+    }
+
+    it("con 30 dias sin resumir cuenta solo los 7 mas recientes y avisa que hay dias pendientes en overview, traffic, embudo y demanda", async () => {
+      await seedThirtyDays();
+      const dto = await overview("preset=last_30_days");
+      expect(dto.range.hasPendingDays).toBe(true);
+      expect(dto.totals.pageViews).toBe(7);
+      expect(dto.series.filter((p) => p.pageViews > 0).map((p) => p.period)).toEqual([
+        "2026-11-08",
+        "2026-11-09",
+        "2026-11-10",
+        "2026-11-11",
+        "2026-11-12",
+        "2026-11-13",
+        "2026-11-14",
+      ]);
+      for (const path of [
+        "/api/v1/metrics/traffic?preset=last_30_days&groupBy=channel",
+        `/api/v1/metrics/listings/${listingA}/funnel?preset=last_30_days`,
+        "/api/v1/metrics/searches/unmet?preset=last_30_days",
+      ]) {
+        const res = await w.get("ownerA", path);
+        expect(res.status, path).toBe(200);
+        expect(res.body.data.range.hasPendingDays, path).toBe(true);
+      }
+    });
+
+    it("un rango dentro del tope no avisa; el mismo rango con dias resumidos antes tampoco; y B no cambia", async () => {
+      await seedThirtyDays();
+      const week = await overview("preset=last_7_days");
+      expect(week.range).not.toHaveProperty("hasPendingDays");
+      expect(week.totals.pageViews).toBe(7);
+      expect(
+        (await w.get("ownerB", "/api/v1/metrics/overview?preset=last_30_days")).body.data.range,
+      ).not.toHaveProperty("hasPendingDays");
+    });
+
+    it("el aviso depende solo del crudo del propio tenant: el atraso de B no marca los datos de A (y un tenant sin datos no avisa)", async () => {
+      for (let i = 0; i < 30; i += 1) {
+        const at = new Date(Date.UTC(2026, 9, 16 + i, 15, 0, 0)).toISOString();
+        await w.event("b", at, { visitor: `b${String(i)}` });
+      }
+      expect((await overview("preset=last_30_days", "ownerB")).range.hasPendingDays).toBe(true);
+      const a = await overview("preset=last_30_days", "ownerA");
+      expect(a.range).not.toHaveProperty("hasPendingDays");
+      expect(a.totals.pageViews).toBe(0);
+    });
+
+    it("al ponerse al dia el cron, los 30 dias salen completos (incluido el dia en curso en vivo) y el aviso desaparece", async () => {
+      await seedThirtyDays();
+      await w.summarize(NOW);
+      const dto = await overview("preset=last_30_days");
+      expect(dto.range).not.toHaveProperty("hasPendingDays");
+      expect(dto.totals.pageViews).toBe(30);
+    });
+
+    it("el listado de propiedades y las notas tambien respetan el tope (solo los 7 dias mas recientes en vivo)", async () => {
+      for (let i = 0; i < 30; i += 1) {
+        const at = new Date(Date.UTC(2026, 9, 16 + i, 15, 0, 0)).toISOString();
+        await w.event("a", at, {
+          eventType: "property_view",
+          pageType: "property_detail",
+          listingId: listingA,
+          visitor: `p${String(i)}`,
+        });
+      }
+      const res = await w.get("ownerA", "/api/v1/listings?pageSize=100");
+      const mine = (res.body.data.items as Array<{ id: string; visits30d: number }>).find(
+        (item) => item.id === listingA,
+      );
+      expect(mine?.visits30d).toBe(7);
+    });
+  });
+
+  describe("alerta de atraso del resumen (ErrorLog, solo tenantId)", () => {
+    async function alerts(): Promise<Array<Record<string, unknown>>> {
+      return w.q(
+        `SELECT "errorType","source","route","tenantId","message" FROM "ErrorLog" WHERE "errorType" = 'MetricSummaryBacklog'`,
+      );
+    }
+    const run = (at: string) => {
+      w.h.clock.set(at);
+      return summarizeMetrics(
+        {
+          sequelize: w.h.sequelize,
+          errorLog: createErrorLogService({ sequelize: w.h.sequelize, clock: w.h.clock }),
+        },
+        w.h.clock,
+        { tenantIds: [w.tenantId.a, w.tenantId.b] },
+      );
+    };
+
+    it("mas de 2 dias vencidos sin resumir: una alerta de tipo fijo con el tenant, sin datos de la inmobiliaria; con el cron al dia, nada", async () => {
+      await w.q(`DELETE FROM "ErrorLog" WHERE "errorType" = 'MetricSummaryBacklog'`);
+      await w.event("a", "2026-11-10T15:00:00Z", { visitor: "ana" }); // vencidos: 10, 11, 12 y 13 (4 dias)
+      await w.event("b", "2026-11-13T15:00:00Z", { visitor: "otro" }); // B: solo 1 dia vencido
+      const first = await run(NOW);
+      expect(first).toMatchObject({ tenantsWithBacklog: 1, tenantErrors: 0 });
+      const rows = await alerts();
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({
+        errorType: "MetricSummaryBacklog",
+        source: "api",
+        route: "/worker:metrics-summary",
+        tenantId: w.tenantId.a,
+      });
+      expect(JSON.stringify(rows)).not.toContain(w.tenantId.b);
+      expect(String(rows[0]!.message)).not.toMatch(/ana|@|\d{4}-\d{2}-\d{2}/);
+      // Ya al dia: la corrida siguiente no vuelve a alertar.
+      expect(await run(NOW)).toMatchObject({ tenantsWithBacklog: 0 });
+      expect(await alerts()).toHaveLength(1);
+    });
+
+    it("hasta 2 dias de atraso no alerta", async () => {
+      await w.q(`DELETE FROM "ErrorLog" WHERE "errorType" = 'MetricSummaryBacklog'`);
+      await w.event("a", "2026-11-12T15:00:00Z", { visitor: "ana" }); // vencidos: 12 y 13
+      expect(await run(NOW)).toMatchObject({ tenantsWithBacklog: 0 });
+      expect(await alerts()).toHaveLength(0);
+    });
   });
 
   describe("MET-06: vivo == resumen", () => {

@@ -25,6 +25,12 @@ async function addViews(key: TenantKey, listingId: string, day: string, count: n
      VALUES ($1,$2::date,'property_view','property_detail',$3,'desktop',$4,1,0)`,
     [tenantId(key), day, listingId, count],
   );
+  // Un dia con resumen tiene su marcador (el cron escribe filas y marcador juntos): sin el, el dia se calcularia en vivo.
+  await world.migrator.query(
+    `INSERT INTO "MetricSummaryDay" ("tenantId","day","timezone","windowStart","windowEnd","events","searches","uniqueVisitors")
+     VALUES ($1,$2::date,'America/Argentina/Cordoba',$2::date,$2::date + 1,1,0,1) ON CONFLICT DO NOTHING`,
+    [tenantId(key), day],
+  );
 }
 
 async function addLeads(key: TenantKey, listingId: string, n: number) {

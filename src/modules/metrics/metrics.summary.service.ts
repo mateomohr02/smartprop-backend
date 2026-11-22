@@ -46,6 +46,8 @@ export interface TenantSummaryResult {
   days: DayKey[];
   /** Busquedas cuyos slugs no se pudieron resolver a ids (no entran al resumen; solo se cuentan). */
   unresolvedSearches: number;
+  /** Dias vencidos que estaban SIN resumir al empezar la corrida (el cron llevaba atraso); 0 con el cron al dia. */
+  backlogDays: number;
 }
 
 export function createMetricSummaryService(deps: MetricSummaryServiceDeps) {
@@ -57,7 +59,7 @@ export function createMetricSummaryService(deps: MetricSummaryServiceDeps) {
     await repository.upsertEventSummary(tenantId, window);
     const { rows, unresolved } = await resolveSearches(
       tenantId,
-      await repository.searchGroups(tenantId, window),
+      await repository.searchGroups(tenantId, [window]),
     );
     await repository.upsertSearchSummary(tenantId, window.day, rows);
     await repository.saveMarker(tenantId, window, await repository.dayTotals(tenantId, window));
@@ -163,9 +165,8 @@ export function createMetricSummaryService(deps: MetricSummaryServiceDeps) {
       tenantId: string,
       windows: readonly DayMarker[],
     ): Promise<SearchSummaryUpsert[]> {
-      const groups: RawSearchGroup[] = [];
-      for (const window of windows)
-        groups.push(...(await repository.searchGroups(tenantId, window)));
+      // UNA consulta con las ventanas de todos los dias abiertos (no una por ventana).
+      const groups = await repository.searchGroups(tenantId, windows);
       return (await resolveSearches(tenantId, groups)).rows;
     },
 
@@ -183,10 +184,14 @@ export function createMetricSummaryService(deps: MetricSummaryServiceDeps) {
       } else {
         const earliest = await repository.earliestEvent(tenantId);
         // Sin eventos no hay nada que resumir (ni que borrar).
-        if (!earliest) return { days: [], unresolvedSearches: 0 };
+        if (!earliest) return { days: [], unresolvedSearches: 0, backlogDays: 0 };
         after = addDays(toDayKey(earliest, timezone), -1);
       }
-      const result: TenantSummaryResult = { days: [], unresolvedSearches: 0 };
+      const result: TenantSummaryResult = {
+        days: [],
+        unresolvedSearches: 0,
+        backlogDays: pendingDays(after, dueThrough, Number.MAX_SAFE_INTEGER).length,
+      };
       let previousEnd = last?.windowEnd ?? null;
       for (const day of pendingDays(after, dueThrough, maxDays)) {
         const window = summaryWindow(day, timezone, previousEnd);

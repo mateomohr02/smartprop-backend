@@ -136,6 +136,8 @@ export interface SummaryState {
 export interface MetricQueryRepository {
   /** Marcadores del rango y ultimo marcador del tenant. */
   summaryState(tenantId: string, from: DayKey, to: DayKey): Promise<SummaryState>;
+  /** Hay algun evento o busqueda cruda del tenant en `[start, end)`? (para avisar solo si el tope dejo datos afuera). */
+  hasRawBetween(tenantId: string, start: Date, end: Date): Promise<boolean>;
   dailyViews(
     tenantId: string,
     from: DayKey,
@@ -221,6 +223,8 @@ export interface MetricQueryRepository {
     offset: number,
     /** Busquedas de los dias sin marcador, ya agregadas y resueltas a ids con la regla del resumen. */
     live: readonly SearchSummaryUpsert[],
+    /** Dias abiertos que `live` ya cubre: la parte resumida los excluye (un dia nunca se cuenta dos veces). */
+    openDays: readonly DayKey[],
   ): Promise<{ rows: UnmetRow[]; total: number }>;
   rejections(
     tenantId: string,
@@ -264,6 +268,23 @@ export function createMetricQueryRepository(sequelize: Sequelize): MetricQueryRe
         marked: marked.map((row) => row.day),
         last: last[0] ? { day: last[0].day, windowEnd: new Date(last[0].windowEnd) } : null,
       };
+    },
+
+    async hasRawBetween(tenantId, start, end) {
+      const [fromDay, toDay] = [
+        start.toISOString().slice(0, 10),
+        new Date(Math.max(start.getTime(), end.getTime() - 1)).toISOString().slice(0, 10),
+      ];
+      const rows = await select<{ found: boolean }>(
+        `SELECT (EXISTS (SELECT 1 FROM "MetricEvent"
+                         WHERE "tenantId" = $1::uuid AND "day" BETWEEN $2::date AND $3::date
+                           AND "occurredAt" >= $4::timestamptz AND "occurredAt" < $5::timestamptz)
+                OR EXISTS (SELECT 1 FROM "SearchEvent"
+                           WHERE "tenantId" = $1::uuid AND "day" BETWEEN $2::date AND $3::date
+                             AND "occurredAt" >= $4::timestamptz AND "occurredAt" < $5::timestamptz)) AS "found"`,
+        [tenantId, fromDay, toDay, start, end],
+      );
+      return rows[0]?.found === true;
     },
 
     async dailyViews(tenantId, from, to, open) {
@@ -563,11 +584,11 @@ export function createMetricQueryRepository(sequelize: Sequelize): MetricQueryRe
       );
     },
 
-    async unmet(tenantId, from, to, limit, offset, live) {
+    async unmet(tenantId, from, to, limit, offset, live, openDays) {
       // Un barrio fusionado (alias) cuenta bajo su destino: se resuelve al leer. Las busquedas de los dias sin marcador
       // llegan ya agregadas y resueltas con la regla del resumen (`live`) y se suman a las resumidas.
       const liveJson = JSON.stringify(live);
-      const grouped = (liveBind: number): string => `
+      const grouped = (liveBind: number, daysBind: number): string => `
         SELECT s."operation", s."propertyTypeId", s."localityId", COALESCE(n."aliasOfId", s."neighborhoodId") AS "neighborhoodId",
                s."bedroomsBucket", s."currency", s."priceMin", s."priceMax",
                sum(s."searches")::float8 AS "searches", sum(s."zeroResults")::float8 AS "zeroResults"
@@ -576,6 +597,7 @@ export function createMetricQueryRepository(sequelize: Sequelize): MetricQueryRe
                  "priceMin", "priceMax", "searches", "zeroResults"
           FROM "SearchSummary"
           WHERE "tenantId" = $1::uuid AND "day" BETWEEN $2::date AND $3::date
+            AND "day" <> ALL($${String(daysBind)}::date[])
           UNION ALL
           SELECT * FROM jsonb_to_recordset($${String(liveBind)}::jsonb) AS r(
             "operation" text, "propertyTypeId" uuid, "localityId" uuid, "neighborhoodId" uuid,
@@ -587,8 +609,8 @@ export function createMetricQueryRepository(sequelize: Sequelize): MetricQueryRe
                  s."bedroomsBucket", s."currency", s."priceMin", s."priceMax"
         HAVING sum(s."zeroResults") > 0`;
       const total = await select<{ total: number }>(
-        `SELECT count(*)::int AS "total" FROM (${grouped(4)}) g`,
-        [tenantId, from, to, liveJson],
+        `SELECT count(*)::int AS "total" FROM (${grouped(4, 5)}) g`,
+        [tenantId, from, to, liveJson, [...openDays]],
       );
       const rows = await select<
         Omit<UnmetRow, "priceMin" | "priceMax"> & {
@@ -597,14 +619,14 @@ export function createMetricQueryRepository(sequelize: Sequelize): MetricQueryRe
         }
       >(
         `SELECT g.*, pt."name" AS "propertyTypeName", loc."name" AS "localityName", nb."name" AS "neighborhoodName"
-         FROM (${grouped(6)}) g
+         FROM (${grouped(6, 7)}) g
          LEFT JOIN "PropertyType" pt ON pt."id" = g."propertyTypeId"
          LEFT JOIN "Locality" loc ON loc."id" = g."localityId"
          LEFT JOIN "Neighborhood" nb ON nb."id" = g."neighborhoodId"
          ORDER BY g."zeroResults" DESC, g."searches" DESC, g."operation", g."propertyTypeId", g."localityId",
                   g."neighborhoodId", g."bedroomsBucket", g."currency", g."priceMin"
          LIMIT $4::integer OFFSET $5::integer`,
-        [tenantId, from, to, limit, offset, liveJson],
+        [tenantId, from, to, limit, offset, liveJson, [...openDays]],
       );
       return {
         total: total[0]?.total ?? 0,

@@ -5,7 +5,6 @@ import {
   UNMET_DEMAND_BASE_LIMIT,
   addDays,
   isGeoCrossed,
-  toDayKey,
   metricsAccess,
   maskSmallCells,
   type DayKey,
@@ -40,7 +39,8 @@ import { requireTenantId } from "../../shared/tenancy/index.js";
 import { loadTenantInfo } from "../listing/listing.loaders.js";
 import { daysOnMarket } from "../listing/listing.days.js";
 import type { MetricSummaryService } from "./metrics.summary.service.js";
-import { openDayWindows, zonedDayStart, type SummaryWindow } from "./metrics.time.js";
+import type { OpenWindowsResolver } from "./metrics.open-windows.js";
+import { zonedDayStart } from "./metrics.time.js";
 
 /**
  * Consultas del panel de metricas (P1, P6; D3, D5, D10, RT-12; M6-03). Todo corre en la transaccion del request, ya bajo
@@ -62,6 +62,8 @@ export interface MetricsPanelDeps {
   gate: FeatureGate;
   /** Agregacion en vivo de las busquedas de los dias sin resumir: la MISMA del resumen nocturno. */
   summary: Pick<MetricSummaryService, "liveSearchSummary">;
+  /** Dias del rango sin resumir que se agregan en vivo (con tope). */
+  openWindows: OpenWindowsResolver;
 }
 
 const KEYS: Record<keyof MetricsAccess, FeatureKey> = {
@@ -104,7 +106,7 @@ export function periodsOf(from: DayKey, to: DayKey, granularity: MetricsGranular
 }
 
 export function createMetricsPanelService(deps: MetricsPanelDeps) {
-  const { repository, clock, gate, summary } = deps;
+  const { repository, clock, gate, summary, openWindows } = deps;
 
   async function accessFor(session: SessionLocals): Promise<MetricsAccess> {
     const enabled: FeatureKey[] = [];
@@ -125,28 +127,19 @@ export function createMetricsPanelService(deps: MetricsPanelDeps) {
     end: zonedDayStart(addDays(range.to, 1), timezone),
   });
 
-  /** Ventanas de los dias del rango sin marcador de resumen (los que se calculan en vivo). */
-  async function openWindows(
-    tenantId: string,
-    range: MetricsRange,
-    timezone: string,
-  ): Promise<SummaryWindow[]> {
-    const state = await repository.summaryState(tenantId, range.from, range.to);
-    return openDayWindows({
-      from: range.from,
-      to: range.to,
-      marked: state.marked,
-      last: state.last,
-      timezone,
-      today: toDayKey(clock.now(), timezone),
-    });
-  }
-
   const rangeDto = (
     range: MetricsRange,
     timezone: string,
     granularity: MetricsGranularity = "day",
-  ): MetricsRangeDto => ({ from: range.from, to: range.to, granularity, timezone });
+    /** Hay dias sin resumir mas viejos que el tope del calculo en vivo (sus numeros pueden estar incompletos). */
+    hasPendingDays = false,
+  ): MetricsRangeDto => ({
+    from: range.from,
+    to: range.to,
+    granularity,
+    timezone,
+    ...(hasPendingDays ? { hasPendingDays: true } : {}),
+  });
 
   return {
     /** Fuente unica de los accesos por plan (la usa tambien el panel para dibujar los bloqueos). */
@@ -157,7 +150,8 @@ export function createMetricsPanelService(deps: MetricsPanelDeps) {
       const tenantId = requireTenantId();
       const { timezone } = await loadTenantInfo();
       const window = windowOf(query, timezone);
-      const open = await openWindows(tenantId, query, timezone);
+      const live = await openWindows(tenantId, query, timezone);
+      const open = live.windows;
       const [views, visitors, leads, intent, top, access] = await Promise.all([
         repository.dailyViews(tenantId, query.from, query.to, open),
         repository.dailyVisitors(tenantId, query.from, query.to, open),
@@ -203,7 +197,7 @@ export function createMetricsPanelService(deps: MetricsPanelDeps) {
       const count = (type: string): number => intent.get(type) ?? 0;
 
       return {
-        range: rangeDto(query, timezone, query.granularity),
+        range: rangeDto(query, timezone, query.granularity, live.truncated),
         totals: {
           pageViews: sum("pageViews"),
           uniqueVisitors: sum("uniqueVisitors"),
@@ -235,7 +229,8 @@ export function createMetricsPanelService(deps: MetricsPanelDeps) {
     async traffic(query: MetricsTrafficQuery): Promise<MetricsTrafficDto> {
       const tenantId = requireTenantId();
       const { timezone } = await loadTenantInfo();
-      const open = await openWindows(tenantId, query, timezone);
+      const live = await openWindows(tenantId, query, timezone);
+      const open = live.windows;
       const eventType = query.groupBy.includes("section") ? "section_view" : "page_view";
       const top = query.groupBy.includes("campaign")
         ? await repository.topCampaigns(
@@ -285,7 +280,7 @@ export function createMetricsPanelService(deps: MetricsPanelDeps) {
 
       const anyHidden = found.anyHidden || masked.hiddenCells > 0;
       return {
-        range: rangeDto(query, timezone),
+        range: rangeDto(query, timezone, "day", live.truncated),
         groupBy: query.groupBy,
         rows: visible.map((row) => {
           const lead = leadCounts?.get(
@@ -314,6 +309,7 @@ export function createMetricsPanelService(deps: MetricsPanelDeps) {
       if (!listing) throw notFound();
       const { timezone } = await loadTenantInfo();
       const window = windowOf(query, timezone);
+      const live = await openWindows(tenantId, query, timezone);
       const counts = await repository.funnel(
         tenantId,
         listingId,
@@ -321,10 +317,10 @@ export function createMetricsPanelService(deps: MetricsPanelDeps) {
         query.to,
         window.start,
         window.end,
-        await openWindows(tenantId, query, timezone),
+        live.windows,
       );
       return {
-        range: rangeDto(query, timezone),
+        range: rangeDto(query, timezone, "day", live.truncated),
         listingId,
         views: counts.views,
         interactions: {
@@ -384,7 +380,8 @@ export function createMetricsPanelService(deps: MetricsPanelDeps) {
       const limited = !access.unmetFull;
       const pageSize = limited ? UNMET_DEMAND_BASE_LIMIT : query.pageSize;
       const page = limited ? 1 : query.page;
-      const open = await openWindows(tenantId, query, timezone);
+      const live = await openWindows(tenantId, query, timezone);
+      const open = live.windows;
       const { rows, total } = await repository.unmet(
         tenantId,
         query.from,
@@ -392,9 +389,10 @@ export function createMetricsPanelService(deps: MetricsPanelDeps) {
         pageSize,
         (page - 1) * pageSize,
         open.length === 0 ? [] : await summary.liveSearchSummary(tenantId, open),
+        open.map((window) => window.day),
       );
       return {
-        range: rangeDto(query, timezone),
+        range: rangeDto(query, timezone, "day", live.truncated),
         items: rows.map((row) => ({
           operation: row.operation,
           propertyType:
