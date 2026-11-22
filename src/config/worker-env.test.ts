@@ -124,6 +124,59 @@ describe("loadWorkerEnv · emails (M5-03)", () => {
     ).not.toThrow();
   });
 
+  describe("EMAIL_ALLOWED_RECIPIENTS (D30)", () => {
+    it("sin definir queda undefined; definida se separa, se pasa a minusculas y no repite", () => {
+      expect(loadWorkerEnv(base).EMAIL_ALLOWED_RECIPIENTS).toBeUndefined();
+      expect(
+        loadWorkerEnv({
+          ...base,
+          EMAIL_ALLOWED_RECIPIENTS: " Uno@Example.com, dos@example.com ,,uno@example.com",
+        }).EMAIL_ALLOWED_RECIPIENTS,
+      ).toEqual(["uno@example.com", "dos@example.com"]);
+    });
+
+    it("definida pero vacia es una lista vacia (nada sale a internet), distinta de no definirla", () => {
+      expect(
+        loadWorkerEnv({ ...base, EMAIL_ALLOWED_RECIPIENTS: "" }).EMAIL_ALLOWED_RECIPIENTS,
+      ).toEqual([]);
+    });
+
+    it("una entrada que no es un email se rechaza nombrando la variable, sin repetir el valor", () => {
+      const bad = "no-es-un-email-reservado";
+      let message = "";
+      try {
+        loadWorkerEnv({ ...base, EMAIL_ALLOWED_RECIPIENTS: `ok@example.com,${bad}` });
+      } catch (error) {
+        message = (error as Error).message;
+      }
+      expect(message).toMatch(/EMAIL_ALLOWED_RECIPIENTS/);
+      expect(message).not.toContain(bad);
+    });
+
+    it("en produccion se rechaza (con valor o vacia) junto con la entrega local", () => {
+      expect(() => loadWorkerEnv({ ...prod, EMAIL_ALLOWED_RECIPIENTS: "uno@example.com" })).toThrow(
+        /EMAIL_ALLOWED_RECIPIENTS/,
+      );
+      expect(() => loadWorkerEnv({ ...prod, EMAIL_ALLOWED_RECIPIENTS: "" })).toThrow(
+        /EMAIL_ALLOWED_RECIPIENTS/,
+      );
+      expect(() =>
+        loadWorkerEnv({ ...prod, EMAIL_LOCAL_BASE_URL: "http://127.0.0.1:7104/resend" }),
+      ).toThrow(/EMAIL_LOCAL_BASE_URL/);
+      expect(() => loadWorkerEnv(prod)).not.toThrow();
+    });
+
+    it("fuera de produccion acepta la entrega local junto con la lista", () => {
+      const env = loadWorkerEnv({
+        ...base,
+        RESEND_API_KEY: "k",
+        EMAIL_ALLOWED_RECIPIENTS: "uno@example.com",
+        EMAIL_LOCAL_BASE_URL: "http://127.0.0.1:7104/resend",
+      });
+      expect(env.EMAIL_LOCAL_BASE_URL).toBe("http://127.0.0.1:7104/resend");
+    });
+  });
+
   it("el tope de confirmaciones y el timeout se configuran y deben ser validos", () => {
     expect(
       loadWorkerEnv({ ...base, LEAD_CONFIRMATION_PER_TENANT_PER_HOUR: "5" })
