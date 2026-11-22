@@ -57,6 +57,7 @@ describe("aislamiento de auth y user", () => {
       "get /api/v1/users/invitations|panel",
       "get /api/v1/users/lookup|panel",
       "post /api/v1/users|panel",
+      "post /api/v1/users/invitations/:id/resend|panel",
       "put /api/v1/users/:id|panel",
       "post /api/v1/users/:id/deactivate|panel",
       "post /api/v1/tenant/transfer-ownership|panel",
@@ -122,6 +123,61 @@ describe("aislamiento de auth y user", () => {
           ])
         ).rows,
       ).toEqual(before);
+    });
+  });
+
+  describe("SEC-01 · reenviar invitacion (D29)", () => {
+    it("reenviar la invitacion de B desde A (y al reves): 404, sin rotar el enlace ni encolar nada", async () => {
+      await h.reset();
+      const ownerA = { Authorization: `Bearer ${(await signIn()).access}` };
+      const ownerB = { Authorization: `Bearer ${(await signIn(h.passwords.ownerB)).access}` };
+      const snapshot = async () =>
+        (await h.migrator.query(`SELECT * FROM "Invitation" ORDER BY "id"`)).rows;
+      const outbox = async () => (await h.migrator.query(`SELECT 1 FROM "OutboxJob"`)).rowCount;
+      const before = await snapshot();
+      const jobsBefore = await outbox();
+
+      const aToB = await request(h.app)
+        .post(`/api/v1/users/invitations/${h.seed.b.invitationId}/resend`)
+        .set(ownerA);
+      const bToA = await request(h.app)
+        .post(`/api/v1/users/invitations/${h.seed.a.invitationId}/resend`)
+        .set(ownerB);
+      for (const res of [aToB, bToA]) {
+        expect(res.status).toBe(404);
+        expect(JSON.stringify(res.body)).not.toMatch(/invitado-[ab]@example\.com/);
+      }
+      expect(await snapshot()).toEqual(before);
+      expect(await outbox()).toBe(jobsBefore);
+      expect(
+        (
+          await h.migrator.query(
+            `SELECT 1 FROM "AuditLog" WHERE "action" = 'user.invitation_resent'`,
+          )
+        ).rowCount,
+      ).toBe(0);
+    });
+
+    it("reenviar una invitacion de A solo cambia filas de A: la de B conserva su enlace", async () => {
+      await h.reset();
+      const ownerA = { Authorization: `Bearer ${(await signIn()).access}` };
+      const bBefore = (
+        await h.migrator.query(`SELECT * FROM "Invitation" WHERE "tenantId" = $1`, [h.seed.b.id])
+      ).rows;
+      const own = await request(h.app)
+        .post(`/api/v1/users/invitations/${h.seed.a.invitationId}/resend`)
+        .set(ownerA);
+      expect(own.status).toBe(200);
+      expect(
+        (await h.migrator.query(`SELECT * FROM "Invitation" WHERE "tenantId" = $1`, [h.seed.b.id]))
+          .rows,
+      ).toEqual(bBefore);
+      const jobs = (
+        await h.migrator.query(
+          `SELECT "tenantId" FROM "OutboxJob" WHERE "payload"->>'template' = 'user_invitation'`,
+        )
+      ).rows;
+      expect(jobs.every((job) => job.tenantId === h.seed.a.id)).toBe(true);
     });
   });
 

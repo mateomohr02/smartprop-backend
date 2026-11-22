@@ -149,16 +149,17 @@ Opcional: sin `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` y `GOOGLE_REDIRECT_URI`
 
 ## Usuarios (panel, `Authorization: Bearer`)
 
-| Ruta                              | Roles               | Cuerpo                                             | Respuesta `data`                                                                            |
-| --------------------------------- | ------------------- | -------------------------------------------------- | ------------------------------------------------------------------------------------------- |
-| `GET /session`                    | owner, admin, agent | —                                                  | `PanelSessionDto`: `{ userId, role, tenantId, tenant: { timezone } }` (sin email ni nombre) |
-| `GET /users/lookup`               | owner, admin, agent | —                                                  | `UserLookupDto[]`: `{ id, name }` de los usuarios **activos** del tenant                    |
-| `GET /users`                      | owner, admin        | —                                                  | `UserDto[]`                                                                                 |
-| `GET /users/invitations`          | owner, admin        | —                                                  | `InvitationDto[]` (solo pendientes)                                                         |
-| `POST /users`                     | owner, admin        | `InviteUserSchema` (429 / 409: ver abajo)          | 201 `InvitationDto`                                                                         |
-| `PUT /users/:id`                  | owner, admin        | `UpdateUserSchema`                                 | `UserDto`                                                                                   |
-| `POST /users/:id/deactivate`      | owner, admin        | —                                                  | `UserDto` (revoca todas sus sesiones)                                                       |
-| `POST /tenant/transfer-ownership` | owner               | `{ userId, password }` (schema local; ver reporte) | `{ owner: UserDto, previousOwner: UserDto }`                                                |
+| Ruta                                 | Roles               | Cuerpo                                          | Respuesta `data`                                                                                                         |
+| ------------------------------------ | ------------------- | ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| `GET /session`                       | owner, admin, agent | —                                               | `PanelSessionDto`: `{ userId, role, tenantId, tenant: { timezone } }` (sin email ni nombre)                              |
+| `GET /users/lookup`                  | owner, admin, agent | —                                               | `UserLookupDto[]`: `{ id, name }` de los usuarios **activos** del tenant                                                 |
+| `GET /users`                         | owner, admin        | —                                               | `UserDto[]`                                                                                                              |
+| `GET /users/invitations`             | owner, admin        | —                                               | `InvitationDto[]` (solo pendientes)                                                                                      |
+| `POST /users`                        | owner, admin        | `InviteUserSchema` (429 / 409: ver abajo)       | 201 `InvitationDto`                                                                                                      |
+| `POST /users/invitations/:id/resend` | owner, admin        | —                                               | `InvitationDto` (D29: invalida el enlace anterior; 404 / 409 `INVITATION_ALREADY_ACCEPTED` · `INVITATION_EXPIRED` / 429) |
+| `PUT /users/:id`                     | owner, admin        | `UpdateUserSchema`                              | `UserDto`                                                                                                                |
+| `POST /users/:id/deactivate`         | owner, admin        | —                                               | `UserDto` (revoca todas sus sesiones)                                                                                    |
+| `POST /tenant/transfer-ownership`    | owner               | `TransferOwnershipSchema` (`@smartprop/shared`) | `{ owner: UserDto, previousOwner: UserDto }`                                                                             |
 
 **Sesión y lookup (M5-05).** `GET /session` es lo mínimo para operar la UI (distinto del perfil completo de `/auth/me` de `SessionDto`): todo sale de la sesión verificada y del tenant del contexto; el superadmin no entra al panel. `GET /users/lookup` es la única lectura de usuarios del rol **agente** (reasignar un lead, elegir agente): lista blanca `{ id, name }` (ni email, rol ni estado), solo activos, orden por nombre e id, tope 200 y rate limit por tenant (300/min) y por usuario (60/min) → 429. `GET /users` (con email y rol) sigue siendo de gestión (owner/admin).
 

@@ -71,6 +71,14 @@ export const ROUTE_CASES: Record<string, RouteCase> = {
     body: { email: "nuevo-usuario-a@example.com", name: "Nuevo Usuario", role: "agent" },
     ownStatus: [201],
   },
+  // D29 · reenviar invitacion: la de B responde 404 igual que una inexistente y su fila no cambia (snapshot de B).
+  "POST /api/v1/users/invitations/:id/resend": {
+    kind: "panel",
+    params: (world) => ({
+      id: { own: world.seed.a.invitationId, foreign: world.seed.b.invitationId },
+    }),
+    ownStatus: [200],
+  },
   "PUT /api/v1/users/:id": {
     kind: "panel",
     params: userParams,

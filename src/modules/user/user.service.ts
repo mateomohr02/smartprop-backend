@@ -1,10 +1,13 @@
 import type {
+  InvitationDto,
   InviteUserInput,
   PanelSessionDto,
+  TransferOwnershipInput,
   UpdateUserInput,
   UserDto,
   UserLookupDto,
 } from "@smartprop/shared";
+import { randomUUID } from "node:crypto";
 import { Op } from "sequelize";
 import { InvitationModel } from "../../db/models/invitation.model.js";
 import { TenantModel } from "../../db/models/tenant.model.js";
@@ -20,7 +23,7 @@ import { writeAudit } from "../auth/audit.js";
 import { SCOPES } from "../auth/auth.config.js";
 import { revokeAllSessions } from "../auth/session.repository.js";
 import { toUserDto } from "../auth/session.mapper.js";
-import type { InvitationDto, TransferOwnershipInput } from "./user.schemas.js";
+import { AUTH_LINK_TTL_MS, issueInvitationTokenInContext } from "../auth/token-issuer.js";
 
 const DAY_MS = 86_400_000;
 /** Tope defensivo del listado (las inmobiliarias de este segmento tienen pocos usuarios). */
@@ -212,6 +215,62 @@ export function createUserService({
         entityId: invitation.id,
         action: "user.invited",
         after: { role: invitation.role },
+      });
+      return toInvitationDto(invitation);
+    },
+
+    /**
+     * D29 · reenvia el email de una invitacion PENDIENTE. Mismo limite de envios que invitar (por inmobiliaria y por
+     * usuario), antes de cualquier consulta. La fila se lee con `FOR UPDATE`: dos reenvios simultaneos se serializan.
+     * 404: de otro tenant o inexistente (indistinguibles). 409 `INVITATION_ALREADY_ACCEPTED` / `INVITATION_EXPIRED`
+     * (`expiresAt` de la invitacion, que NO cambia: solo cambia el enlace). El enlace anterior deja de servir YA (se rota el
+     * hash en esta transaccion); el token nuevo lo genera el worker al enviar (el outbox solo lleva el id) y vence a los 30 min.
+     */
+    async resendInvitation(actor: SessionLocals, invitationId: string): Promise<InvitationDto> {
+      const tenantId = requireTenantId();
+      const now = clock.now();
+      for (const [scope, value, limit] of [
+        [SCOPES.inviteTenant, tenantId, limits.perTenantPerHour],
+        [SCOPES.inviteUser, actor.userId, limits.perUserPerHour],
+      ] as const) {
+        const attempt = await limiter.consume({ scope, value, limit, windowMs: HOUR_MS });
+        if (!attempt.allowed) throw new RateLimitedError(attempt.retryAfter);
+      }
+
+      const invitation = await InvitationModel.findOne({
+        where: { id: invitationId, tenantId },
+        lock: true,
+      });
+      if (!invitation) throw notFound();
+      if (invitation.acceptedAt !== null) {
+        throw new CodedError("La invitacion ya fue aceptada", 409, "INVITATION_ALREADY_ACCEPTED");
+      }
+      if (invitation.expiresAt.getTime() <= now.getTime()) {
+        throw new CodedError("La invitacion vencio", 409, "INVITATION_EXPIRED");
+      }
+      // Invalida el enlace anterior ahora (hash nuevo + vencimiento del enlace a 30 min). El valor en claro se descarta:
+      // nadie lo conoce; el que llega por email lo emite el worker al enviar y reemplaza a este.
+      const issued = await issueInvitationTokenInContext({
+        tenantId,
+        invitationId: invitation.id,
+        now,
+        ttlMs: AUTH_LINK_TTL_MS,
+      });
+      if (!issued) throw notFound();
+      await enqueue(
+        {
+          type: "email",
+          // Un reenvio es un envio nuevo: clave propia (con el reloj congelado de las pruebas dos reenvios chocarian).
+          idempotencyKey: `invitation-resend:${invitation.id}:${randomUUID()}`,
+          payload: { template: "user_invitation", invitationId: invitation.id },
+        },
+        clock,
+      );
+      await writeAudit({
+        userId: actor.userId,
+        entity: "Invitation",
+        entityId: invitation.id,
+        action: "user.invitation_resent",
       });
       return toInvitationDto(invitation);
     },

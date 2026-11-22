@@ -1,5 +1,5 @@
-import { InviteUserSchema, UpdateUserSchema } from "@smartprop/shared";
-import type { InviteUserInput, UpdateUserInput } from "@smartprop/shared";
+import { InviteUserSchema, TransferOwnershipSchema, UpdateUserSchema } from "@smartprop/shared";
+import type { InviteUserInput, TransferOwnershipInput, UpdateUserInput } from "@smartprop/shared";
 import type { Clock } from "../../shared/clock/index.js";
 import type { RateLimiter } from "../../shared/ratelimit/index.js";
 import { requireSession } from "../../shared/http/locals.js";
@@ -7,7 +7,6 @@ import type { RouteRegistry } from "../../shared/http/route-registry.js";
 import { sendResponse } from "../../shared/http/sendResponse.js";
 import { sessionRateLimits } from "../catalog/catalog.http.js";
 import { catchAsync } from "../../shared/utils/catchAsync.js";
-import { TransferOwnershipSchema, type TransferOwnershipInput } from "./user.schemas.js";
 import { createUserService, type InvitationLimits } from "./user.service.js";
 
 export interface UserModuleDeps {
@@ -27,6 +26,7 @@ const LOOKUP_PER_USER_PER_MINUTE = 60;
 const MINUTE_MS = 60_000;
 
 const USER_RESOURCE = { param: "id", model: "User" } as const;
+const INVITATION_RESOURCE = { param: "id", model: "Invitation" } as const;
 
 /**
  * Usuarios del tenant (D10): invitar y desactivar son de dueño y admin; transferir la titularidad, solo
@@ -102,6 +102,18 @@ export function registerUserRoutes(registry: RouteRegistry, deps: UserModuleDeps
       handler: catchAsync(async (req, res) => {
         const invitation = await service.invite(requireSession(res), req.body as InviteUserInput);
         sendResponse(res, 201, invitation, "Invitacion enviada");
+      }),
+    })
+    .defineRoute({
+      // D29 · reenvia el email de una invitacion pendiente: el enlace anterior deja de servir y sale uno de 30 min.
+      method: "post",
+      path: "/api/v1/users/invitations/:id/resend",
+      surface: "panel",
+      roles: ["owner", "admin"],
+      resource: INVITATION_RESOURCE,
+      handler: catchAsync(async (req, res) => {
+        const invitation = await service.resendInvitation(requireSession(res), id(req));
+        sendResponse(res, 200, invitation, "Invitacion reenviada");
       }),
     })
     .defineRoute({
