@@ -3,13 +3,18 @@ import {
   isSafeAddress,
   LINK_PLACEHOLDER,
   neutralizeVisitorText,
+  renderEmailHtml,
+  SMARTPROP_EMAIL_THEME,
+  type EmailBlock,
+  type EmailTheme,
   type NeutralizeOptions,
 } from "../../integrations/email/index.js";
 
 /**
  * Contenido de los emails (M5-03). SEGURIDAD DE CONTENIDO (SEC-06; criterios de aceptacion de M5-02):
- * - Plantillas de SOLO TEXTO PLANO: no hay cuerpo HTML, asi que nada de lo que escribe el visitante llega como
- *   marcado.
+ * - Cada plantilla devuelve texto plano Y un HTML con el estilo de la inmobiliaria (layout comun
+ *   `integrations/email/html-layout.ts`): todo texto se neutraliza (abajo) y ADEMAS se escapa al armar el HTML, asi que nada
+ *   de lo que escribe el visitante llega como marcado. Los colores salen de `EmailTheme` (ya filtrados por `resolveEmailTheme`).
  * - `neutralizeVisitorText` limpia nombre y mensaje: sin caracteres de control ni de direccion de lectura, sin
  *   angulos (`<`, `>` pasan a `‹`, `›`) y SIN ENLACES (URL, `www.`, dominios, `mailto:`/`javascript:`...): cada uno se
  *   reemplaza por `[enlace omitido]`, para que ningun cliente de correo los convierta en un enlace clickeable.
@@ -32,7 +37,12 @@ export const cleanTitle = (value: string): string =>
 export interface BuiltEmail {
   subject: string;
   text: string;
+  /** Version con el estilo de la inmobiliaria (o de SmartProp). */
+  html: string;
 }
+
+/** Partes comunes de un HTML de email: el tema por defecto es el azul SmartProp. */
+export type { EmailBlock, EmailTheme };
 
 export interface LeadNewEmailInput {
   brand: string;
@@ -41,6 +51,10 @@ export interface LeadNewEmailInput {
   visitorPhone: string | null;
   listingTitle: string | null;
   message: string | null;
+  /** Tema de la inmobiliaria (por defecto, azul SmartProp). */
+  theme?: EmailTheme;
+  /** Enlace de la pantalla de consultas del panel; sin el, el email no lleva boton. */
+  panelUrl?: string;
 }
 
 /** Aviso a la inmobiliaria: una consulta nueva (siempre en espanol: es para su equipo). */
@@ -71,7 +85,39 @@ export function buildLeadNewEmail(input: LeadNewEmailInput): BuiltEmail {
     "Respondé cuanto antes: ingresá al panel de SmartProp, sección Leads.",
     "Este aviso es automático. El nombre y el mensaje fueron escritos por el visitante y se muestran como texto, sin enlaces.",
   ].join("\n");
-  return { subject, text };
+  const brandText = neutralizeVisitorText(input.brand, { max: MAX_TITLE });
+  const html = renderEmailHtml({
+    theme: input.theme ?? SMARTPROP_EMAIL_THEME,
+    title: subject,
+    heading: "Nueva consulta",
+    preheader: `${name}: ${listing}`,
+    blocks: [
+      { kind: "paragraph", text: `Recibiste una nueva consulta desde el sitio de ${brandText}.` },
+      {
+        kind: "fields",
+        rows: [
+          { label: "Nombre", value: name },
+          { label: "Email", value: email },
+          { label: "Teléfono", value: phone },
+          { label: "Publicación", value: listing },
+        ],
+      },
+      { kind: "quote", label: "Mensaje", text: message || "(sin mensaje)" },
+      {
+        kind: "paragraph",
+        text: "Respondé cuanto antes: ingresá al panel de SmartProp, sección Leads.",
+      },
+      {
+        kind: "note",
+        text: "El nombre y el mensaje fueron escritos por el visitante y se muestran como texto, sin enlaces.",
+      },
+    ],
+    ...(input.panelUrl
+      ? { action: { label: "Ver consultas en el panel", url: input.panelUrl } }
+      : {}),
+    footerNote: "Este aviso es automático.",
+  });
+  return { subject, text, html };
 }
 
 const CONFIRMATION_COPY: Record<
@@ -111,6 +157,8 @@ export interface VisitorConfirmationInput {
   brand: string;
   visitorName: string;
   locale: ListingLocale | null;
+  /** Tema de la inmobiliaria (por defecto, azul SmartProp). */
+  theme?: EmailTheme;
 }
 
 /** Confirmacion al visitante en su idioma (por defecto, espanol). No repite el mensaje ni lleva enlaces. */
@@ -118,9 +166,23 @@ export function buildVisitorConfirmationEmail(input: VisitorConfirmationInput): 
   const copy = CONFIRMATION_COPY[input.locale ?? "es"];
   const name = cleanName(input.visitorName) || "";
   const brand = neutralizeVisitorText(input.brand, { max: MAX_TITLE });
+  const greeting = copy.greeting(name).replace(/\s+,/, ",");
+  const [lead, , automatic] = copy.body(brand);
   return {
     subject: copy.subject,
-    text: [copy.greeting(name).replace(/\s+,/, ","), "", ...copy.body(brand), "", brand].join("\n"),
+    text: [greeting, "", ...copy.body(brand), "", brand].join("\n"),
+    html: renderEmailHtml({
+      theme: input.theme ?? SMARTPROP_EMAIL_THEME,
+      lang: input.locale ?? "es",
+      title: copy.subject,
+      heading: copy.subject,
+      preheader: lead ?? copy.subject,
+      blocks: [
+        { kind: "paragraph", text: greeting },
+        { kind: "paragraph", text: lead ?? "" },
+        ...(automatic ? [{ kind: "note", text: automatic } as const] : []),
+      ],
+    }),
   };
 }
 
@@ -180,7 +242,28 @@ export function buildAdminAlertEmail(input: AdminAlertEmailInput): BuiltEmail {
     lines.push(`${key}: ${neutralizeVisitorText(value, { max: 80 })}`);
   }
   lines.push("", "Aviso automático de SmartProp.");
-  return { subject: copy.subject, text: lines.join("\n") };
+  const rows: Array<{ label: string; value: string }> = [];
+  if (input.tenantSlug) {
+    rows.push({
+      label: "Inmobiliaria",
+      value: neutralizeVisitorText(input.tenantSlug, { max: 60 }),
+    });
+  }
+  for (const [key, value] of Object.entries(input.ids)) {
+    rows.push({ label: key, value: neutralizeVisitorText(value, { max: 80 }) });
+  }
+  const html = renderEmailHtml({
+    theme: SMARTPROP_EMAIL_THEME,
+    title: copy.subject,
+    heading: "Aviso para el equipo",
+    preheader: copy.what,
+    blocks: [
+      { kind: "paragraph", text: copy.what },
+      ...(rows.length > 0 ? [{ kind: "fields", rows } as const] : []),
+    ],
+    footerNote: "Aviso automático de SmartProp.",
+  });
+  return { subject: copy.subject, text: lines.join("\n"), html };
 }
 
 export interface CommercialInquiryEmailInput {
@@ -192,7 +275,7 @@ export interface CommercialInquiryEmailInput {
 }
 
 /**
- * Aviso al equipo de SmartProp de una consulta comercial nueva (M10-02). TEXTO PLANO y con todo lo que escribio la persona
+ * Aviso al equipo de SmartProp de una consulta comercial nueva (M10-02). Texto plano y HTML (azul SmartProp), con todo lo que escribio la persona
  * NEUTRALIZADO (`neutralizeVisitorText`: sin controles ni angulos ni enlaces); el email y el telefono solo se muestran si tienen forma
  * valida. El asunto no lleva texto de la persona. Una consulta ya anonimizada no trae datos y el aviso lo dice.
  */
@@ -217,5 +300,40 @@ export function buildCommercialInquiryEmail(input: CommercialInquiryEmailInput):
     );
   }
   lines.push("", `Consulta: ${input.inquiryId}`, "", "Aviso automático de SmartProp.");
-  return { subject: copy.subject, text: lines.join("\n") };
+  const blocks: EmailBlock[] = [{ kind: "paragraph", text: copy.what }];
+  if (input.name === null && input.message === null) {
+    blocks.push({
+      kind: "paragraph",
+      text: "La consulta ya fue anonimizada (retención de 90 días): no quedan datos de contacto.",
+    });
+  } else {
+    blocks.push(
+      {
+        kind: "fields",
+        rows: [
+          { label: "Nombre", value: input.name ? cleanName(input.name) : "Sin nombre" },
+          { label: "Email", value: email },
+          { label: "Teléfono", value: phone },
+        ],
+      },
+      {
+        kind: "quote",
+        label: "Mensaje",
+        text: input.message ? cleanMessage(input.message) : "(sin mensaje)",
+      },
+    );
+  }
+  blocks.push({ kind: "note", text: `Consulta: ${input.inquiryId}` });
+  return {
+    subject: copy.subject,
+    text: lines.join("\n"),
+    html: renderEmailHtml({
+      theme: SMARTPROP_EMAIL_THEME,
+      title: copy.subject,
+      heading: "Nueva consulta comercial",
+      preheader: copy.what,
+      blocks,
+      footerNote: "Aviso automático de SmartProp.",
+    }),
+  };
 }

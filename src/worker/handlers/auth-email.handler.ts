@@ -1,8 +1,9 @@
 import { z } from "zod";
 import type { Sequelize } from "sequelize";
 import { TenantModel } from "../../db/models/tenant.model.js";
+import { loadPublishedSiteConfig } from "../../db/repositories/email-theme.repository.js";
 import { UserModel } from "../../db/models/user.model.js";
-import type { EmailSender } from "../../integrations/email/index.js";
+import { resolveEmailTheme, type EmailSender } from "../../integrations/email/index.js";
 import {
   AUTH_LINK_TTL_MS,
   issueInvitationTokenInContext,
@@ -57,6 +58,8 @@ export interface AuthEmailHandlerDeps {
   appBaseUrl: string;
   /** Solo pruebas: vigencia del enlace. Por defecto 30 minutos (D29). */
   tokenTtlMs?: number;
+  /** `CLOUDINARY_CLOUD_NAME`: arma la URL del logo del tenant en el encabezado. Sin el, solo el nombre. */
+  logoCloudName?: string;
 }
 
 export class AuthEmailJobError extends Error {
@@ -108,6 +111,13 @@ export function createAuthEmailHandler(deps: AuthEmailHandlerDeps): JobHandler {
     if (!tenant) throw new AuthEmailJobError("tenant inexistente");
     if (tenant.status === "purged") return null;
     const tenantName = tenant.legalName ?? tenant.slug;
+    // Tema de la inmobiliaria del usuario, leido en esta misma transaccion del tenant (RLS): nunca el de otra.
+    const theme = resolveEmailTheme({
+      publishedConfig: await loadPublishedSiteConfig(tenantId),
+      tenantId,
+      fallbackName: tenantName,
+      cloudName: deps.logoCloudName,
+    });
 
     switch (payload.template) {
       case "password_reset": {
@@ -126,6 +136,7 @@ export function createAuthEmailHandler(deps: AuthEmailHandlerDeps): JobHandler {
             tenantName,
             link: buildAuthLink(deps.appBaseUrl, RESET_PASSWORD_PATH, issued.token),
             ttlMs,
+            theme,
           }),
         };
       }
@@ -146,6 +157,7 @@ export function createAuthEmailHandler(deps: AuthEmailHandlerDeps): JobHandler {
             role: issued.recipient.role,
             link: buildAuthLink(deps.appBaseUrl, ACCEPT_INVITATION_PATH, issued.token),
             ttlMs,
+            theme,
           }),
         };
       }
@@ -165,11 +177,13 @@ export function createAuthEmailHandler(deps: AuthEmailHandlerDeps): JobHandler {
                   name: user.name,
                   tenantName,
                   recoverLink: buildAuthLink(deps.appBaseUrl, FORGOT_PASSWORD_PATH),
+                  theme,
                 })
               : buildOwnershipTransferredEmail({
                   kind: payload.kind,
                   name: user.name,
                   tenantName,
+                  theme,
                 }),
         };
       }
@@ -197,6 +211,7 @@ export function createAuthEmailHandler(deps: AuthEmailHandlerDeps): JobHandler {
       to: [prepared.to],
       subject: prepared.email.subject,
       text: prepared.email.text,
+      html: prepared.email.html,
       idempotencyKey: recipientIdempotencyKey(
         job.idempotencyKey,
         prepared.perAttempt ? `attempt-${String(job.attempt)}` : "notice",

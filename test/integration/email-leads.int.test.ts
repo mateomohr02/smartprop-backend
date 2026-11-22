@@ -579,8 +579,11 @@ describe("worker · emails de leads (L03)", () => {
         expect(whole).not.toMatch(/evil\.example\.com|https?:|www\.|javascript:/i);
         expect(whole).not.toMatch(/<script/i);
         expect(mail.subject).not.toMatch(/alert|script/i);
-        // Solo texto plano: no existe cuerpo HTML.
-        expect(mail).not.toHaveProperty("html");
+        // El HTML (layout comun) escapa y neutraliza lo mismo: sin scripts, imagenes, atributos ni enlaces del atacante.
+        expect(mail.html).toBeTypeOf("string");
+        expect(mail.html).not.toMatch(/<script|<img\b|<[^>]*\sonerror=|javascript:/i);
+        expect(mail.html).not.toMatch(/evil\.example\.com|www\./i);
+        expect(mail.html).not.toContain("robo@example.com");
       }
     });
 

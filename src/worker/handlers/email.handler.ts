@@ -1,8 +1,10 @@
 import { LeadEmailPayloadSchema } from "@smartprop/shared";
 import type { Sequelize } from "sequelize";
+import { loadPublishedSiteConfig } from "../../db/repositories/email-theme.repository.js";
 import { loadLeadEmailData } from "../../db/repositories/lead-email.repository.js";
 import {
   EmailSendError,
+  resolveEmailTheme,
   resolveSender,
   type EmailAddress,
   type EmailMessage,
@@ -66,7 +68,14 @@ export interface EmailHandlerDeps {
   confirmationPerTenantPerHour: number;
   /** Tope de confirmaciones por destinatario (email canonico) y por dia, por tenant. Por defecto 3. */
   confirmationPerRecipientPerDay?: number;
+  /** Origen publico de `apps/smartprop`: arma el boton "Ver consultas" del aviso. Sin el, el aviso no lleva boton. */
+  appBaseUrl?: string;
+  /** `CLOUDINARY_CLOUD_NAME`: arma la URL del logo del tenant en el encabezado. Sin el, el encabezado lleva solo el nombre. */
+  logoCloudName?: string;
 }
+
+/** Pantalla de consultas del panel (basePath `/smartprop`). */
+export const LEADS_PANEL_PATH = "/smartprop/panel/leads";
 
 export const DEFAULT_CONFIRMATIONS_PER_RECIPIENT_PER_DAY = 3;
 
@@ -143,16 +152,27 @@ export function createEmailHandler(deps: EmailHandlerDeps): JobHandler {
     if (!parsed.success) throw new EmailJobError("payload de email invalido");
     const { template, leadId, activityId } = parsed.data;
 
-    const data = await withTenantContext(sequelize, tenantId, () =>
-      loadLeadEmailData(sequelize, {
+    // El tema se lee en la MISMA transaccion del tenant (RLS + `tenantId` del contexto): el de otra inmobiliaria no aparece.
+    const { data, siteConfig } = await withTenantContext(sequelize, tenantId, async () => ({
+      data: await loadLeadEmailData(sequelize, {
         tenantId,
         leadId,
         activityId,
         withConfirmationRank: template === "lead_visitor_confirmation",
       }),
-    );
+      siteConfig: await loadPublishedSiteConfig(tenantId),
+    }));
     const sender_ = resolveSender(data.tenant, { fallbackFromAddress: deps.fallbackFromAddress });
     const brand = sender_.from.name;
+    const theme = resolveEmailTheme({
+      publishedConfig: siteConfig,
+      tenantId,
+      fallbackName: brand,
+      cloudName: deps.logoCloudName,
+    });
+    const panelUrl = deps.appBaseUrl
+      ? `${deps.appBaseUrl.replace(/\/+$/, "")}${LEADS_PANEL_PATH}`
+      : undefined;
     const fallbackFrom = { address: deps.fallbackFromAddress, name: brand };
     const base = { jobId: job.id, template, usedFallback: sender_.usedFallback };
 
@@ -165,6 +185,8 @@ export function createEmailHandler(deps: EmailHandlerDeps): JobHandler {
         visitorPhone: data.contact.phoneE164,
         listingTitle: data.lead.listingTitle ? cleanTitle(data.lead.listingTitle) : null,
         message: data.activity.body,
+        theme,
+        ...(panelUrl ? { panelUrl } : {}),
       });
       for (const recipient of data.recipients) {
         await sendWithFallback(
@@ -172,6 +194,7 @@ export function createEmailHandler(deps: EmailHandlerDeps): JobHandler {
             to: [recipient.email],
             subject: built.subject,
             text: built.text,
+            html: built.html,
             idempotencyKey: recipientIdempotencyKey(job.idempotencyKey, recipient.id),
             signal: job.signal,
           },
@@ -216,6 +239,7 @@ export function createEmailHandler(deps: EmailHandlerDeps): JobHandler {
       brand,
       visitorName: data.contact.name,
       locale: data.lead.locale,
+      theme,
     });
     await sendWithFallback(
       {
@@ -223,6 +247,7 @@ export function createEmailHandler(deps: EmailHandlerDeps): JobHandler {
         ...(sender_.replyTo ? { replyTo: sender_.replyTo } : {}),
         subject: built.subject,
         text: built.text,
+        html: built.html,
         idempotencyKey: recipientIdempotencyKey(job.idempotencyKey, data.contact.emailNorm),
         signal: job.signal,
       },

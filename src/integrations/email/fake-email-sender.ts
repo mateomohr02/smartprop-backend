@@ -48,6 +48,7 @@ export class FakeEmailSender implements EmailSender {
       ...(message.replyTo ? { replyTo: message.replyTo } : {}),
       subject: message.subject,
       text: message.text,
+      ...(message.html ? { html: message.html } : {}),
       idempotencyKey: message.idempotencyKey,
     });
     return Promise.resolve();

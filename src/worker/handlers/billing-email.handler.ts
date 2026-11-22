@@ -1,7 +1,8 @@
 import { BillingEmailPayloadSchema } from "@smartprop/shared";
 import type { Sequelize } from "sequelize";
 import { createBillingEmailRepository } from "../../db/repositories/billing-email.repository.js";
-import type { EmailSender } from "../../integrations/email/index.js";
+import { loadPublishedSiteConfig } from "../../db/repositories/email-theme.repository.js";
+import { resolveEmailTheme, type EmailSender } from "../../integrations/email/index.js";
 import type { JobContext, JobHandler } from "../../shared/outbox/index.js";
 import { withTenantContext } from "../../shared/tenancy/index.js";
 import { recipientIdempotencyKey } from "./admin-alert.handler.js";
@@ -18,7 +19,14 @@ export interface BillingEmailHandlerDeps {
   logger: BillingEmailLogger;
   /** Remitente de SmartProp (dominio verificado): los avisos de facturacion salen de `smartbusiness.ar`, no del tenant. */
   fromAddress: string;
+  /** Origen publico de `apps/smartprop`: arma el boton a la pantalla de suscripcion. Sin el, el aviso no lleva boton. */
+  appBaseUrl?: string;
+  /** `CLOUDINARY_CLOUD_NAME`: arma la URL del logo del tenant en el encabezado. Sin el, solo el nombre. */
+  logoCloudName?: string;
 }
+
+/** Pantalla de suscripcion del panel (basePath `/smartprop`). */
+export const SUBSCRIPTION_PANEL_PATH = "/smartprop/panel/suscripcion";
 
 export class BillingEmailJobError extends Error {
   constructor(message: string) {
@@ -46,12 +54,14 @@ export function createBillingEmailHandler(deps: BillingEmailHandlerDeps): JobHan
     if (!parsed.success) throw new BillingEmailJobError("payload de email de facturacion invalido");
     const payload = parsed.data;
 
-    const data = await withTenantContext(sequelize, tenantId, () =>
-      repository.load({
+    // El tema se lee en la misma transaccion del tenant (RLS): el de otra inmobiliaria no aparece.
+    const { data, siteConfig } = await withTenantContext(sequelize, tenantId, async () => ({
+      data: await repository.load({
         tenantId,
         ...(payload.template === "export_ready" ? { exportId: payload.exportId } : {}),
       }),
-    );
+      siteConfig: await loadPublishedSiteConfig(tenantId),
+    }));
     const base = { jobId: job.id, template: payload.template };
     if (payload.template === "export_ready" && data.exportStatus !== "ready") {
       logger.info({ ...base }, "aviso omitido: la exportacion ya no esta lista");
@@ -68,6 +78,15 @@ export function createBillingEmailHandler(deps: BillingEmailHandlerDeps): JobHan
       template: payload.template,
       legalName: data.tenant.legalName,
       currentPeriodEnd: data.currentPeriodEnd,
+      theme: resolveEmailTheme({
+        publishedConfig: siteConfig,
+        tenantId,
+        fallbackName: data.tenant.legalName ?? "SmartProp",
+        cloudName: deps.logoCloudName,
+      }),
+      ...(deps.appBaseUrl
+        ? { panelUrl: `${deps.appBaseUrl.replace(/\/+$/, "")}${SUBSCRIPTION_PANEL_PATH}` }
+        : {}),
     });
     for (const recipient of data.recipients) {
       await sender.send({
@@ -75,6 +94,7 @@ export function createBillingEmailHandler(deps: BillingEmailHandlerDeps): JobHan
         to: [recipient.email],
         subject: built.subject,
         text: built.text,
+        html: built.html,
         idempotencyKey: recipientIdempotencyKey(job.idempotencyKey, recipient.id),
         signal: job.signal,
       });

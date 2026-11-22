@@ -20,7 +20,7 @@ import {
 } from "./email-content.js";
 
 /**
- * HANDLER DE `admin_alert` (M5-03; cierra D21.1). Envia un email de texto plano al equipo de SmartProp
+ * HANDLER DE `admin_alert` (M5-03; cierra D21.1). Envia un email (texto plano y HTML azul SmartProp) al equipo de SmartProp
  * (`ADMIN_ALERT_EMAIL`, una o mas direcciones, SIEMPRE desde el dominio de respaldo de SmartProp). Nunca lee un `User`
  * (decision 2A del coordinador): el destinatario sale del entorno. El contenido lleva solo ids, etiquetas tecnicas y el
  * `slug` del tenant: ningun dato personal.
@@ -241,6 +241,7 @@ export function createAdminAlertHandler(deps: AdminAlertHandlerDeps): JobHandler
         to: [recipient],
         subject: built.subject,
         text: built.text,
+        html: built.html,
         idempotencyKey: recipientIdempotencyKey(job.idempotencyKey, recipient),
         signal: job.signal,
       });

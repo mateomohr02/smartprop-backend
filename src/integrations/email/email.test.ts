@@ -86,7 +86,7 @@ describe("FakeEmailSender", () => {
 describe("ResendEmailSender (HTTP simulado: nunca se llama a Resend real)", () => {
   const ok = () => new Response(JSON.stringify({ id: "e_1" }), { status: 200 });
 
-  it("hace POST /emails con Bearer, Idempotency-Key y solo texto plano", async () => {
+  it("hace POST /emails con Bearer, Idempotency-Key y solo texto plano si el mensaje no trae HTML", async () => {
     const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(ok());
     const sender = new ResendEmailSender({
       apiKey: "re_test_key",
@@ -110,6 +110,31 @@ describe("ResendEmailSender (HTTP simulado: nunca se llama a Resend real)", () =
       reply_to: "respuestas@mohr.example.com",
     });
     expect(body).not.toHaveProperty("html");
+  });
+
+  it("con `html` en el mensaje lo envia junto al texto (version alternativa)", async () => {
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(ok());
+    const sender = new ResendEmailSender({ apiKey: "re_test_key", fetchImpl });
+    await sender.send(message({ html: "<!doctype html><p>Hola</p>" }));
+    const body = JSON.parse(fetchImpl.mock.calls[0]![1]?.body as string) as Record<string, unknown>;
+    expect(body).toMatchObject({ text: "Hola", html: "<!doctype html><p>Hola</p>" });
+  });
+
+  it("rechaza un HTML vacio o de mas de 100 000 caracteres sin llamar al proveedor", async () => {
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(ok());
+    const sender = new ResendEmailSender({ apiKey: "re_test_key", fetchImpl });
+    for (const html of ["", "x".repeat(100_001)]) {
+      await expect(sender.send(message({ html }))).rejects.toMatchObject({
+        code: "invalid_message",
+      });
+    }
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it("el emisor falso guarda el HTML de los envios aceptados", async () => {
+    const fake = new FakeEmailSender();
+    await fake.send(message({ html: "<p>x</p>" }));
+    expect(fake.sent[0]!.html).toBe("<p>x</p>");
   });
 
   it("usa https://api.resend.com por defecto", async () => {

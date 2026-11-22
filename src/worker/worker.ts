@@ -143,6 +143,7 @@ async function main(): Promise<void> {
     confirmationPerRecipientPerDay: env.LEAD_CONFIRMATION_PER_RECIPIENT_PER_DAY,
     adminAlertRecipients: env.ADMIN_ALERT_EMAIL,
     appBaseUrl: env.APP_BASE_URL ?? DEFAULT_DEV_APP_BASE_URL,
+    logoCloudName: env.CLOUDINARY_CLOUD_NAME,
     exportStorage,
   });
   const runner = createOutboxRunner({

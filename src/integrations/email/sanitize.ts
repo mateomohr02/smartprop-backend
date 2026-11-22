@@ -1,5 +1,5 @@
 /**
- * Saneamiento de texto que va a un email de texto plano (M5-03; SEC-06). Lo usan el contenido de los emails y el nombre
+ * Saneamiento de texto que va a un email (texto plano y HTML; el layout lo escapa de nuevo) (M5-03; SEC-06). Lo usan el contenido de los emails y el nombre
  * visible del remitente: sin caracteres de control ni de direccion de lectura, sin angulos y SIN ENLACES.
  */
 

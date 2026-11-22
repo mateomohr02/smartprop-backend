@@ -31,3 +31,19 @@ export {
   type TenantSender,
 } from "./sender.js";
 export { LINK_PLACEHOLDER, neutralizeVisitorText, type NeutralizeOptions } from "./sanitize.js";
+export {
+  buildEmailLogoUrl,
+  resolveEmailTheme,
+  SMARTPROP_BLUE,
+  SMARTPROP_EMAIL_THEME,
+  type EmailTheme,
+  type ResolveEmailThemeInput,
+} from "./email-theme.js";
+export {
+  escapeHtml,
+  renderEmailHtml,
+  safeActionUrl,
+  type EmailAction,
+  type EmailBlock,
+  type EmailLayoutInput,
+} from "./html-layout.js";

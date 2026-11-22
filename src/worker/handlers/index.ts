@@ -25,6 +25,8 @@ export interface EmailHandlersDeps {
   appBaseUrl: string;
   /** Solo pruebas: vigencia del token de invitacion y recuperacion (por defecto 30 minutos, D29). */
   authTokenTtlMs?: number;
+  /** `CLOUDINARY_CLOUD_NAME`: arma el logo de la inmobiliaria en el encabezado de sus emails. Sin el, solo el nombre. */
+  logoCloudName?: string | undefined;
   /** `ADMIN_ALERT_EMAIL` ya separado en direcciones. */
   adminAlertRecipients: readonly string[];
   /** Almacen de las exportaciones a pedido (M8-04): real con Cloudinary, falso en memoria sin credenciales. */
@@ -40,6 +42,8 @@ export function registerEmailHandlers(registry: HandlerRegistry, deps: EmailHand
     maxAttempts: deps.maxAttempts,
     fallbackFromAddress: deps.fallbackFromAddress,
     confirmationPerTenantPerHour: deps.confirmationPerTenantPerHour,
+    appBaseUrl: deps.appBaseUrl,
+    ...(deps.logoCloudName ? { logoCloudName: deps.logoCloudName } : {}),
     ...(deps.confirmationPerRecipientPerDay !== undefined
       ? { confirmationPerRecipientPerDay: deps.confirmationPerRecipientPerDay }
       : {}),
@@ -50,6 +54,8 @@ export function registerEmailHandlers(registry: HandlerRegistry, deps: EmailHand
     sender: deps.sender,
     logger: deps.logger,
     fromAddress: deps.fallbackFromAddress,
+    appBaseUrl: deps.appBaseUrl,
+    ...(deps.logoCloudName ? { logoCloudName: deps.logoCloudName } : {}),
   });
   // D29: invitacion de usuario y recuperacion de contrasena. El token lo genera el handler al enviar.
   const authEmail = createAuthEmailHandler({
@@ -59,6 +65,7 @@ export function registerEmailHandlers(registry: HandlerRegistry, deps: EmailHand
     fromAddress: deps.fallbackFromAddress,
     appBaseUrl: deps.appBaseUrl,
     ...(deps.authTokenTtlMs !== undefined ? { tokenTtlMs: deps.authTokenTtlMs } : {}),
+    ...(deps.logoCloudName ? { logoCloudName: deps.logoCloudName } : {}),
   });
   registry.register("email", (job) => {
     if (AuthEmailPayloadSchema.safeParse(job.payload).success) return authEmail(job);

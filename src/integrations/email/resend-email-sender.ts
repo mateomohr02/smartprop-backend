@@ -20,7 +20,7 @@ export interface ResendEmailSenderOptions {
 /**
  * Implementacion real: `POST <base>/emails` con `Authorization: Bearer <apiKey>` y `Idempotency-Key`. Un solo intento
  * por llamada (los reintentos son del outbox) y sin seguir redirecciones (un redirect podria sacar la clave del
- * proveedor). Solo envia `text`: nunca HTML.
+ * proveedor). Envia `text` y, si el mensaje lo trae, `html` (armado por el layout comun, que escapa todo).
  */
 export class ResendEmailSender implements EmailSender {
   private readonly apiKey: string;
@@ -55,6 +55,7 @@ export class ResendEmailSender implements EmailSender {
           to: message.to,
           subject: message.subject,
           text: message.text,
+          ...(message.html ? { html: message.html } : {}),
           ...(message.replyTo ? { reply_to: message.replyTo } : {}),
         }),
         signal: message.signal ? AbortSignal.any([timeout, message.signal]) : timeout,

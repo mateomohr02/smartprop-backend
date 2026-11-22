@@ -3,7 +3,8 @@
  * lugar. Hay una implementacion real (`ResendEmailSender`, API de Resend) y una falsa en memoria
  * (`FakeEmailSender`). Las pruebas NUNCA llaman a Resend real.
  *
- * Solo texto plano: no hay cuerpo HTML, asi que nada de lo que el visitante escribe puede llegar como marcado.
+ * Cuerpo multipart: texto plano (siempre) y HTML opcional con el estilo de la inmobiliaria. El HTML lo arma SOLO el layout
+ * comun (`html-layout.ts`), que escapa todo texto: nada de lo que escribe el visitante llega como marcado.
  */
 export interface EmailAddress {
   /** Direccion (`persona@dominio.tld`). Sin espacios, comillas ni angulos. */
@@ -19,8 +20,10 @@ export interface EmailMessage {
   /** Direccion de respuesta (opcional). */
   replyTo?: string;
   subject: string;
-  /** Cuerpo en texto plano. */
+  /** Cuerpo en texto plano (siempre presente: es la version alternativa del HTML). */
   text: string;
+  /** Cuerpo HTML opcional (del layout comun: tablas y estilos en linea, sin scripts ni recursos remotos salvo el logo). */
+  html?: string;
   /** Clave de idempotencia (la del job del outbox): el proveedor no duplica un envio repetido con la misma clave. */
   idempotencyKey: string;
   /** Se cancela cuando vence la reserva del job. */
@@ -53,6 +56,8 @@ export class EmailSendError extends Error {
   }
 }
 
+/** Tope del cuerpo HTML (Gmail recorta cerca de 102 KB). */
+const MAX_HTML = 100_000;
 const ADDRESS = /^[^@\s<>",;()\\]+@[^@\s<>",;()\\]+\.[^@\s<>",;()\\]+$/;
 // eslint-disable-next-line no-control-regex
 const CONTROL = /[\u0000-\u001f\u007f]/;
@@ -87,6 +92,9 @@ export function assertSafeMessage(message: EmailMessage): void {
     throw new EmailSendError("invalid_message");
   }
   if (message.text.length === 0 || message.text.length > 20_000) {
+    throw new EmailSendError("invalid_message");
+  }
+  if (message.html !== undefined && (message.html.length === 0 || message.html.length > MAX_HTML)) {
     throw new EmailSendError("invalid_message");
   }
   if (!/^[A-Za-z0-9][A-Za-z0-9:_.-]{0,159}$/.test(message.idempotencyKey)) {
