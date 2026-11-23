@@ -208,15 +208,100 @@ describe("D33 y D34 · visitas, paginas vistas y metricas por publicacion", () =
   });
 
   describe("D34 · ingesta de search_impression", () => {
-    it("suma al contador diario de la publicacion publicada del tenant de la firma, sin guardar un evento crudo", async () => {
+    it("suma al contador diario de la publicacion publicada del tenant de la firma, solo con una fila liviana de frecuencia", async () => {
       expect((await w.ingest("a", [impression([listingA])], "203.0.113.31")).status).toBe(204);
       expect((await w.ingest("a", [impression([listingA])], "203.0.113.32")).status).toBe(204);
       expect(await impressionRows("a")).toEqual([
         { listingId: listingA, day: "2026-11-14", count: 2 },
       ]);
+      // La fila liviana no lleva publicacion ni nada nuevo del visitante: solo cuenta para el tope por visitante.
+      const light = await w.q<{
+        listingId: string | null;
+        postId: string | null;
+        section: string | null;
+      }>(
+        `SELECT "listingId","postId","section" FROM "MetricEvent" WHERE "eventType" = 'search_impression'`,
+      );
+      expect(light).toEqual([
+        { listingId: null, postId: null, section: null },
+        { listingId: null, postId: null, section: null },
+      ]);
+    });
+
+    it("tope por lote: 4 apariciones en un lote -> 3 cuentan y la cuarta se rechaza (visitor_rate_exceeded) sin sumar", async () => {
+      const events = [
+        impression([listingA]),
+        impression([listingA, randomUUID()]),
+        impression([randomUUID(), listingA]),
+        impression([listingA, randomUUID(), randomUUID()]),
+      ];
+      expect((await w.ingest("a", events, "203.0.113.60")).status).toBe(204);
+      expect(await impressionRows("a")).toEqual([
+        { listingId: listingA, day: "2026-11-14", count: 3 },
+      ]);
+      const rejected = await w.q<{ reason: string; count: number }>(
+        `SELECT "reason","count" FROM "MetricRejection" WHERE "tenantId" = $1`,
+        [w.tenantId.a],
+      );
+      expect(rejected).toEqual([{ reason: "visitor_rate_exceeded", count: 1 }]);
+    });
+
+    it("tope por visitante y minuto ENTRE requests: pasados 10, el excedente se rechaza y el contador no sube", async () => {
+      // El mismo visitante (misma IP y user-agent firmados) manda una aparicion por request.
+      for (let i = 0; i < 10; i++) {
+        expect((await w.ingest("a", [impression([listingA])], "203.0.113.61")).status).toBe(204);
+      }
+      expect(await impressionRows("a")).toEqual([
+        { listingId: listingA, day: "2026-11-14", count: 10 },
+      ]);
+      // Los dos requests siguientes superan el tope: 204 igual (un bot no aprende cual filtro lo paro), pero no suman.
+      expect((await w.ingest("a", [impression([listingA])], "203.0.113.61")).status).toBe(204);
       expect(
-        await w.q(`SELECT 1 FROM "MetricEvent" WHERE "eventType" = 'search_impression'`),
-      ).toHaveLength(0);
+        (await w.ingest("a", [impression([listingA, randomUUID()])], "203.0.113.61")).status,
+      ).toBe(204);
+      expect(await impressionRows("a")).toEqual([
+        { listingId: listingA, day: "2026-11-14", count: 10 },
+      ]);
+      const rejected = await w.q<{ reason: string; count: number }>(
+        `SELECT "reason","count" FROM "MetricRejection" WHERE "tenantId" = $1`,
+        [w.tenantId.a],
+      );
+      expect(rejected).toEqual([{ reason: "visitor_rate_exceeded", count: 2 }]);
+      // Otro visitante (otra IP) no esta afectado, y el tope propio no frena otros eventos del primero.
+      expect((await w.ingest("a", [impression([listingA])], "203.0.113.62")).status).toBe(204);
+      expect(
+        (
+          await w.ingest(
+            "a",
+            [{ type: "page_view", pageType: "home", locale: "es" }],
+            "203.0.113.61",
+          )
+        ).status,
+      ).toBe(204);
+      expect((await impressionRows("a"))[0]!.count).toBe(11);
+      expect(
+        await w.q(
+          `SELECT 1 FROM "MetricEvent" WHERE "eventType" = 'page_view' AND "tenantId" = $1`,
+          [w.tenantId.a],
+        ),
+      ).toHaveLength(1);
+    });
+
+    it("paridad vivo == resumen: las filas livianas no son page_view ni cambian las visitas, paginas vistas ni unicos", async () => {
+      await w.event("a", "2026-11-14T10:00:00Z", { visitor: "ana", entry: true });
+      expect((await w.ingest("a", [impression([listingA])], "203.0.113.63")).status).toBe(204);
+      w.h.clock.set("2026-11-15T05:00:00Z");
+      const live = await overview("from=2026-11-14&to=2026-11-14");
+      expect(live.totals).toMatchObject({ visits: 1, pageViews: 1, uniqueVisitors: 1 });
+      expect(live.pageViewsByPage).toEqual([{ pageType: "home", pageViews: 1, uniqueVisitors: 1 }]);
+      const liveListing = await listingMetrics(listingA, "from=2026-11-14&to=2026-11-14");
+      await w.summarize("2026-11-15T07:00:00Z");
+      const summarized = await overview("from=2026-11-14&to=2026-11-14");
+      expect(summarized.totals).toEqual(live.totals);
+      expect(summarized.series).toEqual(live.series);
+      expect(summarized.pageViewsByPage).toEqual(live.pageViewsByPage);
+      expect(await listingMetrics(listingA, "from=2026-11-14&to=2026-11-14")).toEqual(liveListing);
+      expect(liveListing.searchImpressions).toBe(1);
     });
 
     it("descarta en silencio los ids de OTRO tenant, de borradores y de publicaciones pausadas: responde 204 sin rechazos", async () => {

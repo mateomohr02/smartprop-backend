@@ -135,12 +135,13 @@ El honeypot, Turnstile inválido o ausente y los límites de velocidad (por visi
   `MetricSummary.visits` nace con `visits = count` en los `page_view` ya resumidos. El overview devuelve `totals.visits`,
   `series[].visits` y `pageViewsByPage` (por `pageType`: D3 no guarda URLs; los únicos son la suma de los únicos diarios,
   cota superior). Paridad vivo == resumen probada con el reloj cruzando el corte de día.
-- **Apariciones (D34).** `search_impression` NO se guarda como evento: pasa los mismos filtros que el resto (bot, frecuencia,
-  duplicado en el lote) y suma a `ListingImpressionDay` (tenant, publicación, día de `Tenant.timezone`, `count`) con `UPSERT`
-  incremental. Cada id se valida contra la base: solo cuentan publicaciones `published` del tenant de la firma; las demás se
-  descartan sin error ni rechazo. Es un agregado sin datos del visitante y permanente (como `MetricSummary`: no entra en la
-  retención de 30 días del crudo). No hay dedupe entre requests (una recarga de la página de resultados es una aparición real);
-  lo acotan el límite por IP y por tenant.
+- **Apariciones (D34).** `search_impression` pasa los mismos filtros que el resto (bot, frecuencia, referrer) y suma a
+  `ListingImpressionDay` (tenant, publicación, día de `Tenant.timezone`, `count`) con `UPSERT` incremental. Cada id se valida contra
+  la base: solo cuentan publicaciones `published` del tenant de la firma; las demás se descartan sin error ni rechazo. Además
+  deja una fila LIVIANA en `MetricEvent` (tipo `search_impression`, sin `listingId` ni nada nuevo del visitante) con el mismo
+  TTL: es lo que hace valer los topes entre requests. Topes propios (constantes en `metrics.config.ts`): 3 por lote y 10 por
+  visitante y minuto; el excedente se rechaza como `visitor_rate_exceeded` y no suma. El resumen las agrupa como su propio
+  tipo (no son `page_view`). El contador es un agregado permanente (no entra en la retención de 30 días del crudo).
 - **`GET /metrics/listings/:id?from&to` (D34).** Todos los roles del tenant (D10), mismo rate limit de lectura, publicación de otro
   tenant = 404. Las vistas del detalle por canal y campaña salen de `MetricSummary` + días abiertos en vivo (tope
   `MAX_LIVE_OPEN_DAYS`, `range.hasPendingDays`). Solo el `page_view` de entrada lleva atribución (D3): las vistas internas del

@@ -1,12 +1,17 @@
 import type { BeaconEvent } from "@smartprop/shared";
 import { describe, expect, it } from "vitest";
 import type {
+  RecentVisitorEvent,
   MetricEventInsert,
   MetricIngestRepository,
   RejectionCounts,
 } from "../../db/repositories/metric-ingest.repository.js";
 import { FakeClock } from "../../shared/clock/index.js";
-import { DEFAULT_METRICS_CONFIG } from "./metrics.config.js";
+import {
+  DEFAULT_METRICS_CONFIG,
+  MAX_SEARCH_IMPRESSIONS_PER_BATCH,
+  MAX_SEARCH_IMPRESSIONS_PER_VISITOR_PER_MINUTE,
+} from "./metrics.config.js";
 import { createMetricsIngestService } from "./metrics.ingest.service.js";
 import type { DailySaltProvider } from "./metrics.visitor.js";
 
@@ -26,6 +31,8 @@ const BOT_UA = "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/b
 const NOW = "2026-11-14T15:30:00.000Z";
 
 interface Options {
+  /** Eventos que el visitante ya tiene guardados en el ultimo minuto (otros requests). */
+  recent?: RecentVisitorEvent[];
   published?: string[];
   timezone?: string;
 }
@@ -36,7 +43,7 @@ function setup(options: Options = {}, config = DEFAULT_METRICS_CONFIG) {
   const impressions: Array<{ day: string; counts: Map<string, number> }> = [];
   const repository: MetricIngestRepository = {
     lockVisitor: () => Promise.resolve(),
-    recentVisitorEvents: () => Promise.resolve([]),
+    recentVisitorEvents: () => Promise.resolve(options.recent ?? []),
     recentSearchKeys: () => Promise.resolve([]),
     insertEvents: (rows) => {
       events.push(...rows);
@@ -126,7 +133,16 @@ describe("D34 · search_impression: apariciones en resultados", () => {
     const s = setup({ published: [LISTING, OTHER] });
     const out = await s.ingest([impression([LISTING, OTHER])]);
     expect(out.accepted).toBe(1);
-    expect(s.events).toHaveLength(0);
+    // Una fila LIVIANA de frecuencia (sin publicacion): cuenta en el tope por visitante entre requests.
+    expect(s.events).toHaveLength(1);
+    expect(s.events[0]).toMatchObject({
+      eventType: "search_impression",
+      listingId: null,
+      postId: null,
+      section: null,
+      entry: null,
+      channel: null,
+    });
     expect(s.impressions).toHaveLength(1);
     expect(s.impressions[0]!.counts).toEqual(
       new Map([
@@ -192,6 +208,61 @@ describe("D34 · search_impression: apariciones en resultados", () => {
     const out = await s.ingest([impression([LISTING]), impression([OTHER])]);
     expect(out.rejected).toEqual({ visitor_rate_exceeded: 1 });
     expect([...s.impressions[0]!.counts.keys()]).toEqual([LISTING]);
+  });
+
+  const FILL = (n: number): string[] =>
+    Array.from(
+      { length: n },
+      (_, i) => `${String(i).padStart(8, "0")}-0000-4000-8000-000000000000`,
+    );
+  const earlier = (): RecentVisitorEvent => ({
+    eventType: "search_impression",
+    pageType: "listing",
+    section: null,
+    listingId: null,
+    postId: null,
+    occurredAt: new Date("2026-11-14T15:29:40.000Z"),
+  });
+
+  it("tope por LOTE: a lo sumo 3 search_impression; el excedente se rechaza y no suma ni deja fila", async () => {
+    const ids = FILL(5);
+    const s = setup({ published: ids });
+    const out = await s.ingest(ids.map((id) => impression([id])));
+    expect(MAX_SEARCH_IMPRESSIONS_PER_BATCH).toBe(3);
+    expect(out.accepted).toBe(3);
+    expect(out.rejected).toEqual({ visitor_rate_exceeded: 2 });
+    expect([...s.impressions[0]!.counts.keys()]).toEqual(ids.slice(0, 3));
+    expect(s.events.filter((row) => row.eventType === "search_impression")).toHaveLength(3);
+  });
+
+  it("tope por VISITANTE y minuto entre requests: las filas livianas ya guardadas cuentan y el excedente no suma", async () => {
+    expect(MAX_SEARCH_IMPRESSIONS_PER_VISITOR_PER_MINUTE).toBe(10);
+    const s = setup({
+      published: [LISTING, OTHER],
+      recent: Array.from({ length: MAX_SEARCH_IMPRESSIONS_PER_VISITOR_PER_MINUTE - 1 }, earlier),
+    });
+    const out = await s.ingest([impression([LISTING]), impression([OTHER])]);
+    expect(out.accepted).toBe(1); // la decima entra, la undecima no
+    expect(out.rejected).toEqual({ visitor_rate_exceeded: 1 });
+    expect([...s.impressions[0]!.counts.keys()]).toEqual([LISTING]);
+
+    const full = setup({
+      published: [LISTING],
+      recent: Array.from({ length: MAX_SEARCH_IMPRESSIONS_PER_VISITOR_PER_MINUTE }, earlier),
+    });
+    const blocked = await full.ingest([impression([LISTING])]);
+    expect(blocked.accepted).toBe(0);
+    expect(blocked.rejected).toEqual({ visitor_rate_exceeded: 1 });
+    expect(full.impressions).toHaveLength(0);
+    expect(full.events).toHaveLength(0);
+  });
+
+  it("los search_impression previos no frenan otros eventos del visitante (el tope propio no es el general)", async () => {
+    const s = setup({
+      recent: Array.from({ length: MAX_SEARCH_IMPRESSIONS_PER_VISITOR_PER_MINUTE }, earlier),
+    });
+    const out = await s.ingest([pageView()]);
+    expect(out.accepted).toBe(1);
   });
 
   it("un evento mal formado (sin listingIds) es payload invalido y no suma", async () => {

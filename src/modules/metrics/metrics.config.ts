@@ -48,6 +48,14 @@ export const SUMMARY_BACKLOG_ALERT_DAYS = 2;
 /** Scope del contador por IP de las rutas de ingesta (un solo presupuesto para eventos y busquedas). */
 export const METRICS_INGEST_IP_SCOPE = "metrics-ingest:ip";
 
+/**
+ * D34: topes propios de `search_impression` (inflar las apariciones de una publicacion es barato: un lote lleva muchos ids).
+ * Por VISITANTE y minuto (cuenta las filas livianas ya guardadas) y por LOTE. El excedente se rechaza como
+ * `visitor_rate_exceeded`. Son constantes (no variables de entorno): un cambio de umbral es una decision de diseno.
+ */
+export const MAX_SEARCH_IMPRESSIONS_PER_VISITOR_PER_MINUTE = 10;
+export const MAX_SEARCH_IMPRESSIONS_PER_BATCH = 3;
+
 /** Ventana (ms) del conteo de frecuencia de un visitante. */
 export const VISITOR_RATE_WINDOW_MS = 60_000;
 

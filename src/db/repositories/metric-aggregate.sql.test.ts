@@ -22,9 +22,15 @@ describe("SQL de agregacion compartido entre el resumen y el panel en vivo", () 
     const body = (sql: string): string => sql.slice(sql.indexOf("JOIN"));
     expect(body(nightly)).toBe(body(live));
     expect(nightly.slice(0, nightly.indexOf("FROM"))).toBe(live.slice(0, live.indexOf("FROM")));
-    // Las reglas del resumen: unicos por hash del dia, entradas = page_view con canal.
+    // Las reglas del resumen: unicos por hash del dia; entradas = page_view de ENTRADA con canal (D34: los eventos internos de
+    // la visita tambien llevan canal); visitas (D33) = page_view con `entry` verdadero o ausente.
     expect(nightly).toContain(`count(DISTINCT e."visitorDayHash")`);
-    expect(nightly).toContain(`e."eventType" = 'page_view' AND e."channel" IS NOT NULL`);
+    expect(nightly).toContain(
+      `e."eventType" = 'page_view' AND e."entry" IS NOT FALSE AND e."channel" IS NOT NULL`,
+    );
+    expect(nightly).toContain(
+      `e."eventType" = 'page_view' AND e."entry" IS NOT FALSE))::int AS "visits"`,
+    );
     // Siempre acotado al tenant y a la ventana.
     expect(nightly).toContain(`e."tenantId" = $1::uuid`);
     expect(nightly).toContain(
