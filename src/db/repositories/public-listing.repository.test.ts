@@ -111,8 +111,6 @@ describe("D32 · filtros por caracteristicas, comodidades, expensas y financiaci
 describe("orden del listado (publicListingOrder)", () => {
   it("recientes por defecto; por precio solo con moneda (sin moneda cae a recientes)", () => {
     expect(publicListingOrder("recent", undefined)).toContain(`"publishedAt" DESC`);
-    expect(publicListingOrder("price_asc", undefined)).not.toContain("priceAmount");
-    expect(publicListingOrder("price_desc", undefined)).not.toContain("priceAmount");
     expect(publicListingOrder("price_asc", "USD")).toMatch(
       /^l\."isFeatured" DESC, l\."priceAmount" ASC/,
     );
@@ -126,8 +124,15 @@ describe("orden del listado (publicListingOrder)", () => {
       expect(publicListingOrder(sort, "USD"), sort).toMatch(/^l\."isFeatured" DESC, /);
       expect(publicListingOrder(sort, undefined), sort).toMatch(/^l\."isFeatured" DESC, /);
     }
-    // Los dos ordenes por precio siguen exigiendo moneda: sin ella no tocan `priceAmount` (RN-06).
-    expect(publicListingOrder("price_asc", undefined)).not.toContain("priceAmount");
+    // Sin moneda, el orden por precio agrupa por moneda (USD primero) y manda los de precio oculto al final: nunca
+    // ordena por el monto de uno oculto (RN-06).
+    const asc = publicListingOrder("price_asc", undefined);
+    expect(asc).toContain(`WHEN 'USD' THEN 0 ELSE 1`);
+    expect(asc).toContain(`(CASE WHEN l."priceVisible" THEN l."priceAmount" END) ASC NULLS LAST`);
+    expect(publicListingOrder("price_desc", undefined)).toContain(
+      `(CASE WHEN l."priceVisible" THEN l."priceAmount" END) DESC NULLS LAST`,
+    );
+    expect(asc).not.toMatch(/l\."priceAmount" ASC/);
   });
 
   it("D41 · popular ordena por vistas de 30 dias con desempate por mas reciente, sin exigir moneda", () => {

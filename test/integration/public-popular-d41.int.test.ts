@@ -140,10 +140,45 @@ describe("D41 · orden popular y destacadas primero (GET /public/listings)", () 
     expect(await slugs("sort=popular&featured=false")).toEqual(["n1", "n2", "n3", "n4"]);
   });
 
-  it("popular no exige moneda ni cambia la regla de precio oculto; el orden por precio sigue exigiendola", async () => {
-    // Sin moneda, el orden por precio se rechaza (422, regla del contrato); `popular` no.
-    const noCurrency = await w.get("/api/v1/public/listings?sort=price_asc", { tenant: "a" });
-    expect(noCurrency.status).toBe(422);
+  it("orden por precio SIN moneda: destacadas primero, luego USD y despues ARS (sin convertir), monto dentro del grupo, ocultos al final", async () => {
+    await w.migrator.query(
+      `UPDATE "Listing" SET "priceCurrency" = 'ARS', "priceAmount" = $2 WHERE "id" = $1`,
+      [ids.f1, 50],
+    );
+    await w.migrator.query(
+      `UPDATE "Listing" SET "priceCurrency" = 'ARS', "priceAmount" = $2 WHERE "id" = $1`,
+      [ids.n1, 10],
+    );
+    await w.addListing("a", {
+      translations: [{ locale: "es", slug: "n5", title: "Casa n5" }],
+      price: { amount: 450, currency: "USD" },
+      publishedAt: "2026-10-03T12:00:00Z",
+    });
+    await w.migrator.query(`UPDATE "Listing" SET "priceVisible" = false WHERE "id" = $1`, [ids.n2]);
+    // El ARS de monto menor (50) NO le gana al USD: se agrupa por moneda.
+    expect(await slugs("sort=price_asc")).toEqual(["f2", "f1", "n3", "n5", "n1", "n2"]);
+    expect(await slugs("sort=price_desc")).toEqual(["f2", "f1", "n5", "n3", "n1", "n2"]);
+    // Con moneda elegida, solo esa (sin los ocultos, como hoy).
+    expect(await slugs("sort=price_asc&currency=ARS")).toEqual(["f1", "n1"]);
+    expect(await slugs("sort=price_desc&currency=USD")).toEqual(["f2", "n5", "n3"]);
+    // Un destacado con precio oculto va al final de las destacadas, no en el medio por su monto.
+    await w.migrator.query(`UPDATE "Listing" SET "priceVisible" = false WHERE "id" = $1`, [ids.f2]);
+    expect(await slugs("sort=price_asc")).toEqual(["f1", "f2", "n3", "n5", "n1", "n2"]);
+    // Cambiar el monto de un oculto no mueve su posicion (no se puede deducir por biseccion).
+    await w.migrator.query(`UPDATE "Listing" SET "priceAmount" = 1 WHERE "id" = $1`, [ids.n2]);
+    expect(await slugs("sort=price_asc")).toEqual(["f1", "f2", "n3", "n5", "n1", "n2"]);
+    // Paginacion estable del orden por precio sin moneda.
+    const pages = [
+      ...(await slugs("sort=price_asc&pageSize=4&page=1")),
+      ...(await slugs("sort=price_asc&pageSize=4&page=2")),
+    ];
+    expect(pages).toEqual(["f1", "f2", "n3", "n5", "n1", "n2"]);
+    // El filtro de precio sigue exigiendo moneda (422).
+    const filter = await w.get("/api/v1/public/listings?priceMin=100", { tenant: "a" });
+    expect(filter.status).toBe(422);
+  });
+
+  it("popular no exige moneda ni cambia la regla de precio oculto", async () => {
     expect(await slugs("sort=popular")).toHaveLength(5);
     // Una publicacion con precio oculto no entra a ordenes por precio (ni siquiera a `currency`)...
     await w.migrator.query(`UPDATE "Listing" SET "priceVisible" = false WHERE "id" = $1`, [ids.n2]);

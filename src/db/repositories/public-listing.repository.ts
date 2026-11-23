@@ -153,16 +153,24 @@ export const POPULARITY_ALIAS = "vw";
  *  - `recent`: mas recientes primero.
  *  - `popular`: vistas del detalle de los ultimos 30 dias (union `vw`, ver `popularityJoin`), desempate por mas
  *    reciente. NO exige moneda.
- *  - `price_*`: exige moneda (y entonces solo hay precios visibles, ver arriba): sin moneda cae a "recientes" aunque el
- *    llamador pida otra cosa (defensa en profundidad: un orden por precio jamas toca una publicacion con precio oculto).
+ *  - `price_*`: con moneda, solo esa (y solo precios visibles, ver arriba); sin moneda, destacadas primero, luego USD
+ *    y despues ARS, monto dentro de cada grupo (nunca se convierte) y los de precio oculto al final.
  */
 export function publicListingOrder(sort: ListingSort, currency: PriceCurrency | undefined): string {
   const featured = `l."isFeatured" DESC`;
   if (sort === "popular") {
     return `${featured}, COALESCE(${POPULARITY_ALIAS}."n", 0) DESC, ${RECENT_ORDER}`;
   }
-  if (!currency || sort === "recent") return `${featured}, ${RECENT_ORDER}`;
-  return `${featured}, l."priceAmount" ${sort === "price_asc" ? "ASC" : "DESC"}, ${RECENT_ORDER}`;
+  if (sort === "recent") return `${featured}, ${RECENT_ORDER}`;
+  const direction = sort === "price_asc" ? "ASC" : "DESC";
+  // Con moneda elegida: solo esa (el filtro ya dejo afuera los precios ocultos).
+  if (currency) return `${featured}, l."priceAmount" ${direction}, ${RECENT_ORDER}`;
+  // Sin moneda: se agrupa por moneda (USD primero, despues ARS), SIN convertir (D7), y se ordena por monto dentro de cada
+  // grupo. Los de precio oculto van despues de todos los grupos (de su particion de destacadas), ordenados por fecha: ni
+  // su monto ni su moneda se pueden deducir por la posicion.
+  return `${featured}, (CASE WHEN l."priceVisible" THEN 0 ELSE 1 END),
+    (CASE WHEN l."priceVisible" THEN (CASE l."priceCurrency" WHEN 'USD' THEN 0 ELSE 1 END) END),
+    (CASE WHEN l."priceVisible" THEN l."priceAmount" END) ${direction} NULLS LAST, ${RECENT_ORDER}`;
 }
 
 /** Ventana de popularidad (D41): dias de `Tenant.timezone` y dias abiertos que se agregan en vivo (mismo SQL del resumen). */
