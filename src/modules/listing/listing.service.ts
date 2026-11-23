@@ -72,10 +72,24 @@ export interface DraftInput {
   priceCurrency: PriceCurrency;
   priceVisible: boolean;
   expensesAmountArs?: number | null | undefined;
+  /** D32: ausente = sin financiacion. */
+  financingAvailable?: boolean | undefined;
+  financingDetail?: string | null | undefined;
   isFeatured: boolean;
   agentId?: string | null | undefined;
   translations: readonly ListingTranslationInput[];
 }
+
+/** D32: columnas de financiacion coherentes: sin financiacion el detalle se guarda como `null`. */
+export function financingColumns(
+  available: boolean,
+  detail: string | null,
+): { financingAvailable: boolean; financingDetail: string | null } {
+  return { financingAvailable: available, financingDetail: available ? detail : null };
+}
+
+const withoutDetail = <K extends string>(keys: readonly K[]): K[] =>
+  keys.filter((key) => key !== "financingDetail");
 
 const AGENT_ROLES = new Set(["agent", "admin", "owner"]);
 
@@ -211,6 +225,7 @@ export function createListingService({
       priceCurrency: input.priceCurrency,
       priceVisible: input.priceVisible,
       expensesAmountArs: input.expensesAmountArs ?? null,
+      ...financingColumns(input.financingAvailable ?? false, input.financingDetail ?? null),
       isFeatured: input.isFeatured,
       agentId: input.agentId ?? null,
     });
@@ -364,14 +379,22 @@ export function createListingService({
         priceCurrency: listing.priceCurrency,
         priceVisible: listing.priceVisible,
         expensesAmountArs: listing.expensesAmountArs,
+        financingAvailable: listing.financingAvailable,
+        financingDetail: listing.financingDetail,
         isFeatured: listing.isFeatured,
         agentId: listing.agentId,
       };
+      // D32 (expand): `financingAvailable` ausente = SIN CAMBIOS (un panel anterior no manda el campo); `financingDetail`
+      // ausente = sin cambios, `null` = borrar. Sin financiacion no hay detalle.
       const next = {
         priceAmount: input.priceAmount ?? null,
         priceCurrency: input.priceCurrency,
         priceVisible: input.priceVisible,
         expensesAmountArs: input.expensesAmountArs ?? null,
+        ...financingColumns(
+          input.financingAvailable ?? listing.financingAvailable,
+          input.financingDetail === undefined ? listing.financingDetail : input.financingDetail,
+        ),
         isFeatured: input.isFeatured,
         agentId: input.agentId ?? null,
       };
@@ -390,9 +413,11 @@ export function createListingService({
         entity: "Listing",
         entityId: listing.id,
         action: "listing.update",
-        before: pick(before, changed),
+        // El detalle de financiacion es texto libre: la auditoria solo deja constancia de que cambio.
+        before: pick(before, withoutDetail(changed)),
         after: {
-          ...pick(next, changed),
+          ...pick(next, withoutDetail(changed)),
+          ...(changed.includes("financingDetail") ? { financingDetailEdited: true } : {}),
           ...(input.translations ? { translationsEdited: true } : {}),
         },
       });

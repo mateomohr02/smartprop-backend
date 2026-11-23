@@ -194,6 +194,11 @@ export function createPublicSiteService(deps: PublicSiteServiceDeps) {
       priceMax: query.priceMax,
       rooms: query.rooms,
       bedrooms: query.bedrooms,
+      amenities: query.amenities,
+      bathrooms: query.bathrooms,
+      totalM2Min: query.totalM2Min,
+      expensesMax: query.expensesMax,
+      financing: query.financing,
       featured: "featured" in query ? query.featured : undefined,
     };
   }

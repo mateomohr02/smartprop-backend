@@ -42,6 +42,8 @@ const card = (overrides: Partial<PublicCardRow> = {}): PublicCardRow => ({
   rooms: 3,
   bedrooms: 2,
   bathrooms: 1,
+  expensesAmountArs: null,
+  financingAvailable: false,
   isFeatured: false,
   cover: null,
   ...overrides,
@@ -54,6 +56,8 @@ const detailRow = (overrides: Partial<PublicDetailRow> = {}): PublicDetailRow =>
   priceAmount: 14_500_000,
   priceCurrency: "USD",
   expensesAmountArs: null,
+  financingAvailable: false,
+  financingDetail: null,
   isFeatured: false,
   publishedAt: new Date("2026-11-01T10:00:00Z"),
   updatedAt: new Date("2026-11-02T10:00:00Z"),
@@ -107,6 +111,8 @@ describe("mappers publicos", () => {
         "bathrooms",
         "bedrooms",
         "coveredM2",
+        "expensesAmountArs",
+        "financingAvailable",
         "cover",
         "id",
         "isFeatured",
@@ -161,6 +167,38 @@ describe("mappers publicos", () => {
     });
     const noGeo = toDetailDto(parts(detailRow({ lat: null, lng: null })), ctx);
     expect(noGeo.location).toMatchObject({ precision: "approximate", geo: null });
+  });
+
+  it("D32 · tarjeta: expensas (aunque el precio este oculto) y financiacion, sin el texto del detalle", () => {
+    const dto = toCardDto(
+      card({
+        priceAmount: null,
+        priceCurrency: null,
+        expensesAmountArs: 4_500_000,
+        financingAvailable: true,
+      }),
+      ctx,
+    );
+    expect(dto.price).toEqual({ visible: false });
+    expect(dto).toMatchObject({ expensesAmountArs: 4_500_000, financingAvailable: true });
+    expect("financingDetail" in dto).toBe(false);
+  });
+
+  it("D32 · detalle: el texto de financiacion sale solo si hay financiacion; si no, null", () => {
+    const with_ = toDetailDto(
+      parts(detailRow({ financingAvailable: true, financingDetail: "30% y 24 cuotas" })),
+      ctx,
+    );
+    expect(with_).toMatchObject({
+      financingAvailable: true,
+      financingDetail: "30% y 24 cuotas",
+    });
+    // Defensa en profundidad: aunque la base trajera un texto huerfano, sin financiacion no sale.
+    const without = toDetailDto(
+      parts(detailRow({ financingAvailable: false, financingDetail: "huerfano" })),
+      ctx,
+    );
+    expect(without).toMatchObject({ financingAvailable: false, financingDetail: null });
   });
 
   it("mapa: exacto o centro desplazado; nunca el punto real cuando es aproximado", () => {

@@ -27,6 +27,8 @@ export interface ListingSpec {
   price?: { amount: number; currency: "USD" | "ARS"; visible?: boolean };
   featured?: boolean;
   expensesAmountArs?: number | null;
+  /** D32. */
+  financing?: { available: boolean; detail?: string | null };
   publishedAt?: string;
   translations?: Array<{
     locale: "es" | "pt" | "en";
@@ -305,8 +307,8 @@ export async function startPublicSiteWorld(
       );
       const listingId = await one<string>(
         `INSERT INTO "Listing" ("tenantId","propertyId","operation","status","priceAmount","priceCurrency",
-           "priceVisible","isFeatured","expensesAmountArs")
-         VALUES ($1,$2,$3,'draft',$4,$5,$6,$7,$8) RETURNING "id" AS v`,
+           "priceVisible","isFeatured","expensesAmountArs","financingAvailable","financingDetail")
+         VALUES ($1,$2,$3,'draft',$4,$5,$6,$7,$8,$9,$10) RETURNING "id" AS v`,
         [
           tenantUuid,
           propertyId,
@@ -316,6 +318,8 @@ export async function startPublicSiteWorld(
           price.visible ?? true,
           spec.featured ?? false,
           spec.expensesAmountArs ?? null,
+          spec.financing?.available ?? false,
+          spec.financing?.available ? (spec.financing.detail ?? null) : null,
         ],
       );
       const translations = spec.translations ?? [

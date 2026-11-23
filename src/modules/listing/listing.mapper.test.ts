@@ -26,6 +26,8 @@ const listing = {
   priceCurrency: "USD",
   priceVisible: true,
   expensesAmountArs: null,
+  financingAvailable: false,
+  financingDetail: null,
   isFeatured: false,
   agentId: null,
   publishedAt: new Date("2026-11-11T12:00:00Z"),

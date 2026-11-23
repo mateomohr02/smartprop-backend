@@ -472,6 +472,8 @@ export function createPropertyService({
             priceCurrency: listing.priceCurrency,
             priceVisible: listing.priceVisible,
             expensesAmountArs: listing.expensesAmountArs,
+            financingAvailable: listing.financingAvailable,
+            financingDetail: listing.financingDetail,
             isFeatured: false,
             agentId: await listings.activeAgentOrNull(listing.agentId),
             translations: translations.map((t) => ({

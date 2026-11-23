@@ -48,6 +48,62 @@ describe("filtro de la API publica (buildPublicListingFilter)", () => {
   });
 });
 
+describe("D32 · filtros por caracteristicas, comodidades, expensas y financiacion", () => {
+  it("sin los filtros nuevos el SQL no cambia", () => {
+    const { where } = buildPublicListingFilter(TENANT, base);
+    expect(where).not.toContain("PropertyAmenity");
+    expect(where).not.toContain("bathrooms");
+    expect(where).not.toContain("expensesAmountArs");
+    expect(where).not.toContain("financingAvailable");
+  });
+
+  it("banos y superficie son minimos del inmueble; expensas es un maximo en unidad minima; financiacion exige true", () => {
+    const { where, bind } = buildPublicListingFilter(TENANT, {
+      ...base,
+      bathrooms: 2,
+      totalM2Min: 120,
+      expensesMax: 8_000_000,
+      financing: true,
+    });
+    expect(where).toMatch(/p\."bathrooms" >= \$\d+::integer/);
+    expect(where).toMatch(/p\."totalM2" >= \$\d+::integer/);
+    expect(where).toMatch(/l\."expensesAmountArs" <= \$\d+::bigint/);
+    expect(where).toContain(`l."financingAvailable" = true`);
+    expect(bind).toEqual(expect.arrayContaining([2, 120, 8_000_000]));
+  });
+
+  it("financing=false no filtra (el filtro es solo 'con financiacion')", () => {
+    const { where } = buildPublicListingFilter(TENANT, { ...base, financing: false });
+    expect(where).not.toContain("financingAvailable");
+  });
+
+  it("comodidades: subconsulta por tenant con HAVING count = n (se exigen TODAS), slugs como parametros", () => {
+    const hostile = '\'; DROP TABLE "Amenity"; --';
+    const { where, bind } = buildPublicListingFilter(TENANT, {
+      ...base,
+      amenities: ["pileta", "cochera", "pileta", hostile],
+    });
+    expect(where).toContain(`FROM "PropertyAmenity" pa`);
+    expect(where).toContain(`pa."tenantId" = $1::uuid`);
+    expect(where).toMatch(/HAVING count\(DISTINCT a\."slug"\) = \$\d+::integer/);
+    expect(where).not.toContain("DROP");
+    // Los slugs repetidos se cuentan una vez: 3 distintos.
+    expect(bind).toContainEqual(["pileta", "cochera", hostile]);
+    expect(bind).toContain(3);
+  });
+
+  it("una lista de comodidades vacia no agrega condicion", () => {
+    const { where } = buildPublicListingFilter(TENANT, { ...base, amenities: [] });
+    expect(where).not.toContain("PropertyAmenity");
+  });
+
+  it("los filtros nuevos no tocan la regla de precio oculto", () => {
+    const { where } = buildPublicListingFilter(TENANT, { ...base, expensesMax: 1, bathrooms: 1 });
+    expect(where).not.toContain("priceVisible");
+    expect(where).not.toContain("priceAmount");
+  });
+});
+
 describe("orden del listado (publicListingOrder)", () => {
   it("recientes por defecto; por precio solo con moneda (sin moneda cae a recientes)", () => {
     expect(publicListingOrder("recent", undefined)).toContain(`"publishedAt" DESC`);

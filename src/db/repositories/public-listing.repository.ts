@@ -56,6 +56,16 @@ export interface PublicListingFilter {
   priceMax?: number | undefined;
   rooms?: number | undefined;
   bedrooms?: number | undefined;
+  /** D32: slugs del catalogo global de comodidades; la publicacion debe tener TODAS (inmueble con todas). */
+  amenities?: readonly string[] | undefined;
+  /** D32: minimo de banos. */
+  bathrooms?: number | undefined;
+  /** D32: superficie total minima (m2). */
+  totalM2Min?: number | undefined;
+  /** D32: expensas maximas en ARS, unidad minima (centavos). Sin expensas cargadas: no cumple. */
+  expensesMax?: number | undefined;
+  /** D32: `true` = solo con financiacion. */
+  financing?: boolean | undefined;
   featured?: boolean | undefined;
   /** Solo estas publicaciones (las que menciona una nota del blog, M7-02). Siguen valiendo todas las reglas de visibilidad. */
   ids?: readonly string[] | undefined;
@@ -85,6 +95,31 @@ export function buildPublicListingFilter(
   if (filter.rooms !== undefined) conditions.push(`p."rooms" >= ${param(filter.rooms, "integer")}`);
   if (filter.bedrooms !== undefined) {
     conditions.push(`p."bedrooms" >= ${param(filter.bedrooms, "integer")}`);
+  }
+  if (filter.bathrooms !== undefined) {
+    conditions.push(`p."bathrooms" >= ${param(filter.bathrooms, "integer")}`);
+  }
+  if (filter.totalM2Min !== undefined) {
+    conditions.push(`p."totalM2" >= ${param(filter.totalM2Min, "integer")}`);
+  }
+  if (filter.expensesMax !== undefined) {
+    conditions.push(`l."expensesAmountArs" <= ${param(filter.expensesMax, "bigint")}`);
+  }
+  if (filter.financing === true) conditions.push(`l."financingAvailable" = true`);
+  if (filter.amenities && filter.amenities.length > 0) {
+    // D32: se exigen TODAS. Subconsulta por (tenantId, propertyId) sobre `PropertyAmenity` (indexada) con HAVING: el
+    // inmueble debe tener tantas comodidades distintas pedidas como slugs pidio el visitante (un slug inexistente
+    // en el catalogo hace que nadie cumpla: 0 resultados).
+    const slugs = [...new Set(filter.amenities)];
+    conditions.push(
+      `p."id" IN (
+         SELECT pa."propertyId" FROM "PropertyAmenity" pa
+         JOIN "Amenity" a ON a."id" = pa."amenityId"
+         WHERE pa."tenantId" = $1::uuid AND a."slug" = ANY(${param(slugs, "text[]")})
+         GROUP BY pa."propertyId"
+         HAVING count(DISTINCT a."slug") = ${param(slugs.length, "integer")}
+       )`,
+    );
   }
   if (filter.featured !== undefined) {
     conditions.push(`l."isFeatured" = ${param(filter.featured, "boolean")}`);
@@ -140,6 +175,9 @@ export interface PublicCardRow {
   rooms: number | null;
   bedrooms: number | null;
   bathrooms: number | null;
+  /** D32: expensas en ARS (unidad minima); se muestran aunque el precio este oculto. */
+  expensesAmountArs: number | null;
+  financingAvailable: boolean;
   isFeatured: boolean;
   cover: PublicMediaRow | null;
 }
@@ -196,6 +234,8 @@ export interface PublicDetailRow {
   priceAmount: number | null;
   priceCurrency: PriceCurrency | null;
   expensesAmountArs: number | null;
+  financingAvailable: boolean;
+  financingDetail: string | null;
   isFeatured: boolean;
   publishedAt: Date | null;
   updatedAt: Date;
@@ -282,13 +322,17 @@ export function createPublicListingRepository(sequelize: Sequelize) {
         bind,
       );
       const rows = await query<
-        Omit<PublicCardRow, "priceAmount" | "cover"> & { priceAmount: string | null } & RawMedia
+        Omit<PublicCardRow, "priceAmount" | "expensesAmountArs" | "cover"> & {
+          priceAmount: string | null;
+          expensesAmountArs: string | null;
+        } & RawMedia
       >(
         `SELECT l."id", l."operation", t."slug", t."title",
                 ${VISIBLE_AMOUNT} AS "priceAmount", ${VISIBLE_CURRENCY} AS "priceCurrency",
                 pt."name" AS "propertyTypeName", pt."slug" AS "propertyTypeSlug",
                 p."localityId", nb."name" AS "neighborhoodName", nb."slug" AS "neighborhoodSlug",
-                p."coveredM2", p."totalM2", p."rooms", p."bedrooms", p."bathrooms", l."isFeatured",
+                p."coveredM2", p."totalM2", p."rooms", p."bedrooms", p."bathrooms",
+                l."expensesAmountArs", l."financingAvailable", l."isFeatured",
                 cover."mediaType", cover."mediaCloudinaryId", cover."mediaPosition", cover."mediaAlt"
          ${FROM}
          ${mediaLateral("cover", "image")}
@@ -303,6 +347,7 @@ export function createPublicListingRepository(sequelize: Sequelize) {
           return {
             ...card,
             priceAmount: toNumber(row.priceAmount),
+            expensesAmountArs: toNumber(row.expensesAmountArs),
             cover: toMedia({ mediaType, mediaCloudinaryId, mediaPosition, mediaAlt }),
           };
         }),
@@ -403,7 +448,8 @@ export function createPublicListingRepository(sequelize: Sequelize) {
       >(
         `SELECT l."id", l."propertyId", l."operation",
                 ${VISIBLE_AMOUNT} AS "priceAmount", ${VISIBLE_CURRENCY} AS "priceCurrency",
-                l."expensesAmountArs", l."isFeatured", l."publishedAt",
+                l."expensesAmountArs", l."financingAvailable", l."financingDetail", l."isFeatured",
+                l."publishedAt",
                 GREATEST(
                   l."updatedAt", p."updatedAt",
                   COALESCE((SELECT max(x."updatedAt") FROM "ListingTranslation" x

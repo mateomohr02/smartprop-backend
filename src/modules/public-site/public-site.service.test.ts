@@ -42,6 +42,8 @@ const row = (): PublicDetailRow => ({
   priceAmount: 1,
   priceCurrency: "USD",
   expensesAmountArs: null,
+  financingAvailable: false,
+  financingDetail: null,
   isFeatured: false,
   publishedAt: new Date("2026-11-01T00:00:00Z"),
   updatedAt: new Date("2026-11-01T00:00:00Z"),
