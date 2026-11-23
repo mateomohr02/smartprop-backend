@@ -35,6 +35,8 @@ export class MetricEventModel extends Model<
   declare section: SectionType | null;
   declare listingId: string | null;
   declare postId: string | null;
+  /** D33: solo `page_view`. `null` = entrada (sitio anterior a D33); `false` = navegacion interna, recarga o atras. */
+  declare entry: boolean | null;
   declare channel: TrafficChannel | null;
   declare platform: TrafficPlatform | null;
   declare campaign: string | null;
@@ -56,6 +58,7 @@ export class MetricEventModel extends Model<
         section: { type: DataTypes.TEXT, allowNull: true },
         listingId: { type: DataTypes.UUID, allowNull: true },
         postId: { type: DataTypes.UUID, allowNull: true },
+        entry: { type: DataTypes.BOOLEAN, allowNull: true },
         channel: { type: DataTypes.TEXT, allowNull: true },
         platform: { type: DataTypes.TEXT, allowNull: true },
         campaign: { type: DataTypes.TEXT, allowNull: true },

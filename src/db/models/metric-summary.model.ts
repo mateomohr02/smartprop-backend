@@ -42,6 +42,8 @@ export class MetricSummaryModel extends Model<
   declare count: number;
   declare uniqueVisitors: number;
   declare entries: number;
+  /** D33: entradas al sitio (solo `page_view`); 0 en el resto de los tipos. */
+  declare visits: CreationOptional<number>;
   declare createdAt: CreationOptional<Date>;
   declare updatedAt: CreationOptional<Date>;
 
@@ -65,6 +67,7 @@ export class MetricSummaryModel extends Model<
         count: { type: DataTypes.INTEGER, allowNull: false },
         uniqueVisitors: { type: DataTypes.INTEGER, allowNull: false },
         entries: { type: DataTypes.INTEGER, allowNull: false },
+        visits: { type: DataTypes.INTEGER, allowNull: false, defaultValue: 0 },
         createdAt: DataTypes.DATE,
         updatedAt: DataTypes.DATE,
       },

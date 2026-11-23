@@ -42,6 +42,7 @@ import { ProvinceModel } from "./province.model.js";
 import { RefreshTokenModel } from "./refresh-token.model.js";
 import { RoomTypeModel } from "./room-type.model.js";
 import { SearchEventModel } from "./search-event.model.js";
+import { ListingImpressionDayModel } from "./listing-impression-day.model.js";
 import { SearchSummaryModel } from "./search-summary.model.js";
 import { SubscriptionModel } from "./subscription.model.js";
 import { TenantFeatureModel } from "./tenant-feature.model.js";
@@ -97,6 +98,7 @@ export {
   RoomTypeModel,
   SearchEventModel,
   SearchSummaryModel,
+  ListingImpressionDayModel,
   SubscriptionModel,
   TenantFeatureModel,
   SitePreviewSessionModel,
@@ -151,6 +153,8 @@ export function initModels(sequelize: Sequelize) {
     MetricSummaryModel,
     SearchSummaryModel,
     MetricSummaryDayModel,
+    // Apariciones de cada publicacion en resultados (D34): contador diario de tenant, con guard y RLS.
+    ListingImpressionDayModel,
     // Planes, suscripcion, features y pagos (M8-02): de tenant con guard y RLS; `Plan` es catalogo global sin RLS.
     PlanModel,
     SubscriptionModel,

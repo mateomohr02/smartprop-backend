@@ -226,6 +226,7 @@ describe("aislamiento · roles, RLS y privilegios (Postgres real, rol app)", () 
           "Lead",
           "LeadActivity",
           "Listing",
+          "ListingImpressionDay",
           "ListingStatusHistory",
           "ListingTranslation",
           "MetricEvent",

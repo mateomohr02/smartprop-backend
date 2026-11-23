@@ -38,6 +38,10 @@ export class ListingModel extends Model<
   declare priceCurrency: PriceCurrency;
   declare priceVisible: CreationOptional<boolean>;
   declare expensesAmountArs: CreationOptional<number | null>;
+  /** D32: hay financiacion. Si es `false`, `financingDetail` es siempre `null` (CHECK en la base). */
+  declare financingAvailable: CreationOptional<boolean>;
+  /** D32: texto plano (<= 500) con las condiciones de financiacion. */
+  declare financingDetail: CreationOptional<string | null>;
   declare isFeatured: CreationOptional<boolean>;
   declare agentId: CreationOptional<string | null>;
   declare publishedAt: CreationOptional<Date | null>;
@@ -70,6 +74,8 @@ export class ListingModel extends Model<
             return bigintToNumber(this.getDataValue("expensesAmountArs"));
           },
         },
+        financingAvailable: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: false },
+        financingDetail: { type: DataTypes.TEXT, allowNull: true },
         isFeatured: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: false },
         agentId: { type: DataTypes.UUID, allowNull: true },
         publishedAt: { type: DataTypes.DATE, allowNull: true },

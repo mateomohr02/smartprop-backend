@@ -491,7 +491,7 @@ async function seedTenant(
     [tenantId, `seed:${key}:revalidate`],
   );
   const inventory = await seedInventory(client, tenantId, agentId, catalog);
-  const metrics = await seedMetrics(client, tenantId, key);
+  const metrics = await seedMetrics(client, tenantId, key, inventory.listingId);
   const crm = await seedCrm(client, key, tenantId, agentId, inventory.listingId);
   const billing = await seedBilling(client, key, tenantId, plans);
   const exportId = randomUUID();
@@ -540,6 +540,7 @@ async function seedMetrics(
   client: Client,
   tenantId: string,
   key: string,
+  listingId: string,
 ): Promise<
   Pick<SeededTenant, "metricEventId" | "metricRejectionId" | "searchEventId" | "metricCampaign">
 > {
@@ -582,6 +583,12 @@ async function seedMetrics(
      VALUES ($1,(now() AT TIME ZONE 'UTC')::date - 1,'America/Argentina/Cordoba',
              now() - interval '2 days', now() - interval '1 day', 5, 4, 3)`,
     [tenantId],
+  );
+  // D34: apariciones de la publicacion en resultados (ayer, cantidad distinta por tenant para detectar fugas).
+  await client.query(
+    `INSERT INTO "ListingImpressionDay" ("tenantId","listingId","day","count")
+     VALUES ($1,$2,(now() AT TIME ZONE 'UTC')::date - 1,$3)`,
+    [tenantId, listingId, key === "a" ? 111 : 222],
   );
   return { metricEventId, metricRejectionId, searchEventId, metricCampaign };
 }

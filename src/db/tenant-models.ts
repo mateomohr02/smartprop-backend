@@ -137,6 +137,8 @@ export const MODEL_REGISTRY = {
   MetricSummary: { scope: "tenant-column", appPrivileges: ["SELECT", "INSERT", "UPDATE"] },
   SearchSummary: { scope: "tenant-column", appPrivileges: ["SELECT", "INSERT", "UPDATE"] },
   MetricSummaryDay: { scope: "tenant-column", appPrivileges: ["SELECT", "INSERT", "UPDATE"] },
+  // D34 (migracion 053): contador diario de apariciones por publicacion; sin datos del visitante; nunca se borra.
+  ListingImpressionDay: { scope: "tenant-column", appPrivileges: ["SELECT", "INSERT", "UPDATE"] },
   // Planes y suscripciones (M8-02, migraciones 026 y 027). `Subscription`, `TenantFeature` y `Payment` son de tenant; el
   // superadmin las LEE (D20: el backoffice). `system` lee `Subscription` solo por id del proveedor (politica de la 027, D24).
   // La escritura de `TenantFeature` es del superadmin (M9); `Payment` y `Subscription` no se borran.
