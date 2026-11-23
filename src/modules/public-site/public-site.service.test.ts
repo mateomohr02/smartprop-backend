@@ -73,6 +73,7 @@ interface Fakes {
   mapRows: PublicMapRow[];
   calls: string[];
   features: readonly string[];
+  amenities: Array<{ name: string; slug: string }>;
 }
 
 function build(overrides: Partial<Fakes> = {}) {
@@ -84,6 +85,7 @@ function build(overrides: Partial<Fakes> = {}) {
     mapRows: [],
     calls: [],
     features: ["i18n", "blog"],
+    amenities: [],
     ...overrides,
   };
   const sites: TenantSiteRepository = {
@@ -122,6 +124,10 @@ function build(overrides: Partial<Fakes> = {}) {
     searchCards: () => {
       fake.calls.push("cards");
       return Promise.resolve({ rows: [], total: 0 });
+    },
+    usedAmenities: (filter: { locale: string }) => {
+      fake.calls.push(`amenities:${filter.locale}`);
+      return Promise.resolve(fake.amenities);
     },
     locationCounts: () => {
       fake.calls.push("locations");
@@ -311,5 +317,45 @@ describe("servicio publico: mapa, listado y ubicaciones", () => {
     );
     expect(error?.name).toBe("PublicContractError");
     expect(error?.message).not.toContain("no-salir");
+  });
+});
+
+describe("D32 · GET /public/amenities (listAmenities)", () => {
+  it("devuelve nombre y slug ordenados por nombre en el orden del espanol (sin distinguir acentos ni mayusculas)", async () => {
+    const { service } = build({
+      amenities: [
+        { name: "Pileta", slug: "pileta" },
+        { name: "Aire acondicionado", slug: "aire-acondicionado" },
+        { name: "Ascensor", slug: "ascensor" },
+        { name: "Cochera", slug: "cochera" },
+        { name: "Cochera", slug: "cochera-cubierta" },
+        { name: "Quincho", slug: "quincho" },
+        { name: "Ñandú", slug: "nandu" },
+        { name: "Parrilla", slug: "parrilla" },
+      ],
+    });
+    const dto = await inContext(() => service.listAmenities({}));
+    expect(dto.amenities.map((a) => a.slug)).toEqual([
+      "aire-acondicionado",
+      "ascensor",
+      "cochera",
+      "cochera-cubierta",
+      "nandu",
+      "parrilla",
+      "pileta",
+      "quincho",
+    ]);
+    expect(Object.keys(dto.amenities[0]!).sort()).toEqual(["name", "slug"]);
+  });
+
+  it("sin idioma usa el principal del sitio; un idioma no habilitado da lista vacia sin consultar la base", async () => {
+    const { service, fake } = build({ amenities: [{ name: "Pileta", slug: "pileta" }] });
+    await inContext(() => service.listAmenities({}));
+    expect(fake.calls).toContain("amenities:es");
+    const off = build({ features: [], amenities: [{ name: "Pileta", slug: "pileta" }] });
+    expect(await inContext(() => off.service.listAmenities({ locale: "pt" }))).toEqual({
+      amenities: [],
+    });
+    expect(off.fake.calls.some((call) => call.startsWith("amenities"))).toBe(false);
   });
 });

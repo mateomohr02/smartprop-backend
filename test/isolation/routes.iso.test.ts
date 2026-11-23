@@ -73,6 +73,7 @@ describe("aislamiento · SEC-02 · rutas publicas reales", () => {
     "GET /api/v1/public/listings",
     "GET /api/v1/public/listings/map",
     "GET /api/v1/public/listings/:locale/:slug",
+    "GET /api/v1/public/amenities",
     "GET /api/v1/public/locations",
     "GET /api/v1/public/sitemap",
     // Formulario de contacto (M5-02): firma HMAC, honeypot, Turnstile y rate limit; crea leads.

@@ -20,6 +20,7 @@ const ISO = {
   title: (key: TenantKey): string => `Casa unica ${key.toUpperCase()} de aislamiento`,
   locality: (key: TenantKey): string => `Localidad ${key.toUpperCase()} Iso`,
   neighborhood: (key: TenantKey): string => `Barrio ${key.toUpperCase()} Iso`,
+  amenity: (key: TenantKey): string => `Comodidad ${key.toUpperCase()} Iso`,
   address: (key: TenantKey): string => `Calle Secreta ${key.toUpperCase()} 1234`,
   portugueseSlug: "iso-a-casa-pt",
 };
@@ -91,6 +92,16 @@ export async function ensurePublicFixtures(world: IsolationWorld): Promise<void>
        VALUES ($1,$2,$3,$4,$5,-32.05,-60.35) RETURNING "id" AS v`,
       [tenantId, world.seed.catalog.propertyTypeId, localityId, neighborhoodId, ISO.address(key)],
     );
+    // Comodidad propia de cada tenant (catalogo global): `GET /public/amenities` solo lista la del tenant de la firma.
+    await m.query(`INSERT INTO "Amenity" ("slug","name") VALUES ($1,$2) ON CONFLICT DO NOTHING`, [
+      `iso-comodidad-${key}`,
+      ISO.amenity(key),
+    ]);
+    await m.query(
+      `INSERT INTO "PropertyAmenity" ("tenantId","propertyId","amenityId")
+       SELECT $1, $2, "id" FROM "Amenity" WHERE "slug" = $3`,
+      [tenantId, propertyId, `iso-comodidad-${key}`],
+    );
     const listingId = await ONE<string>(
       world,
       `INSERT INTO "Listing" ("tenantId","propertyId","operation","status","priceAmount","priceCurrency")
@@ -121,6 +132,7 @@ const forbidden = (world: IsolationWorld): string[] => [
   ISO.title("b"),
   ISO.locality("b"),
   ISO.neighborhood("b"),
+  ISO.amenity("b"),
   ISO.address("b"),
   ISO.address("a"),
   ...tenantMarkers(world, "b"),
@@ -237,6 +249,7 @@ export const PUBLIC_CASES: Record<string, RouteCase> = {
   ]),
   "GET /api/v1/public/listings/map": publicCase((world) => [ISO.slug("a"), world.seed.a.listingId]),
   "GET /api/v1/public/listings/:locale/:slug": detailCase,
+  "GET /api/v1/public/amenities": publicCase(() => [ISO.amenity("a")]),
   "GET /api/v1/public/locations": publicCase(() => [ISO.locality("a"), ISO.neighborhood("a")]),
   "GET /api/v1/public/sitemap": publicCase(() => [ISO.slug("a"), ISO.portugueseSlug]),
 };

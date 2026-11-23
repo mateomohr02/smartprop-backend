@@ -401,6 +401,25 @@ export function createPublicListingRepository(sequelize: Sequelize) {
       );
     },
 
+    /**
+     * Comodidades del catalogo global que usan las publicaciones publicas del tenant (`/public/amenities`): mismas reglas de
+     * visibilidad que el listado (`published`, traduccion publica del idioma, tenant del contexto). Sin repetidos.
+     */
+    async usedAmenities(
+      filter: PublicListingFilter,
+    ): Promise<Array<{ name: string; slug: string }>> {
+      const { where, bind } = buildPublicListingFilter(requireTenantId(), filter);
+      return query<{ name: string; slug: string }>(
+        `SELECT DISTINCT a."name", a."slug"
+         ${FROM}
+         JOIN "PropertyAmenity" pa ON pa."propertyId" = p."id" AND pa."tenantId" = l."tenantId"
+         JOIN "Amenity" a ON a."id" = pa."amenityId"
+         WHERE ${where}
+         ORDER BY a."name", a."slug"`,
+        bind,
+      );
+    },
+
     /** Publicaciones por localidad y barrio para `/public/locations` (solo traducciones publicas del idioma). */
     async locationCounts(filter: PublicListingFilter): Promise<LocationCountRow[]> {
       const { where, bind } = buildPublicListingFilter(requireTenantId(), filter);

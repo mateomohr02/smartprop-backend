@@ -1,9 +1,11 @@
 import {
   PUBLIC_RESOURCE_TAGS,
+  PublicAmenitiesQuerySchema,
   PublicListingParamsSchema,
   PublicListingsQuerySchema,
   PublicLocationsQuerySchema,
   PublicMapQuerySchema,
+  type PublicAmenitiesQuery,
   type PublicListingsQuery,
   type PublicLocationsQuery,
   type PublicMapQuery,
@@ -150,6 +152,17 @@ export function registerPublicSiteRoutes(
         }
         setCacheTags(res, errorTags);
         throw result.kind === "gone" ? listingGone() : notFound();
+      }),
+    })
+    .defineRoute({
+      ...common,
+      path: "/api/v1/public/amenities",
+      middlewares: [validateQuery(PublicAmenitiesQuerySchema)],
+      handler: catchAsync(async (_req, res) => {
+        const amenities = await service.listAmenities(query<PublicAmenitiesQuery>(res));
+        // Cambian cuando cambian las publicaciones o los inmuebles del tenant: el mismo tag que el listado (L08).
+        setCacheTags(res, PUBLIC_RESOURCE_TAGS.listings(requireTenantId()));
+        sendResponse(res, 200, amenities);
       }),
     })
     .defineRoute({

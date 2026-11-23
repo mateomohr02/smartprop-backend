@@ -12,9 +12,10 @@ describe("rutas publicas del sitio: registro (L01)", () => {
   });
   const routes = listRoutes(registry);
 
-  it("registra las seis rutas de lectura, todas de superficie public y solo GET", () => {
+  it("registra las siete rutas de lectura, todas de superficie public y solo GET", () => {
     expect(routes.map((route) => `${route.method.toUpperCase()} ${route.path}`).sort()).toEqual(
       [
+        "GET /api/v1/public/amenities",
         "GET /api/v1/public/listings",
         "GET /api/v1/public/listings/:locale/:slug",
         "GET /api/v1/public/listings/map",
