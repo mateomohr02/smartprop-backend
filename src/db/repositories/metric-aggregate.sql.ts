@@ -49,7 +49,9 @@ export interface AggregateParams {
  * Agregado de eventos por ventana y todas las dimensiones: LA regla del resumen. `windows` es una fuente SQL con las
  * columnas `"day"`, `"windowStart"`, `"windowEnd"` y el alias `w` (una ventana para el cron; `unnest` de varias para el panel en vivo).
  *
- * `entries`: visitas que empezaron en esa pagina = `page_view` con atribucion (solo el evento de entrada la lleva).
+ * `entries`: visitas que empezaron en esa pagina = `page_view` de ENTRADA con atribucion. Desde D34 cualquier evento de la
+ * carga de documento puede llevar la atribucion de la entrada (el sitio reenvia las `signals` desde memoria), asi que
+ * `channel` ya no distingue la entrada: se exige tambien `entry` verdadero o ausente.
  * La atribucion ya la clasifico la ingesta: aca se agrupa tal cual, sin reclasificar.
  * `visits` (D33): entradas al sitio = `page_view` con `entry` verdadero o AUSENTE (`NULL`: eventos anteriores a D33, que
  * no se pueden distinguir y cuentan como entradas). Es el numero de "Visitas" del panel; `count` son las "Paginas vistas".
@@ -60,7 +62,7 @@ export function eventAggregateSelect(windows: string, p: AggregateParams): strin
                  e."device", e."locale", e."country", e."region",
                  count(*)::int AS "count",
                  count(DISTINCT e."visitorDayHash")::int AS "uniqueVisitors",
-                 (count(*) FILTER (WHERE e."eventType" = 'page_view' AND e."channel" IS NOT NULL))::int AS "entries",
+                 (count(*) FILTER (WHERE e."eventType" = 'page_view' AND e."entry" IS NOT FALSE AND e."channel" IS NOT NULL))::int AS "entries",
                  (count(*) FILTER (WHERE e."eventType" = 'page_view' AND e."entry" IS NOT FALSE))::int AS "visits"
           FROM ${windows}
           JOIN "MetricEvent" e ON e."tenantId" = ${p.tenant}::uuid

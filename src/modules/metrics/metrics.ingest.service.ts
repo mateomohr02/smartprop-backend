@@ -333,7 +333,9 @@ export function createMetricsIngestService(deps: MetricsIngestDeps) {
         impressions.push(event.listingIds ?? []);
         continue;
       }
-      // Canal, plataforma y campania: solo el evento de entrada (el que trae `signals`).
+      // Canal, plataforma y campania: de cualquier evento que traiga `signals` (D34: el sitio reenvia las de la ENTRADA de
+      // la carga en los eventos posteriores, desde memoria). Misma clasificacion y mismo filtro de spam de referrer.
+      // Sin `signals` el evento queda sin atribucion.
       const traffic =
         event.signals === undefined
           ? undefined

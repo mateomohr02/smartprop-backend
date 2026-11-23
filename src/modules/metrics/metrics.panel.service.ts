@@ -107,6 +107,14 @@ export function periodsOf(from: DayKey, to: DayKey, granularity: MetricsGranular
   return periods;
 }
 
+/** Tope del desglose por campania: las de mas vistas, y la fila "sin campania" (`null`) nunca queda afuera. */
+export function capCampaigns<T extends { campaign: string | null }>(rows: readonly T[]): T[] {
+  const top = rows.slice(0, MAX_LISTING_CAMPAIGN_ROWS);
+  const none = rows.find((row) => row.campaign === null);
+  if (none && !top.includes(none)) top[MAX_LISTING_CAMPAIGN_ROWS - 1] = none;
+  return top;
+}
+
 export function createMetricsPanelService(deps: MetricsPanelDeps) {
   const { repository, clock, gate, summary, openWindows } = deps;
 
@@ -263,11 +271,8 @@ export function createMetricsPanelService(deps: MetricsPanelDeps) {
         uniqueVisitors: counts.uniqueVisitors,
         leads: counts.leads,
         byChannel: counts.byChannel,
-        // "Sin campania" (`null`) siempre entra; el resto, las de mas vistas hasta el tope del contrato.
-        byCampaign: [
-          ...counts.byCampaign.filter((row) => row.campaign === null),
-          ...counts.byCampaign.filter((row) => row.campaign !== null),
-        ].slice(0, MAX_LISTING_CAMPAIGN_ROWS),
+        // Las de mas vistas hasta el tope del contrato; "sin campania" (`null`) siempre entra.
+        byCampaign: capCampaigns(counts.byCampaign),
       };
     },
 

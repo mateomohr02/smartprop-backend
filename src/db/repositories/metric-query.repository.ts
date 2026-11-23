@@ -554,7 +554,8 @@ export function createMetricQueryRepository(sequelize: Sequelize): MetricQueryRe
       const visibleExpr = maskDaily
         ? `(max(x."uniqueVisitors") >= ${String(MIN_UNIQUE_VISITORS_PER_CELL)})`
         : "TRUE";
-      const entryOnly = eventType === "page_view" ? `FILTER (WHERE x."channel" IS NOT NULL)` : "";
+      // Filas de ENTRADA = con `entries > 0` (el canal ya no basta: los eventos internos de la visita tambien lo llevan).
+      const entryOnly = eventType === "page_view" ? `FILTER (WHERE x."entries" > 0)` : "";
       const rows = await select<Record<string, string | number | boolean | null>>(
         `${head}SELECT * FROM (
            SELECT ${outer},

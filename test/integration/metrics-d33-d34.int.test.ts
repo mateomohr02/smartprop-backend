@@ -465,6 +465,65 @@ describe("D33 y D34 · visitas, paginas vistas y metricas por publicacion", () =
       expect([404, 422]).toContain(res.status);
     });
 
+    it("D34 · la ingesta real atribuye property_view con signals a la campania de la entrada; sin signals queda sin atribuir (vivo == resumen)", async () => {
+      const signals = { utm: { source: "instagram", medium: "social", campaign: "Verano" } };
+      const view = (extra: Record<string, unknown> = {}) => ({
+        type: "property_view",
+        pageType: "listing",
+        locale: "es",
+        listingId: listingA,
+        ...extra,
+      });
+      expect((await w.ingest("a", [view({ signals })], "203.0.113.51")).status).toBe(204);
+      expect((await w.ingest("a", [view({ signals })], "203.0.113.52")).status).toBe(204);
+      expect((await w.ingest("a", [view()], "203.0.113.53")).status).toBe(204);
+      // Un page_view interno de la misma visita lleva las signals de la entrada, pero NO es una entrada: no suma a `entries`.
+      expect(
+        (
+          await w.ingest(
+            "a",
+            [{ type: "page_view", pageType: "listing", locale: "es", entry: false, signals }],
+            "203.0.113.54",
+          )
+        ).status,
+      ).toBe(204);
+      const expected = [
+        { channel: "organic_social", detailViews: 2, leads: 0 },
+        { channel: null, detailViews: 1, leads: 0 },
+      ];
+      const live = await listingMetrics(listingA, "preset=last_7_days");
+      expect(live.byChannel).toEqual(expected);
+      expect(live.byCampaign).toEqual([
+        { campaign: "verano", detailViews: 2, leads: 0 },
+        { campaign: null, detailViews: 1, leads: 0 },
+      ]);
+      const traffic = await w.get(
+        "ownerA",
+        "/api/v1/metrics/traffic?preset=last_7_days&groupBy=channel",
+      );
+      w.features.add("metrics.segmented");
+      const trafficOk = await w.get(
+        "ownerA",
+        "/api/v1/metrics/traffic?preset=last_7_days&groupBy=channel",
+      );
+      expect(traffic.status === 200 || trafficOk.status === 200).toBe(true);
+      expect(
+        (
+          trafficOk.body.data.rows as Array<{
+            dimensions: { channel: string | null };
+            entries: number;
+          }>
+        ).find((row) => row.dimensions.channel === "organic_social"),
+      ).toMatchObject({ entries: 0 });
+
+      // Resumen nocturno: el mismo numero.
+      w.h.clock.set("2026-11-16T07:00:00Z");
+      await w.summarize("2026-11-16T07:00:00Z");
+      const summarized = await listingMetrics(listingA, "from=2026-11-14&to=2026-11-14");
+      expect(summarized.byChannel).toEqual(expected);
+      expect(summarized.byCampaign).toEqual(live.byCampaign);
+    });
+
     it("tope de dias abiertos en vivo: mas viejos que MAX_LIVE_OPEN_DAYS no se calculan y se avisa con hasPendingDays", async () => {
       // Una vista por dia del 16/10 al 14/11 (30 dias) sin ningun resumen.
       for (let day = 0; day < 30; day++) {
