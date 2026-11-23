@@ -23,9 +23,12 @@ import { SubscriptionModel } from "../../db/models/subscription.model.js";
 import { TenantModel } from "../../db/models/tenant.model.js";
 import { createPlanRepository } from "../../db/repositories/plan.repository.js";
 import type { Clock } from "../../shared/clock/index.js";
-import { notFound } from "../../shared/http/errors.js";
+import { notFound, validationError } from "../../shared/http/errors.js";
 import { requireContext, requireTenantId } from "../../shared/tenancy/index.js";
 import { toPlanDtoFromRow } from "./billing.plans.js";
+
+/** Tope de pagina del historial de pagos: acota el OFFSET (mismo valor que leads, publicaciones y notas). */
+export const MAX_PAYMENT_LIST_PAGE = 1000;
 
 /** Fila de pago -> DTO del historial de P8: sin ids internos del proveedor mas alla de la referencia de la operacion. */
 export function toPaymentDto(
@@ -128,6 +131,11 @@ export function createBillingPanelService(deps: BillingPanelServiceDeps) {
 
     /** Historial de pagos del tenant, paginado (mas nuevo primero por defecto). */
     async payments(query: PaymentListQuery): Promise<PaymentListDto> {
+      if (query.page > MAX_PAYMENT_LIST_PAGE) {
+        throw validationError([
+          { field: "page", message: `La página no puede superar ${String(MAX_PAYMENT_LIST_PAGE)}` },
+        ]);
+      }
       const { transaction } = requireContext();
       const tenant = await TenantModel.findOne({
         where: { id: requireTenantId() },

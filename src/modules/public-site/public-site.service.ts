@@ -268,7 +268,8 @@ export function createPublicSiteService(deps: PublicSiteServiceDeps) {
         sort: query.sort,
         limit: query.pageSize,
         offset: (query.page - 1) * query.pageSize,
-        popularity: query.sort === "popular" ? await popularityWindow() : undefined,
+        // Con `ids` (notas del blog) el repositorio ignora la popularidad: no se calcula la ventana.
+        popularity: query.sort === "popular" && !filter.ids ? await popularityWindow() : undefined,
       });
       const ctx = mapperContext(site, filter.locale, refs);
       return checked("listado", () => ({

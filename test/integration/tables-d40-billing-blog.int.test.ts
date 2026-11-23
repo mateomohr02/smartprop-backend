@@ -101,6 +101,9 @@ describe("D40 · historial de pagos (GET /billing/payments)", () => {
       "f.status=in:refunded,hacked",
       "f.reference=in:abc",
       "f.createdAt=between:ayer,hoy",
+      // Revision de seguridad D38-D41: una pagina enorme no puede llegar al OFFSET (antes era un 500).
+      "page=1001",
+      "page=100000000000000000000",
     ]) {
       const res = await w.get("ownerA", `/api/v1/billing/payments?${query}`);
       expect(res.status, query).toBe(422);

@@ -609,7 +609,8 @@ describe("worker · emails de leads (L03)", () => {
 
     it("sin datos personales en el outbox, los logs, ErrorLog ni AuditLog", async () => {
       const name = "Zulema Privadísima";
-      const message = "Mi mensaje reservado numero 4242";
+      // Marcador con letras fuera del hexadecimal: un UUID aleatorio no puede contenerlo (antes "4242" chocaba con ids).
+      const message = "Mi mensaje reservado numero QZ4242";
       await submit("a", {
         name,
         email: "zulema.privada@example.com",
@@ -636,7 +637,7 @@ describe("worker · emails de leads (L03)", () => {
         "zulema.privada",
         "+5493434999888",
         "mensaje reservado",
-        "4242",
+        "QZ4242",
       ]) {
         expect(dump, `aparecio "${secret}"`).not.toContain(secret);
       }
