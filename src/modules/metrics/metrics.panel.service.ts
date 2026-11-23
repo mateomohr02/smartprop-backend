@@ -5,7 +5,9 @@ import {
   METRIC_REJECTION_REASONS,
   UNMET_DEMAND_BASE_LIMIT,
   addDays,
+  buildSourceSeries,
   isGeoCrossed,
+  metricSourceOf,
   metricsAccess,
   maskSmallCells,
   type DayKey,
@@ -22,6 +24,7 @@ import {
   type MetricsRangeDto,
   type MetricsRangeQuery,
   type MetricsSeriesPoint,
+  type MetricsSourceSeries,
   type MetricsTrafficDto,
   type MetricsTrafficQuery,
   type UnmetDemandDto,
@@ -31,6 +34,7 @@ import { ListingModel } from "../../db/models/listing.model.js";
 import {
   MAX_TRAFFIC_CAMPAIGNS,
   type MetricQueryRepository,
+  type SourceDayRow,
   type TrafficGroupRow,
 } from "../../db/repositories/metric-query.repository.js";
 import type { Clock } from "../../shared/clock/index.js";
@@ -105,6 +109,27 @@ export function periodsOf(from: DayKey, to: DayKey, granularity: MetricsGranular
     periods.push(period);
   }
   return periods;
+}
+
+/**
+ * D39: barras apiladas por origen. Agrupa las filas diarias `(dia, canal, plataforma, conteo)` en los periodos de la
+ * serie (`periodsOf`: dia, semana desde lunes o mes del calendario del tenant) y clasifica cada una con `metricSourceOf`;
+ * `buildSourceSeries` de shared aplica el tope de series ("Otras") y deja el mismo conjunto en todas las barras.
+ */
+export function sourceSeriesOf(
+  rows: readonly SourceDayRow[],
+  from: DayKey,
+  to: DayKey,
+  granularity: MetricsGranularity,
+): MetricsSourceSeries {
+  return buildSourceSeries(
+    periodsOf(from, to, granularity),
+    rows.map((row) => ({
+      period: periodStart(row.day, granularity),
+      source: metricSourceOf(row.channel, row.platform),
+      count: row.count,
+    })),
+  );
 }
 
 /** Tope del desglose por campania: las de mas vistas, y la fila "sin campania" (`null`) nunca queda afuera. */
@@ -188,6 +213,15 @@ export function createMetricsPanelService(deps: MetricsPanelDeps) {
         tenantId,
         top.map((item) => item.listingId),
       );
+      // D39 (expand): barras apiladas por origen, solo con `metrics.segmented`. Sin el plan el campo se OMITE (no es cero).
+      const seriesBySource = access.segmented
+        ? sourceSeriesOf(
+            await repository.visitsBySource(tenantId, query.from, query.to, open),
+            query.from,
+            query.to,
+            query.granularity,
+          )
+        : undefined;
 
       const series = new Map<DayKey, MetricsSeriesPoint>(
         periodsOf(query.from, query.to, query.granularity).map((period) => [
@@ -221,6 +255,7 @@ export function createMetricsPanelService(deps: MetricsPanelDeps) {
           leads: sum("leads"),
         },
         series: points,
+        ...(seriesBySource ? { seriesBySource } : {}),
         contactIntent: {
           whatsappClicks: count("whatsapp_click"),
           phoneClicks: count("phone_click"),
@@ -247,7 +282,11 @@ export function createMetricsPanelService(deps: MetricsPanelDeps) {
      * consultas y desglose por canal y campania. En tiempo real como el resto; mismo acceso (todos los roles, D10).
      * 404 si la publicacion no es del tenant. RT-12 no aplica: el desglose no cruza geografia.
      */
-    async listingMetrics(listingId: string, query: MetricsRange): Promise<MetricsListingDto> {
+    async listingMetrics(
+      session: SessionLocals,
+      listingId: string,
+      query: MetricsRangeQuery,
+    ): Promise<MetricsListingDto> {
       const tenantId = requireTenantId();
       const listing = await ListingModel.findOne({ where: { id: listingId, tenantId } });
       if (!listing) throw notFound();
@@ -263,8 +302,23 @@ export function createMetricsPanelService(deps: MetricsPanelDeps) {
         window.end,
         live.windows,
       );
+      // D39 (expand): vistas del detalle por origen, solo con `metrics.segmented` (si no, se omite).
+      const detailViewsSeriesBySource = (await accessFor(session)).segmented
+        ? sourceSeriesOf(
+            await repository.detailViewsBySource(
+              tenantId,
+              listingId,
+              query.from,
+              query.to,
+              live.windows,
+            ),
+            query.from,
+            query.to,
+            query.granularity,
+          )
+        : undefined;
       return {
-        range: rangeDto(query, timezone, "day", live.truncated),
+        range: rangeDto(query, timezone, query.granularity, live.truncated),
         listingId,
         searchImpressions: counts.searchImpressions,
         detailViews: counts.detailViews,
@@ -273,6 +327,7 @@ export function createMetricsPanelService(deps: MetricsPanelDeps) {
         byChannel: counts.byChannel,
         // Las de mas vistas hasta el tope del contrato; "sin campania" (`null`) siempre entra.
         byCampaign: capCampaigns(counts.byCampaign),
+        ...(detailViewsSeriesBySource ? { detailViewsSeriesBySource } : {}),
       };
     },
 
@@ -446,6 +501,8 @@ export function createMetricsPanelService(deps: MetricsPanelDeps) {
         (page - 1) * pageSize,
         open.length === 0 ? [] : await summary.liveSearchSummary(tenantId, open),
         open.map((window) => window.day),
+        // D40: orden y filtros por columna solo con `search.unmet.full`; sin el plan completo rige el top por defecto.
+        limited ? undefined : { sorts: query.sorts, filters: query.filters },
       );
       return {
         range: rangeDto(query, timezone, "day", live.truncated),

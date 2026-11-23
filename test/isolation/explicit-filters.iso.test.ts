@@ -50,7 +50,15 @@ describe("aislamiento · filtro explícito por tenant con RLS neutralizado (capa
       "el escenario tiene publicaciones de A y de B",
     ).toEqual(expect.arrayContaining([a.listingId, b.listingId]));
     const result = await asA(() =>
-      listingRepository.search({ sort: "updatedAt", order: "desc", limit: 100, offset: 0 }),
+      listingRepository.search({
+        sorts: [{ field: "updatedAt", dir: "desc" }],
+        filters: {},
+        timeZone: "UTC",
+        now: new Date("2026-11-23T12:00:00Z"),
+        visits: { from: "2026-10-25", to: "2026-11-23", open: [] },
+        limit: 100,
+        offset: 0,
+      }),
     );
     expect(result.rows.map((row) => row.id)).toContain(a.listingId);
     expect(result.rows.map((row) => row.id)).not.toContain(b.listingId);

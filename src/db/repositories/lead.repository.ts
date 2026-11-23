@@ -1,13 +1,17 @@
-import type {
-  LeadLostReason,
-  LeadSource,
-  LeadStatus,
-  TrafficChannel,
-  TrafficPlatform,
-  VisitStatus,
+import {
+  LEAD_TABLE_COLUMNS,
+  type LeadLostReason,
+  type LeadSource,
+  type LeadStatus,
+  type TableFilters,
+  type TableSort,
+  type TrafficChannel,
+  type TrafficPlatform,
+  type VisitStatus,
 } from "@smartprop/shared";
 import { QueryTypes, type Sequelize } from "sequelize";
 import { requireContext, requireTenantId } from "../../shared/tenancy/index.js";
+import { createBinder, createTableSql, type SqlDictionary } from "../table-query.sql.js";
 
 /**
  * Acceso SQL del CRM: los listados del panel (bandeja de leads y proximas visitas) con sus uniones. SQL crudo
@@ -15,11 +19,6 @@ import { requireContext, requireTenantId } from "../../shared/tenancy/index.js";
  * `tenantId = $1` explicito, con el del contexto (nunca el del request). Nada del usuario se interpola: el
  * texto y los filtros viajan como parametros; lo unico que se compone son fragmentos fijos.
  */
-
-export const LEAD_SORT_COLUMNS = {
-  createdAt: 'l."createdAt"',
-  updatedAt: 'l."updatedAt"',
-} as const;
 
 export interface LeadSearchPlan {
   /** Texto libre: nombre (sin acentos), email o telefono del contacto. */
@@ -37,8 +36,10 @@ export interface LeadSearchPlan {
   from?: string | undefined;
   to?: string | undefined;
   timeZone: string;
-  sort: keyof typeof LEAD_SORT_COLUMNS;
-  order: "asc" | "desc";
+  /** D40: orden (1 a 3 campos de `LEAD_TABLE_COLUMNS`). */
+  sorts: readonly TableSort[];
+  /** D40: filtros por columna ya validados; se combinan con AND con los parametros anteriores. */
+  filters: TableFilters<typeof LEAD_TABLE_COLUMNS>;
   limit: number;
   offset: number;
 }
@@ -188,6 +189,63 @@ const listingTitle = (listingColumn: string, tenantColumn: string): string => `
     WHERE t."listingId" = ${listingColumn} AND t."tenantId" = ${tenantColumn}
     ORDER BY (t."locale" = 'es') DESC, t."locale" LIMIT 1)`;
 
+/**
+ * D40: diccionario campo -> SQL de la bandeja de leads (P4). Solo columnas del lead (nunca el nombre, el email ni el
+ * telefono del contacto: se buscan con `q`). `assignedUser` y `listing` filtran por UUID dentro del tenant: un id de
+ * otro tenant no existe para esta consulta (RLS + `tenantId = $1`), no devuelve filas ni revela nada.
+ */
+export const LEAD_SQL_COLUMNS: SqlDictionary = {
+  status: { expr: `l."status"` },
+  source: { expr: `l."source"` },
+  channel: { expr: `l."channel"` },
+  platform: { expr: `l."platform"` },
+  campaign: { expr: `l."campaign"`, sortExpr: `catalog_norm(l."campaign")` },
+  lostReason: { expr: `l."lostReason"` },
+  assignedUser: { expr: `l."assignedUserId"` },
+  listing: { expr: `l."listingId"` },
+  createdAt: { expr: `l."createdAt"` },
+  updatedAt: { expr: `l."updatedAt"` },
+  firstResponseAt: { expr: `l."firstResponseAt"` },
+};
+
+export interface LeadSearchSql {
+  countSql: string;
+  countBind: unknown[];
+  rowsSql: string;
+  rowsBind: unknown[];
+}
+
+/** Arma las dos consultas de la bandeja (pura, probable sin base): filtros anteriores + filtros por columna + orden. */
+export function buildLeadSearch(tenantId: string, plan: LeadSearchPlan): LeadSearchSql {
+  const base = buildLeadFilter(tenantId, plan);
+  const { bind, param } = createBinder(base.bind);
+  const table = createTableSql({
+    columns: LEAD_TABLE_COLUMNS,
+    dictionary: LEAD_SQL_COLUMNS,
+    param,
+    bind,
+    timeZone: plan.timeZone,
+  });
+  const conditions = table.filters(plan.filters);
+  const countBind = bind.slice();
+  const orderBy = table.order(plan.sorts, `l."id"`);
+  const where = [base.where, ...conditions].join(" AND ");
+  return {
+    countSql: `SELECT count(*)::text AS total ${LEAD_FROM} WHERE ${where}`,
+    countBind,
+    rowsSql: `SELECT l."id", l."contactId", c."name" AS "contactName", l."listingId",
+                ${listingTitle('l."listingId"', 'l."tenantId"')} AS "listingTitle",
+                l."source", l."channel", l."platform", l."campaign", l."assignedUserId",
+                u."name" AS "assignedUserName", l."status", l."lostReason", l."seenAt",
+                l."firstResponseAt", l."createdAt", l."updatedAt"
+         ${LEAD_FROM}
+         WHERE ${where}
+         ORDER BY ${orderBy}
+         LIMIT ${String(Math.trunc(plan.limit))} OFFSET ${String(Math.trunc(plan.offset))}`,
+    rowsBind: bind,
+  };
+}
+
 export function createLeadRepository(sequelize: Sequelize) {
   const query = <T extends object>(sql: string, bind: unknown[]): Promise<T[]> =>
     sequelize.query<T>(sql, {
@@ -199,25 +257,9 @@ export function createLeadRepository(sequelize: Sequelize) {
   return {
     /** Una pagina de la bandeja de leads y el total con los mismos filtros. */
     async searchLeads(plan: LeadSearchPlan): Promise<{ rows: LeadSearchRow[]; total: number }> {
-      const { where, bind } = buildLeadFilter(requireTenantId(), plan);
-      const column = LEAD_SORT_COLUMNS[plan.sort];
-      const direction = plan.order === "asc" ? "ASC" : "DESC";
-      const total = await query<{ total: string }>(
-        `SELECT count(*)::text AS total ${LEAD_FROM} WHERE ${where}`,
-        bind,
-      );
-      const rows = await query<LeadSearchRow>(
-        `SELECT l."id", l."contactId", c."name" AS "contactName", l."listingId",
-                ${listingTitle('l."listingId"', 'l."tenantId"')} AS "listingTitle",
-                l."source", l."channel", l."platform", l."campaign", l."assignedUserId",
-                u."name" AS "assignedUserName", l."status", l."lostReason", l."seenAt",
-                l."firstResponseAt", l."createdAt", l."updatedAt"
-         ${LEAD_FROM}
-         WHERE ${where}
-         ORDER BY ${column} ${direction}, l."id"
-         LIMIT ${String(plan.limit)} OFFSET ${String(plan.offset)}`,
-        bind,
-      );
+      const built = buildLeadSearch(requireTenantId(), plan);
+      const total = await query<{ total: string }>(built.countSql, built.countBind);
+      const rows = await query<LeadSearchRow>(built.rowsSql, built.rowsBind);
       return { rows, total: Number(total[0]?.total ?? 0) };
     },
 

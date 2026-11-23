@@ -1,5 +1,6 @@
+import { POST_TABLE_COLUMNS } from "@smartprop/shared";
 import { describe, expect, it } from "vitest";
-import { POST_SORT_COLUMNS, buildPostFilter } from "./post.repository.js";
+import { POST_SQL_COLUMNS, buildPostFilter, buildPostSearch } from "./post.repository.js";
 
 const TENANT = "3f2b8c1e-5d4a-4b6e-9a7c-1d2e3f4a5b6c";
 
@@ -25,14 +26,25 @@ describe("buildPostFilter (WHERE del listado del panel, sin base)", () => {
     // La busqueda y el idioma miran solo traducciones de LA MISMA nota y tenant.
     expect(where).toContain(`t."postId" = p."id" AND t."tenantId" = p."tenantId"`);
   });
+});
 
-  it("solo hay columnas de orden conocidas (no se compone SQL con el campo pedido)", () => {
-    expect(Object.keys(POST_SORT_COLUMNS).sort()).toEqual([
-      "createdAt",
-      "publishedAt",
-      "updatedAt",
-    ]);
-    for (const column of Object.values(POST_SORT_COLUMNS))
-      expect(column).toMatch(/^p\."[A-Za-z]+"$/);
+describe("D40 · diccionario SQL de la tabla del blog", () => {
+  it("cubre exactamente las columnas de la lista blanca de shared", () => {
+    expect(Object.keys(POST_SQL_COLUMNS).sort()).toEqual(Object.keys(POST_TABLE_COLUMNS).sort());
+  });
+
+  it("un filtro de idioma es un EXISTS sobre las traducciones del MISMO tenant", () => {
+    const sql = buildPostSearch(TENANT, {
+      sorts: [{ field: "updatedAt", dir: "desc" }],
+      filters: { locale: { op: "in", values: ["es", "pt"] } },
+      timeZone: "UTC",
+      limit: 10,
+      offset: 0,
+    });
+    expect(sql.countSql).toContain(`tl."locale" = ANY($2::text[])`);
+    expect(sql.countSql).toContain(`tl."tenantId" = p."tenantId"`);
+    expect(sql.countBind).toEqual([TENANT, ["es", "pt"]]);
+    // La pagina y el conteo comparten los mismos parametros (ninguno sin usar).
+    expect(sql.rowsBind).toEqual(sql.countBind);
   });
 });

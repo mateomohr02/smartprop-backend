@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { buildPublicListingFilter, publicListingOrder } from "./public-listing.repository.js";
+import {
+  buildPublicListingFilter,
+  popularityJoin,
+  publicListingOrder,
+} from "./public-listing.repository.js";
 
 const TENANT = "3f2b8c1e-5d4a-4b6e-9a7c-1d2e3f4a5b6c";
 const base = { locale: "es", defaultLocale: "es" } as const;
@@ -109,7 +113,49 @@ describe("orden del listado (publicListingOrder)", () => {
     expect(publicListingOrder("recent", undefined)).toContain(`"publishedAt" DESC`);
     expect(publicListingOrder("price_asc", undefined)).not.toContain("priceAmount");
     expect(publicListingOrder("price_desc", undefined)).not.toContain("priceAmount");
-    expect(publicListingOrder("price_asc", "USD")).toMatch(/^l\."priceAmount" ASC/);
-    expect(publicListingOrder("price_desc", "ARS")).toMatch(/^l\."priceAmount" DESC/);
+    expect(publicListingOrder("price_asc", "USD")).toMatch(
+      /^l\."isFeatured" DESC, l\."priceAmount" ASC/,
+    );
+    expect(publicListingOrder("price_desc", "ARS")).toMatch(
+      /^l\."isFeatured" DESC, l\."priceAmount" DESC/,
+    );
+  });
+
+  it("D41 · las destacadas van primero en TODOS los ordenes, y el orden elegido rige dentro de cada grupo", () => {
+    for (const sort of ["recent", "price_asc", "price_desc", "popular"] as const) {
+      expect(publicListingOrder(sort, "USD"), sort).toMatch(/^l\."isFeatured" DESC, /);
+      expect(publicListingOrder(sort, undefined), sort).toMatch(/^l\."isFeatured" DESC, /);
+    }
+    // Los dos ordenes por precio siguen exigiendo moneda: sin ella no tocan `priceAmount` (RN-06).
+    expect(publicListingOrder("price_asc", undefined)).not.toContain("priceAmount");
+  });
+
+  it("D41 · popular ordena por vistas de 30 dias con desempate por mas reciente, sin exigir moneda", () => {
+    const order = publicListingOrder("popular", undefined);
+    expect(order).toBe(
+      `l."isFeatured" DESC, COALESCE(vw."n", 0) DESC, l."publishedAt" DESC NULLS LAST, l."id"`,
+    );
+    expect(order).not.toContain("priceAmount");
+  });
+});
+
+describe("D41 · union de popularidad (popularityJoin)", () => {
+  it("usa el SQL compartido del resumen (dias cerrados + abiertos en vivo) con parametros propios", () => {
+    const bind: unknown[] = [TENANT, "es", "es"];
+    const open = [
+      {
+        day: "2026-11-23",
+        windowStart: new Date("2026-11-23T03:00:00Z"),
+        windowEnd: new Date("2026-11-24T03:00:00Z"),
+      },
+    ];
+    const sql = popularityJoin({ from: "2026-10-25", to: "2026-11-23", open }, bind);
+    expect(sql).toContain(`FROM "MetricSummary"`);
+    expect(sql).toContain(`FROM unnest(`);
+    expect(sql).toContain(`"eventType" = 'property_view'`);
+    // El rango no pisa los parametros del filtro ($2 y $3 son el idioma): usa los suyos.
+    expect(sql).toContain(`BETWEEN $4::date::date AND $5::date::date`);
+    expect(bind.slice(0, 5)).toEqual([TENANT, "es", "es", "2026-10-25", "2026-11-23"]);
+    expect(sql).not.toContain("2026-10-25");
   });
 });

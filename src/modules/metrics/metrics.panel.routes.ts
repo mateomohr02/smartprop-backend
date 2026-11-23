@@ -177,7 +177,11 @@ export function registerMetricsPanelRoutes(
         sendResponse(
           res,
           200,
-          await service.listingMetrics(String(req.params.id), query<MetricsRange>(res)),
+          await service.listingMetrics(
+            requireSession(res),
+            String(req.params.id),
+            query<MetricsRangeQuery>(res),
+          ),
         );
       }),
     })

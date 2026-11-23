@@ -6,10 +6,12 @@ import {
   PublicSiteDtoSchema,
   SitemapDtoSchema,
   TenantSiteSchema,
+  addDays,
   effectiveLocales,
   hasFeature,
   publicTranslations,
   resolvePublicListingAccess,
+  toDayKey,
   toPublicSiteDto,
   type Locale,
   type PublicListingCardDto,
@@ -35,6 +37,8 @@ import type {
   PublicListingFilter,
   PublicListingRepository,
 } from "../../db/repositories/public-listing.repository.js";
+import type { Clock } from "../../shared/clock/index.js";
+import type { OpenWindowsResolver } from "../metrics/metrics.open-windows.js";
 import type { PublicPostRepository } from "../../db/repositories/public-post.repository.js";
 import type { TenantSiteRepository } from "../../db/repositories/tenant-site.repository.js";
 import { notFound } from "../../shared/http/errors.js";
@@ -52,7 +56,15 @@ export interface PublicSiteServiceDeps {
   locationKey: Buffer | string;
   /** Notas del blog para el sitemap (M7-02). Sin esto el sitemap no lleva `posts`. */
   posts?: PublicPostRepository;
+  /**
+   * D41: lo que necesita el orden `popular` (vistas del detalle de 30 dias: dias cerrados del resumen mas dias abiertos
+   * en vivo). Sin esto `popular` cae a "recientes" (solo pruebas unitarias: las rutas siempre lo pasan).
+   */
+  popularity?: { clock: Clock; openWindows: OpenWindowsResolver };
 }
+
+/** Dias de la ventana de popularidad (D41): los mismos 30 de `visits30d` del panel. */
+export const POPULARITY_WINDOW_DAYS = 30;
 
 /**
  * Una respuesta publica que no pasa el schema del contrato (o una config guardada invalida) es un defecto del
@@ -206,6 +218,20 @@ export function createPublicSiteService(deps: PublicSiteServiceDeps) {
     };
   }
 
+  /**
+   * D41: ventana de `popular` en dias de `Tenant.timezone`: los ultimos `POPULARITY_WINDOW_DAYS` incluido hoy. Los dias sin
+   * marcador de resumen (hasta el tope `MAX_LIVE_OPEN_DAYS`) se agregan en vivo, igual que el panel (paridad).
+   */
+  async function popularityWindow() {
+    const source = deps.popularity;
+    if (!source) return undefined;
+    const timeZone = await listings.tenantTimeZone();
+    const to = toDayKey(source.clock.now(), timeZone);
+    const from = addDays(to, -(POPULARITY_WINDOW_DAYS - 1));
+    const live = await source.openWindows(requireTenantId(), { from, to }, timeZone);
+    return { from, to, open: live.windows };
+  }
+
   return {
     /** `GET /public/site`: sin dominio propio no hay sitio que servir (RT-18): 404. */
     async getSite(): Promise<PublicSiteDto> {
@@ -242,6 +268,7 @@ export function createPublicSiteService(deps: PublicSiteServiceDeps) {
         sort: query.sort,
         limit: query.pageSize,
         offset: (query.page - 1) * query.pageSize,
+        popularity: query.sort === "popular" ? await popularityWindow() : undefined,
       });
       const ctx = mapperContext(site, filter.locale, refs);
       return checked("listado", () => ({

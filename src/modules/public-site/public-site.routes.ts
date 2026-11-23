@@ -15,12 +15,14 @@ import type { Sequelize } from "sequelize";
 import { createPublicListingRepository } from "../../db/repositories/public-listing.repository.js";
 import { createPublicPostRepository } from "../../db/repositories/public-post.repository.js";
 import { createTenantSiteRepository } from "../../db/repositories/tenant-site.repository.js";
+import { SystemClock, type Clock } from "../../shared/clock/index.js";
 import { CodedError, notFound } from "../../shared/http/errors.js";
 import type { RouteRegistry, RouteRateLimit } from "../../shared/http/route-registry.js";
 import { sendResponse } from "../../shared/http/sendResponse.js";
 import { requireTenantId } from "../../shared/tenancy/index.js";
 import { catchAsync } from "../../shared/utils/catchAsync.js";
 import { validateQuery } from "../catalog/catalog.http.js";
+import { createOpenWindowsResolver } from "../metrics/metrics.open-windows.js";
 import {
   CACHE_TAGS_HEADER,
   PUBLIC_SITE_HEAVY_IP_SCOPE,
@@ -40,6 +42,8 @@ export interface PublicSiteModuleDeps {
   /** Features del tenant (plan + add-ons). Por defecto falla cerrado hasta M8. */
   features?: SiteFeatureSource | undefined;
   config?: Partial<PublicSiteConfig> | undefined;
+  /** Reloj inyectado (D41: dias de la ventana de popularidad). Por defecto el del sistema. */
+  clock?: Clock | undefined;
 }
 
 const MINUTE_MS = 60_000;
@@ -72,7 +76,12 @@ export function registerPublicSiteRoutes(
   deps: PublicSiteModuleDeps,
 ): void {
   const config = resolvePublicSiteConfig(deps.config);
+  const clock = deps.clock ?? new SystemClock();
   const service = createPublicSiteService({
+    popularity: {
+      clock,
+      openWindows: createOpenWindowsResolver({ sequelize: deps.sequelize, clock }),
+    },
     sites: createTenantSiteRepository(),
     listings: createPublicListingRepository(deps.sequelize),
     features: deps.features ?? denyAllSiteFeatures,

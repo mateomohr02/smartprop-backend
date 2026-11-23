@@ -1,13 +1,27 @@
-import type {
-  ListingClosedReason,
-  ListingLocale,
-  ListingOperation,
-  ListingStatus,
-  PriceCurrency,
+import {
+  LISTING_TABLE_COLUMNS,
+  type ListingClosedReason,
+  type ListingLocale,
+  type ListingOperation,
+  type ListingStatus,
+  type PriceCurrency,
+  type TableFilters,
+  type TableSort,
 } from "@smartprop/shared";
 import { QueryTypes, type Sequelize } from "sequelize";
 import { requireContext, requireTenantId } from "../../shared/tenancy/index.js";
-import { withSummarySource, type OpenWindow } from "./metric-aggregate.sql.js";
+import {
+  listingViewsSubquery,
+  withSummarySource,
+  type OpenWindow,
+} from "./metric-aggregate.sql.js";
+import {
+  createBinder,
+  createTableSql,
+  lazy,
+  type ParamFn,
+  type SqlDictionary,
+} from "../table-query.sql.js";
 
 /**
  * Acceso SQL de las publicaciones: el listado del panel (con joins) y la asignacion de slugs. SQL crudo
@@ -16,13 +30,6 @@ import { withSummarySource, type OpenWindow } from "./metric-aggregate.sql.js";
  * el texto y los filtros viajan como parametros; lo unico que se compone son fragmentos fijos.
  */
 
-export const LISTING_SORT_COLUMNS = {
-  createdAt: 'l."createdAt"',
-  updatedAt: 'l."updatedAt"',
-  publishedAt: 'l."publishedAt"',
-  price: 'l."priceAmount"',
-} as const;
-
 export interface ListingSearchPlan {
   q?: string | undefined;
   status?: ListingStatus | undefined;
@@ -30,8 +37,16 @@ export interface ListingSearchPlan {
   propertyTypeId?: string | undefined;
   localityId?: string | undefined;
   agentId?: string | undefined;
-  sort: keyof typeof LISTING_SORT_COLUMNS;
-  order: "asc" | "desc";
+  /** D40: orden (1 a 3 campos de `LISTING_TABLE_COLUMNS`). */
+  sorts: readonly TableSort[];
+  /** D40: filtros por columna ya validados. */
+  filters: TableFilters<typeof LISTING_TABLE_COLUMNS>;
+  /** `Tenant.timezone`: corta los dias de las columnas de fecha y de `daysOnMarket`. */
+  timeZone: string;
+  /** "Ahora" del reloj inyectado (para `daysOnMarket` en SQL). */
+  now: Date;
+  /** Ventana de `visits30d` (dias de `timeZone`) y dias abiertos que se agregan en vivo. */
+  visits: { from: string; to: string; open: readonly OpenWindow[] };
   limit: number;
   offset: number;
 }
@@ -99,6 +114,115 @@ export function buildListingFilter(
   return { where: conditions.join(" AND "), bind };
 }
 
+/** Titulo de la publicacion: el del idioma por defecto si existe, si no el primero. */
+const TITLE_SQL = `(SELECT t."title" FROM "ListingTranslation" t
+  WHERE t."listingId" = l."id" AND t."tenantId" = l."tenantId"
+  ORDER BY (t."locale" = 'es') DESC, t."locale" LIMIT 1)`;
+
+/**
+ * D40: diccionario campo -> SQL de la tabla de publicaciones (P2). UNICA fuente de las columnas que se pueden ordenar
+ * y filtrar; el campo que pide el cliente solo se usa para buscar aca. Los agregados (`leadCount`, `visits30d`) son
+ * uniones con una subconsulta agrupada que se agregan SOLO si la columna se usa, asi ordenar y filtrar valen sobre
+ * TODO el conjunto y no solo la pagina. `daysOnMarket` replica `listing.days.ts` (dias de calendario en la zona del
+ * tenant). Los parametros de una expresion se registran solo si la columna se usa (un parametro sin usar rompe la consulta).
+ */
+export function listingDictionary(
+  plan: Pick<ListingSearchPlan, "timeZone" | "now" | "visits">,
+  param: ParamFn,
+): SqlDictionary {
+  const zone = lazy(() => param(plan.timeZone, "text"));
+  const now = lazy(() => param(plan.now, "timestamptz"));
+  const days = lazy(
+    () => `(CASE WHEN l."publishedAt" IS NULL THEN NULL ELSE
+      GREATEST(0, ((COALESCE(l."closedAt", ${now()}) AT TIME ZONE ${zone()})::date
+                   - (l."publishedAt" AT TIME ZONE ${zone()})::date)) END)`,
+  );
+  return {
+    title: { expr: TITLE_SQL, sortExpr: `catalog_norm(${TITLE_SQL})` },
+    operation: { expr: `l."operation"` },
+    status: { expr: `l."status"` },
+    price: { expr: `l."priceAmount"` },
+    currency: { expr: `l."priceCurrency"` },
+    isFeatured: { expr: `l."isFeatured"` },
+    agent: { expr: `l."agentId"` },
+    locality: { expr: `p."localityId"` },
+    daysOnMarket: {
+      get expr() {
+        return days();
+      },
+    },
+    leadCount: {
+      expr: `COALESCE(lc."n", 0)`,
+      join: {
+        key: "leads",
+        sql: () => `LEFT JOIN (SELECT "listingId", count(*) AS "n" FROM "Lead"
+          WHERE "tenantId" = $1::uuid AND "listingId" IS NOT NULL GROUP BY "listingId") lc
+          ON lc."listingId" = l."id"`,
+      },
+    },
+    visits30d: {
+      expr: `COALESCE(vw."n", 0)`,
+      join: {
+        key: "views",
+        sql: (p, bind) =>
+          `LEFT JOIN ${listingViewsSubquery(plan.visits.open, bind, {
+            tenant: "$1",
+            from: p(plan.visits.from, "date"),
+            to: p(plan.visits.to, "date"),
+          })} vw ON vw."listingId" = l."id"`,
+      },
+    },
+    publishedAt: { expr: `l."publishedAt"` },
+    createdAt: { expr: `l."createdAt"` },
+    updatedAt: { expr: `l."updatedAt"` },
+  };
+}
+
+export interface ListingSearchSql {
+  countSql: string;
+  countBind: unknown[];
+  rowsSql: string;
+  rowsBind: unknown[];
+}
+
+/**
+ * Arma las dos consultas del listado (pura, probable sin base). El conteo lleva SOLO lo que los filtros necesitan
+ * (sus parametros son el prefijo de los de la pagina, sin ninguno sin usar); la pagina suma las uniones del orden.
+ */
+export function buildListingSearch(tenantId: string, plan: ListingSearchPlan): ListingSearchSql {
+  const base = buildListingFilter(tenantId, plan);
+  const { bind, param } = createBinder(base.bind);
+  const table = createTableSql({
+    columns: LISTING_TABLE_COLUMNS,
+    dictionary: listingDictionary(plan, param),
+    param,
+    bind,
+    timeZone: plan.timeZone,
+  });
+  const conditions = table.filters(plan.filters);
+  const filterJoins = table.joins().join("\n");
+  const countBind = bind.slice();
+  const orderBy = table.order(plan.sorts, `l."id"`);
+  const allJoins = table.joins().join("\n");
+  const where = [base.where, ...conditions].join(" AND ");
+  return {
+    countSql: `SELECT count(*)::text AS total ${FROM} ${filterJoins} WHERE ${where}`,
+    countBind,
+    rowsSql: `SELECT l."id", l."propertyId", l."operation", l."status", l."closedReason", l."priceAmount",
+                l."priceCurrency", l."priceVisible", l."isFeatured", l."agentId", u."name" AS "agentName",
+                l."publishedAt", l."closedAt", l."updatedAt", p."localityId", loc."name" AS "localityName",
+                ${TITLE_SQL} AS "title",
+                (SELECT m."cloudinaryId" FROM "PropertyMedia" m
+                  WHERE m."propertyId" = p."id" AND m."tenantId" = p."tenantId" AND m."type" = 'image'
+                  ORDER BY m."position" LIMIT 1) AS "coverCloudinaryId"
+         ${FROM} ${allJoins}
+         WHERE ${where}
+         ORDER BY ${orderBy}
+         LIMIT ${String(Math.trunc(plan.limit))} OFFSET ${String(Math.trunc(plan.offset))}`,
+    rowsBind: bind,
+  };
+}
+
 /** Conteos de una pagina del listado (`leadCount`, `visits30d`). Las visitas son en tiempo real: siempre hay un numero. */
 export interface ListingPageStats {
   leadCount: Map<string, number>;
@@ -114,31 +238,11 @@ export function createListingRepository(sequelize: Sequelize) {
     });
 
   return {
-    /** Una pagina del listado del panel y el total con los mismos filtros. */
+    /** Una pagina del listado del panel y el total con los mismos filtros (D40: filtros y orden por columna en SQL). */
     async search(plan: ListingSearchPlan): Promise<{ rows: ListingSearchRow[]; total: number }> {
-      const { where, bind } = buildListingFilter(requireTenantId(), plan);
-      const column = LISTING_SORT_COLUMNS[plan.sort];
-      const direction = plan.order === "asc" ? "ASC" : "DESC";
-      const total = await query<{ total: string }>(
-        `SELECT count(*)::text AS total ${FROM} WHERE ${where}`,
-        bind,
-      );
-      const rows = await query<RawListingRow>(
-        `SELECT l."id", l."propertyId", l."operation", l."status", l."closedReason", l."priceAmount",
-                l."priceCurrency", l."priceVisible", l."isFeatured", l."agentId", u."name" AS "agentName",
-                l."publishedAt", l."closedAt", l."updatedAt", p."localityId", loc."name" AS "localityName",
-                (SELECT t."title" FROM "ListingTranslation" t
-                  WHERE t."listingId" = l."id" AND t."tenantId" = l."tenantId"
-                  ORDER BY (t."locale" = 'es') DESC, t."locale" LIMIT 1) AS "title",
-                (SELECT m."cloudinaryId" FROM "PropertyMedia" m
-                  WHERE m."propertyId" = p."id" AND m."tenantId" = p."tenantId" AND m."type" = 'image'
-                  ORDER BY m."position" LIMIT 1) AS "coverCloudinaryId"
-         ${FROM}
-         WHERE ${where}
-         ORDER BY ${column} ${direction} NULLS LAST, l."id"
-         LIMIT ${String(plan.limit)} OFFSET ${String(plan.offset)}`,
-        bind,
-      );
+      const built = buildListingSearch(requireTenantId(), plan);
+      const total = await query<{ total: string }>(built.countSql, built.countBind);
+      const rows = await query<RawListingRow>(built.rowsSql, built.rowsBind);
       return {
         rows: rows.map((row) => ({
           ...row,

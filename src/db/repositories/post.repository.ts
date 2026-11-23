@@ -1,6 +1,13 @@
-import type { ListingLocale, PostStatus } from "@smartprop/shared";
+import {
+  POST_TABLE_COLUMNS,
+  type ListingLocale,
+  type PostStatus,
+  type TableFilters,
+  type TableSort,
+} from "@smartprop/shared";
 import { QueryTypes, type Sequelize } from "sequelize";
 import { requireContext, requireTenantId } from "../../shared/tenancy/index.js";
+import { createBinder, createTableSql, type SqlDictionary } from "../table-query.sql.js";
 
 /**
  * Acceso SQL de las notas del blog en el PANEL: el listado (con busqueda por titulo) y la asignacion de slugs. SQL crudo
@@ -9,18 +16,16 @@ import { requireContext, requireTenantId } from "../../shared/tenancy/index.js";
  * como parametros; lo unico que se compone son fragmentos fijos.
  */
 
-export const POST_SORT_COLUMNS = {
-  createdAt: 'p."createdAt"',
-  updatedAt: 'p."updatedAt"',
-  publishedAt: 'p."publishedAt"',
-} as const;
-
 export interface PostSearchPlan {
   q?: string | undefined;
   status?: PostStatus | undefined;
   locale?: ListingLocale | undefined;
-  sort: keyof typeof POST_SORT_COLUMNS;
-  order: "asc" | "desc";
+  /** D40: orden (1 a 3 campos de `POST_TABLE_COLUMNS`). */
+  sorts: readonly TableSort[];
+  /** D40: filtros por columna ya validados; se combinan con AND con los parametros anteriores. */
+  filters: TableFilters<typeof POST_TABLE_COLUMNS>;
+  /** `Tenant.timezone`: corta los dias de las columnas de fecha. */
+  timeZone: string;
   limit: number;
   offset: number;
 }
@@ -66,6 +71,66 @@ export function buildPostFilter(
   return { where: conditions.join(" AND "), bind };
 }
 
+/** Titulo del idioma principal (o el primero que exista), como en el DTO del listado. */
+const TITLE_SQL = `(SELECT t."title" FROM "PostTranslation" t
+  WHERE t."postId" = p."id" AND t."tenantId" = p."tenantId"
+  ORDER BY (t."locale" = 'es') DESC, t."locale" LIMIT 1)`;
+
+/**
+ * D40: diccionario campo -> SQL de la tabla del blog. `locale` filtra las notas que tienen traduccion en alguno de esos
+ * idiomas (no se ordena). `author` filtra por UUID del autor dentro del tenant: un id ajeno no devuelve filas.
+ */
+export const POST_SQL_COLUMNS: SqlDictionary = {
+  title: { expr: TITLE_SQL, sortExpr: `catalog_norm(${TITLE_SQL})` },
+  status: { expr: `p."status"` },
+  locale: {
+    expr: `p."id"`,
+    inSql: (values) => `EXISTS (
+      SELECT 1 FROM "PostTranslation" tl
+      WHERE tl."postId" = p."id" AND tl."tenantId" = p."tenantId" AND tl."locale" = ANY(${values})
+    )`,
+  },
+  author: { expr: `p."authorId"` },
+  publishedAt: { expr: `p."publishedAt"` },
+  createdAt: { expr: `p."createdAt"` },
+  updatedAt: { expr: `p."updatedAt"` },
+};
+
+export interface PostSearchSql {
+  countSql: string;
+  countBind: unknown[];
+  rowsSql: string;
+  rowsBind: unknown[];
+}
+
+/** Arma las dos consultas del listado (pura, probable sin base): filtros anteriores + filtros por columna + orden. */
+export function buildPostSearch(tenantId: string, plan: PostSearchPlan): PostSearchSql {
+  const base = buildPostFilter(tenantId, plan);
+  const { bind, param } = createBinder(base.bind);
+  const table = createTableSql({
+    columns: POST_TABLE_COLUMNS,
+    dictionary: POST_SQL_COLUMNS,
+    param,
+    bind,
+    timeZone: plan.timeZone,
+  });
+  const conditions = table.filters(plan.filters);
+  const countBind = bind.slice();
+  const orderBy = table.order(plan.sorts, `p."id"`);
+  const where = [base.where, ...conditions].join(" AND ");
+  return {
+    countSql: `SELECT count(*)::text AS total FROM "Post" p WHERE ${where}`,
+    countBind,
+    rowsSql: `SELECT p."id", p."status", p."coverCloudinaryId", p."authorId", p."publishedAt", p."createdAt", p."updatedAt",
+                ${TITLE_SQL} AS "title"
+         FROM "Post" p
+         WHERE ${where}
+         ORDER BY ${orderBy}
+         LIMIT ${String(Math.trunc(plan.limit))} OFFSET ${String(Math.trunc(plan.offset))}`,
+    rowsBind: bind,
+  };
+}
+
 export function createPostRepository(sequelize: Sequelize) {
   const query = <T extends object>(sql: string, bind: unknown[]): Promise<T[]> =>
     sequelize.query<T>(sql, {
@@ -77,24 +142,9 @@ export function createPostRepository(sequelize: Sequelize) {
   return {
     /** Una pagina del listado del panel y el total con los mismos filtros. */
     async search(plan: PostSearchPlan): Promise<{ rows: PostSearchRow[]; total: number }> {
-      const { where, bind } = buildPostFilter(requireTenantId(), plan);
-      const column = POST_SORT_COLUMNS[plan.sort];
-      const direction = plan.order === "asc" ? "ASC" : "DESC";
-      const total = await query<{ total: string }>(
-        `SELECT count(*)::text AS total FROM "Post" p WHERE ${where}`,
-        bind,
-      );
-      const rows = await query<PostSearchRow>(
-        `SELECT p."id", p."status", p."coverCloudinaryId", p."authorId", p."publishedAt", p."createdAt", p."updatedAt",
-                (SELECT t."title" FROM "PostTranslation" t
-                  WHERE t."postId" = p."id" AND t."tenantId" = p."tenantId"
-                  ORDER BY (t."locale" = 'es') DESC, t."locale" LIMIT 1) AS "title"
-         FROM "Post" p
-         WHERE ${where}
-         ORDER BY ${column} ${direction} NULLS LAST, p."id"
-         LIMIT ${String(Math.trunc(plan.limit))} OFFSET ${String(Math.trunc(plan.offset))}`,
-        bind,
-      );
+      const built = buildPostSearch(requireTenantId(), plan);
+      const total = await query<{ total: string }>(built.countSql, built.countBind);
+      const rows = await query<PostSearchRow>(built.rowsSql, built.rowsBind);
       return { rows, total: Number(total[0]?.total ?? 0) };
     },
 

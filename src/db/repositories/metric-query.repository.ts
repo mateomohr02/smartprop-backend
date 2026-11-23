@@ -1,5 +1,6 @@
 import {
   MIN_UNIQUE_VISITORS_PER_CELL,
+  UNMET_DEMAND_TABLE_COLUMNS,
   type DayKey,
   type LeadLostReason,
   type LeadSource,
@@ -8,7 +9,10 @@ import {
   type MetricPageType,
   type PriceCurrency,
   type SearchBedroomsBucket,
+  type TableFilters,
+  type TableSort,
   type TrafficChannel,
+  type TrafficPlatform,
 } from "@smartprop/shared";
 import { QueryTypes, type Sequelize } from "sequelize";
 import { requireContext } from "../../shared/tenancy/index.js";
@@ -19,6 +23,7 @@ import {
   withSummarySource,
   type OpenWindow,
 } from "./metric-aggregate.sql.js";
+import { createBinder, createTableSql, type SqlDictionary } from "../table-query.sql.js";
 import type { SearchSummaryUpsert } from "./metric-summary.repository.js";
 
 /**
@@ -90,6 +95,14 @@ export interface ListingMetricsCounts {
   byCampaign: Array<{ campaign: string | null; detailViews: number; leads: number }>;
 }
 
+/** D39: conteo de un dia para una atribucion (la clase de origen la deriva el servicio con `metricSourceOf`). */
+export interface SourceDayRow {
+  day: DayKey;
+  channel: TrafficChannel | null;
+  platform: TrafficPlatform | null;
+  count: number;
+}
+
 export interface DailyVisitors {
   day: DayKey;
   uniqueVisitors: number;
@@ -136,6 +149,26 @@ export interface FirstResponseStats {
   medianSeconds: number | null;
 }
 
+/** D40: estado de la tabla "lo que buscan y no tenes" (ya validado contra la lista blanca). */
+export interface UnmetTableState {
+  sorts: readonly TableSort[];
+  filters: TableFilters<typeof UNMET_DEMAND_TABLE_COLUMNS>;
+}
+
+/**
+ * D40: campo -> columna del agrupado `g` de la consulta de demanda insatisfecha. `searches` y `zeroResults` son las sumas
+ * del grupo (se filtran y ordenan sobre TODOS los grupos, no solo la pagina).
+ */
+export const UNMET_SQL_COLUMNS: SqlDictionary = {
+  operation: { expr: `g."operation"` },
+  searches: { expr: `g."searches"` },
+  zeroResults: { expr: `g."zeroResults"` },
+};
+
+/** Desempate fijo de la demanda insatisfecha (el orden anterior detras del pedido por el usuario). */
+export const UNMET_DEFAULT_TIEBREAK = `g."searches" DESC, g."operation", g."propertyTypeId", g."localityId",
+                  g."neighborhoodId", g."bedroomsBucket", g."currency", g."priceMin"`;
+
 export interface UnmetRow {
   operation: ListingOperation | null;
   propertyTypeId: string | null;
@@ -180,6 +213,24 @@ export interface MetricQueryRepository {
     to: DayKey,
     open: readonly OpenWindow[],
   ): Promise<DailyVisitors[]>;
+  /**
+   * D39: visitas (D33: entradas al sitio) por dia y atribucion (`channel` + `platform`; nulos = sin atribucion). Dias
+   * resumidos + dias abiertos en vivo con el MISMO SQL (paridad): la pagina arma las barras apiladas por origen.
+   */
+  visitsBySource(
+    tenantId: string,
+    from: DayKey,
+    to: DayKey,
+    open: readonly OpenWindow[],
+  ): Promise<SourceDayRow[]>;
+  /** D39: vistas del detalle (`property_view`) de UNA publicacion por dia y atribucion. Misma regla que `visitsBySource`. */
+  detailViewsBySource(
+    tenantId: string,
+    listingId: string,
+    from: DayKey,
+    to: DayKey,
+    open: readonly OpenWindow[],
+  ): Promise<SourceDayRow[]>;
   /** D33: paginas vistas por tipo de pagina, de mas a menos vistas. */
   pageViewsByPage(
     tenantId: string,
@@ -272,6 +323,8 @@ export interface MetricQueryRepository {
     live: readonly SearchSummaryUpsert[],
     /** Dias abiertos que `live` ya cubre: la parte resumida los excluye (un dia nunca se cuenta dos veces). */
     openDays: readonly DayKey[],
+    /** D40: orden y filtros por columna (lista blanca `UNMET_DEMAND_TABLE_COLUMNS`). Sin esto rige el orden por defecto. */
+    table?: UnmetTableState,
   ): Promise<{ rows: UnmetRow[]; total: number }>;
   rejections(
     tenantId: string,
@@ -343,6 +396,33 @@ export function createMetricQueryRepository(sequelize: Sequelize): MetricQueryRe
          FROM "ms"
          WHERE "tenantId" = $1::uuid AND "day" BETWEEN $2::date AND $3::date AND "eventType" = 'page_view'
          GROUP BY "day"`,
+        bind,
+      );
+    },
+
+    async visitsBySource(tenantId, from, to, open) {
+      const bind: unknown[] = [tenantId, from, to];
+      const head = withSummarySource(open, bind);
+      return select<SourceDayRow>(
+        `${head}SELECT "day"::text AS "day", "channel", "platform", sum("visits")::float8 AS "count"
+         FROM "ms"
+         WHERE "tenantId" = $1::uuid AND "day" BETWEEN $2::date AND $3::date AND "eventType" = 'page_view'
+         GROUP BY "day", "channel", "platform"
+         HAVING sum("visits") > 0`,
+        bind,
+      );
+    },
+
+    async detailViewsBySource(tenantId, listingId, from, to, open) {
+      const bind: unknown[] = [tenantId, from, to, listingId];
+      const head = withSummarySource(open, bind);
+      return select<SourceDayRow>(
+        `${head}SELECT "day"::text AS "day", "channel", "platform", sum("count")::float8 AS "count"
+         FROM "ms"
+         WHERE "tenantId" = $1::uuid AND "day" BETWEEN $2::date AND $3::date AND "entityId" = $4::uuid
+           AND "eventType" = 'property_view'
+         GROUP BY "day", "channel", "platform"
+         HAVING sum("count") > 0`,
         bind,
       );
     },
@@ -732,7 +812,7 @@ export function createMetricQueryRepository(sequelize: Sequelize): MetricQueryRe
       );
     },
 
-    async unmet(tenantId, from, to, limit, offset, live, openDays) {
+    async unmet(tenantId, from, to, limit, offset, live, openDays, table) {
       // Un barrio fusionado (alias) cuenta bajo su destino: se resuelve al leer. Las busquedas de los dias sin marcador
       // llegan ya agregadas y resueltas con la regla del resumen (`live`) y se suman a las resumidas.
       const liveJson = JSON.stringify(live);
@@ -756,10 +836,30 @@ export function createMetricQueryRepository(sequelize: Sequelize): MetricQueryRe
         GROUP BY s."operation", s."propertyTypeId", s."localityId", COALESCE(n."aliasOfId", s."neighborhoodId"),
                  s."bedroomsBucket", s."currency", s."priceMin", s."priceMax"
         HAVING sum(s."zeroResults") > 0`;
+      const state: UnmetTableState = table ?? {
+        sorts: [{ field: "zeroResults", dir: "desc" }],
+        filters: {},
+      };
+      // Filtros por columna sobre el agrupado `g` (D40). El conteo y la pagina arman los suyos: cada uno con sus parametros.
+      const tableSql = (initial: unknown[]) => {
+        const { bind, param } = createBinder(initial);
+        const builder = createTableSql({
+          columns: UNMET_DEMAND_TABLE_COLUMNS,
+          dictionary: UNMET_SQL_COLUMNS,
+          param,
+          bind,
+          timeZone: "UTC",
+        });
+        return { bind, builder, conditions: builder.filters(state.filters) };
+      };
+      const counting = tableSql([tenantId, from, to, liveJson, [...openDays]]);
       const total = await select<{ total: number }>(
-        `SELECT count(*)::int AS "total" FROM (${grouped(4, 5)}) g`,
-        [tenantId, from, to, liveJson, [...openDays]],
+        `SELECT count(*)::int AS "total" FROM (${grouped(4, 5)}) g
+         ${counting.conditions.length > 0 ? `WHERE ${counting.conditions.join(" AND ")}` : ""}`,
+        counting.bind,
       );
+      const paging = tableSql([tenantId, from, to, limit, offset, liveJson, [...openDays]]);
+      const orderBy = paging.builder.order(state.sorts, UNMET_DEFAULT_TIEBREAK);
       const rows = await select<
         Omit<UnmetRow, "priceMin" | "priceMax"> & {
           priceMin: string | null;
@@ -771,10 +871,10 @@ export function createMetricQueryRepository(sequelize: Sequelize): MetricQueryRe
          LEFT JOIN "PropertyType" pt ON pt."id" = g."propertyTypeId"
          LEFT JOIN "Locality" loc ON loc."id" = g."localityId"
          LEFT JOIN "Neighborhood" nb ON nb."id" = g."neighborhoodId"
-         ORDER BY g."zeroResults" DESC, g."searches" DESC, g."operation", g."propertyTypeId", g."localityId",
-                  g."neighborhoodId", g."bedroomsBucket", g."currency", g."priceMin"
+         ${paging.conditions.length > 0 ? `WHERE ${paging.conditions.join(" AND ")}` : ""}
+         ORDER BY ${orderBy}
          LIMIT $4::integer OFFSET $5::integer`,
-        [tenantId, from, to, limit, offset, liveJson, [...openDays]],
+        paging.bind,
       );
       return {
         total: total[0]?.total ?? 0,

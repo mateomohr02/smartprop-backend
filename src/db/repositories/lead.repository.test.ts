@@ -4,8 +4,8 @@ import { buildLeadFilter, buildVisitFilter, type LeadSearchPlan } from "./lead.r
 const TENANT = "11111111-1111-4111-8111-111111111111";
 const base: LeadSearchPlan = {
   timeZone: "America/Argentina/Cordoba",
-  sort: "createdAt",
-  order: "desc",
+  sorts: [{ field: "createdAt", dir: "desc" }],
+  filters: {},
   limit: 20,
   offset: 0,
 };

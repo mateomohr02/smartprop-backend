@@ -81,7 +81,7 @@ export function createWebhookVerifier(
 export function registerBillingRoutes(registry: RouteRegistry, deps: BillingModuleDeps): void {
   const config = resolveBillingConfig(deps.config);
   const { clock, limiter, provider, logger } = deps;
-  const panel = createBillingPanelService({ clock });
+  const panel = createBillingPanelService({ clock, sequelize: deps.sequelize });
   const checkout = createCheckoutService({ provider, clock, config, logger });
   const payments = createPaymentsService({
     sequelize: deps.sequelize,

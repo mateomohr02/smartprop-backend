@@ -16,7 +16,9 @@ import {
   type PaymentListQuery,
   type PlanListDto,
 } from "@smartprop/shared";
-import { PaymentModel } from "../../db/models/payment.model.js";
+import type { Sequelize } from "sequelize";
+import type { PaymentModel } from "../../db/models/payment.model.js";
+import { createPaymentListRepository } from "../../db/repositories/payment-list.repository.js";
 import { SubscriptionModel } from "../../db/models/subscription.model.js";
 import { TenantModel } from "../../db/models/tenant.model.js";
 import { createPlanRepository } from "../../db/repositories/plan.repository.js";
@@ -26,7 +28,12 @@ import { requireContext, requireTenantId } from "../../shared/tenancy/index.js";
 import { toPlanDtoFromRow } from "./billing.plans.js";
 
 /** Fila de pago -> DTO del historial de P8: sin ids internos del proveedor mas alla de la referencia de la operacion. */
-export function toPaymentDto(row: PaymentModel): PaymentDto {
+export function toPaymentDto(
+  row: Pick<
+    PaymentModel,
+    "id" | "status" | "amount" | "currency" | "providerPaymentId" | "paidAt" | "createdAt"
+  >,
+): PaymentDto {
   return {
     id: row.id,
     status: row.status,
@@ -39,6 +46,8 @@ export function toPaymentDto(row: PaymentModel): PaymentDto {
 
 export interface BillingPanelServiceDeps {
   clock: Clock;
+  /** Conexion del rol `app`: el historial de pagos filtra y ordena en SQL (D40). */
+  sequelize: Sequelize;
 }
 
 /**
@@ -49,6 +58,7 @@ export interface BillingPanelServiceDeps {
 export function createBillingPanelService(deps: BillingPanelServiceDeps) {
   const { clock } = deps;
   const plans = createPlanRepository();
+  const paymentList = createPaymentListRepository(deps.sequelize);
 
   return {
     /**
@@ -118,24 +128,27 @@ export function createBillingPanelService(deps: BillingPanelServiceDeps) {
 
     /** Historial de pagos del tenant, paginado (mas nuevo primero por defecto). */
     async payments(query: PaymentListQuery): Promise<PaymentListDto> {
-      const tenantId = requireTenantId();
       const { transaction } = requireContext();
-      const { rows, count } = await PaymentModel.findAndCountAll({
-        where: { tenantId },
-        order: [
-          ["createdAt", query.order === "asc" ? "ASC" : "DESC"],
-          ["id", "ASC"],
-        ],
+      const tenant = await TenantModel.findOne({
+        where: { id: requireTenantId() },
+        attributes: ["id", "timezone"],
+        transaction,
+      });
+      if (!tenant) throw notFound();
+      // D40: orden y filtros por columna en SQL (lista blanca propia); sin `sort` rige `order` sobre `createdAt`.
+      const { rows, total } = await paymentList.list({
+        sorts: query.sorts,
+        filters: query.filters,
+        timeZone: tenant.timezone,
         limit: query.pageSize,
         offset: (query.page - 1) * query.pageSize,
-        transaction,
       });
       return PaymentListDtoSchema.parse({
         items: rows.map(toPaymentDto),
         page: query.page,
         pageSize: query.pageSize,
-        total: count,
-        totalPages: Math.ceil(count / query.pageSize),
+        total,
+        totalPages: Math.ceil(total / query.pageSize),
       });
     },
 

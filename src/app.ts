@@ -310,6 +310,7 @@ export function registerModuleRoutes(
   if (security.publicSite) {
     registerPublicSiteRoutes(registry, {
       sequelize: security.sequelize,
+      clock: deps.clock,
       locationKey: security.publicSite.locationKey,
       features: security.publicSite.features ?? deps.features.site,
       config: security.publicSite.config,

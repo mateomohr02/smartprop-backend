@@ -25,6 +25,7 @@ import type { SessionLocals } from "../../shared/http/locals.js";
 import { requireContext, requireTenantId } from "../../shared/tenancy/index.js";
 import { writeAudit } from "../auth/audit.js";
 import {
+  loadTenantInfo,
   loadTranslations as loadListingTranslations,
   loadUserRefs,
 } from "../listing/listing.loaders.js";
@@ -258,12 +259,14 @@ export function createPostService({ repository, clock, coverUrls }: PostServiceD
           { field: "page", message: `La página no puede superar ${String(MAX_POST_LIST_PAGE)}` },
         ]);
       }
+      const { timezone } = await loadTenantInfo();
       const { rows, total } = await repository.search({
         q: query.q,
         status: query.status,
         locale: query.locale,
-        sort: query.sort,
-        order: query.order,
+        sorts: query.sorts,
+        filters: query.filters,
+        timeZone: timezone,
         limit: query.pageSize,
         offset: (query.page - 1) * query.pageSize,
       });

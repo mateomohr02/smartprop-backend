@@ -143,8 +143,8 @@ export function createLeadService({ repository, intake, clock }: LeadServiceDeps
         from: query.from,
         to: query.to,
         timeZone: tenant.timezone,
-        sort: query.sort,
-        order: query.order,
+        sorts: query.sorts,
+        filters: query.filters,
         limit: query.pageSize,
         offset: (query.page - 1) * query.pageSize,
       });

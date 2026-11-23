@@ -85,6 +85,18 @@ const SUMMARY_COLUMNS = `"tenantId", "day", "eventType", "pageType", "section", 
   "campaign", "device", "locale", "country", "region", "count", "uniqueVisitors", "entries", "visits"`;
 
 /**
+ * Posiciones de los parametros del rango (tenant, desde, hasta) como texto SQL. Por defecto `$1`, `$2` y `$3` (la
+ * convencion de las lecturas del panel de metricas); una consulta que ya usa esos numeros para otra cosa (el listado
+ * publico, D41) pasa los suyos. Cada uno lleva su cast donde se usa (`::uuid`, `::date`).
+ */
+export interface RangeSlots {
+  tenant: string;
+  from: string;
+  to: string;
+}
+const DEFAULT_SLOTS: RangeSlots = { tenant: "$1", from: "$2", to: "$3" };
+
+/**
  * Cabecera `WITH "ms" AS (...)` con el resumen de metricas del rango: las filas de `MetricSummary` de los dias ya
  * resumidos MAS la agregacion en vivo (`eventAggregateSelect`) de los dias abiertos `open`. Un dia sin marcador no tiene
  * filas en `MetricSummary` (el cron escribe filas y marcador en la misma transaccion); aun asi la parte almacenada EXCLUYE
@@ -93,9 +105,13 @@ const SUMMARY_COLUMNS = `"tenantId", "day", "eventType", "pageType", "section", 
  * `bind` es la lista de parametros de la consulta que la usa; los parametros 1 (tenant), 2 (desde) y 3 (hasta) son
  * siempre los del rango. Agrega al final los arreglos de ventanas y devuelve el texto de la cabecera, con un espacio.
  */
-export function withSummarySource(open: readonly OpenWindow[], bind: unknown[]): string {
+export function withSummarySource(
+  open: readonly OpenWindow[],
+  bind: unknown[],
+  slots: RangeSlots = DEFAULT_SLOTS,
+): string {
   const stored = `SELECT ${SUMMARY_COLUMNS} FROM "MetricSummary"
-    WHERE "tenantId" = $1::uuid AND "day" BETWEEN $2::date AND $3::date`;
+    WHERE "tenantId" = ${slots.tenant}::uuid AND "day" BETWEEN ${slots.from}::date AND ${slots.to}::date`;
   if (open.length === 0) return `WITH "ms" AS (${stored}) `;
   const [minDay, maxDay] = utcBounds(open);
   const at = (value: unknown): string => {
@@ -108,9 +124,27 @@ export function withSummarySource(open: readonly OpenWindow[], bind: unknown[]):
   const from = at(minDay);
   const to = at(maxDay);
   const live = eventAggregateSelect(manyWindows(days, starts, ends), {
-    tenant: "$1",
+    tenant: slots.tenant,
     fromDay: from,
     toDay: to,
   });
   return `WITH "ms" AS (${stored} AND "day" <> ALL(${days}::date[]) UNION ALL ${live}) `;
+}
+
+/**
+ * Subconsulta de vistas del detalle por publicacion (`property_view`) del rango: una fila `(listingId, n)` por publicacion
+ * con vistas, con la MISMA regla del panel y del resumen (dias resumidos + dias abiertos en vivo; paridad MET-06). La
+ * comparten D40 (`visits30d` del panel) y D41 (orden `popular` del sitio). Las publicaciones sin vistas no tienen fila
+ * (usar `COALESCE(n, 0)`). Autocontenida (lleva su propio `WITH`): se usa como `LEFT JOIN (...)`.
+ */
+export function listingViewsSubquery(
+  open: readonly OpenWindow[],
+  bind: unknown[],
+  slots: RangeSlots,
+): string {
+  const head = withSummarySource(open, bind, slots);
+  return `(${head}SELECT "entityId" AS "listingId", sum("count") AS "n" FROM "ms"
+    WHERE "tenantId" = ${slots.tenant}::uuid AND "eventType" = 'property_view' AND "entityId" IS NOT NULL
+      AND "day" BETWEEN ${slots.from}::date AND ${slots.to}::date
+    GROUP BY "entityId")`;
 }

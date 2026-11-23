@@ -262,20 +262,8 @@ export function createListingService({
     async list(query: ListingListQuery): Promise<Paginated<ListingListItemDto>> {
       assertPageInRange(query.page);
       const { time } = await timeContext();
-      const { rows, total } = await repository.search({
-        q: query.q,
-        status: query.status,
-        operation: query.operation,
-        propertyTypeId: query.propertyTypeId,
-        localityId: query.localityId,
-        agentId: query.agentId,
-        sort: query.sort,
-        order: query.order,
-        limit: query.pageSize,
-        offset: (query.page - 1) * query.pageSize,
-      });
-      // Una sola agregacion por pagina (sin N+1): leads del tenant y visitas de los ultimos 30 dias (dias de
-      // `Tenant.timezone`), en tiempo real: los dias sin resumir se agregan en vivo del crudo.
+      // Ventana de `visits30d` (dias de `Tenant.timezone`), en tiempo real: los dias sin resumir se agregan en vivo del
+      // crudo. La MISMA ventana sirve para filtrar y ordenar por visitas sobre TODO el conjunto y para los numeros de la pagina.
       const today = toDayKey(time.now, time.timeZone);
       const from = addDays(today, -(VISITS_WINDOW_DAYS - 1));
       const { windows: open } = await openWindows(
@@ -283,6 +271,22 @@ export function createListingService({
         { from, to: today },
         time.timeZone,
       );
+      const { rows, total } = await repository.search({
+        q: query.q,
+        status: query.status,
+        operation: query.operation,
+        propertyTypeId: query.propertyTypeId,
+        localityId: query.localityId,
+        agentId: query.agentId,
+        sorts: query.sorts,
+        filters: query.filters,
+        timeZone: time.timeZone,
+        now: time.now,
+        visits: { from, to: today, open },
+        limit: query.pageSize,
+        offset: (query.page - 1) * query.pageSize,
+      });
+      // Una sola agregacion por pagina (sin N+1): leads del tenant y visitas de los ultimos 30 dias.
       const stats = await repository.pageStats(
         rows.map((row) => row.id),
         from,

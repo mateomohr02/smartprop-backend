@@ -9,6 +9,7 @@ import type {
 } from "@smartprop/shared";
 import { QueryTypes, type Sequelize } from "sequelize";
 import { requireContext, requireTenantId } from "../../shared/tenancy/index.js";
+import { listingViewsSubquery, type OpenWindow } from "./metric-aggregate.sql.js";
 
 /**
  * Acceso SQL de las rutas PUBLICAS del sitio (M4-02). SQL crudo permitido solo aca (y en el resto de
@@ -140,15 +141,52 @@ export function buildPublicListingFilter(
   return { where: conditions.join(" AND "), bind };
 }
 
+/** Orden "recientes": el del mapa y el de las publicaciones que menciona una nota (sin destacadas primero). */
+const RECENT_ORDER = `l."publishedAt" DESC NULLS LAST, l."id"`;
+
+/** Alias de la union con las vistas de 30 dias (`popularityJoin`) que el orden `popular` necesita. */
+export const POPULARITY_ALIAS = "vw";
+
 /**
- * Orden del listado. El orden por precio exige moneda (y entonces solo hay precios visibles, ver arriba): sin
- * moneda cae a "recientes" aunque el llamador pida otra cosa (defensa en profundidad: un orden por precio
- * jamas toca una publicacion con precio oculto).
+ * Orden del listado (D41). Las DESTACADAS van SIEMPRE primero, en cualquier orden; el orden elegido se aplica dentro
+ * de las destacadas y dentro del resto.
+ *  - `recent`: mas recientes primero.
+ *  - `popular`: vistas del detalle de los ultimos 30 dias (union `vw`, ver `popularityJoin`), desempate por mas
+ *    reciente. NO exige moneda.
+ *  - `price_*`: exige moneda (y entonces solo hay precios visibles, ver arriba): sin moneda cae a "recientes" aunque el
+ *    llamador pida otra cosa (defensa en profundidad: un orden por precio jamas toca una publicacion con precio oculto).
  */
 export function publicListingOrder(sort: ListingSort, currency: PriceCurrency | undefined): string {
-  const recent = `l."publishedAt" DESC NULLS LAST, l."id"`;
-  if (!currency || sort === "recent") return recent;
-  return `l."priceAmount" ${sort === "price_asc" ? "ASC" : "DESC"}, ${recent}`;
+  const featured = `l."isFeatured" DESC`;
+  if (sort === "popular") {
+    return `${featured}, COALESCE(${POPULARITY_ALIAS}."n", 0) DESC, ${RECENT_ORDER}`;
+  }
+  if (!currency || sort === "recent") return `${featured}, ${RECENT_ORDER}`;
+  return `${featured}, l."priceAmount" ${sort === "price_asc" ? "ASC" : "DESC"}, ${RECENT_ORDER}`;
+}
+
+/** Ventana de popularidad (D41): dias de `Tenant.timezone` y dias abiertos que se agregan en vivo (mismo SQL del resumen). */
+export interface PopularityWindow {
+  from: string;
+  to: string;
+  open: readonly OpenWindow[];
+}
+
+/**
+ * Union con las vistas del detalle (`property_view`) de la ventana, por publicacion: dias cerrados del resumen mas dias
+ * abiertos en vivo, con el MISMO SQL compartido del panel (paridad). Agrega sus parametros a `bind` (que ya trae el
+ * tenant en `$1`); se usa solo con el orden `popular`.
+ */
+export function popularityJoin(window: PopularityWindow, bind: unknown[]): string {
+  const param = (value: unknown, cast: string): string => {
+    bind.push(value);
+    return `$${String(bind.length)}::${cast}`;
+  };
+  return `LEFT JOIN ${listingViewsSubquery(window.open, bind, {
+    tenant: "$1",
+    from: param(window.from, "date"),
+    to: param(window.to, "date"),
+  })} ${POPULARITY_ALIAS} ON ${POPULARITY_ALIAS}."listingId" = l."id"`;
 }
 
 export interface PublicMediaRow {
@@ -314,13 +352,30 @@ export function createPublicListingRepository(sequelize: Sequelize) {
     /** Una pagina del listado publico y el total con los mismos filtros. */
     async searchCards(
       filter: PublicListingFilter,
-      options: { sort: ListingSort; limit: number; offset: number },
+      options: {
+        sort: ListingSort;
+        limit: number;
+        offset: number;
+        /** Ventana de 30 dias del orden `popular` (D41); sin ella ese orden cae a "recientes". */
+        popularity?: PopularityWindow | undefined;
+      },
     ): Promise<{ rows: PublicCardRow[]; total: number }> {
       const { where, bind } = buildPublicListingFilter(requireTenantId(), filter);
+      // El conteo no necesita la union de popularidad: se queda con los parametros de los filtros.
+      const countBind = bind.slice();
       const total = await query<{ total: string }>(
         `SELECT count(*)::text AS total ${FROM} WHERE ${where}`,
-        bind,
+        countBind,
       );
+      // Las publicaciones que menciona una nota (`ids`) conservan "recientes" sin destacadas primero (D41 es del listado).
+      const popular = options.sort === "popular" && options.popularity !== undefined && !filter.ids;
+      const joins = popular ? popularityJoin(options.popularity!, bind) : "";
+      const order = filter.ids
+        ? RECENT_ORDER
+        : publicListingOrder(
+            options.sort === "popular" && !popular ? "recent" : options.sort,
+            filter.currency,
+          );
       const rows = await query<
         Omit<PublicCardRow, "priceAmount" | "expensesAmountArs" | "cover"> & {
           priceAmount: string | null;
@@ -336,8 +391,9 @@ export function createPublicListingRepository(sequelize: Sequelize) {
                 cover."mediaType", cover."mediaCloudinaryId", cover."mediaPosition", cover."mediaAlt"
          ${FROM}
          ${mediaLateral("cover", "image")}
+         ${joins}
          WHERE ${where}
-         ORDER BY ${publicListingOrder(options.sort, filter.currency)}
+         ORDER BY ${order}
          LIMIT ${String(Math.trunc(options.limit))} OFFSET ${String(Math.trunc(options.offset))}`,
         bind,
       );
@@ -368,7 +424,7 @@ export function createPublicListingRepository(sequelize: Sequelize) {
          ${FROM}
          ${mediaLateral("thumb", "image")}
          WHERE ${where} AND p."lat" IS NOT NULL AND p."lng" IS NOT NULL
-         ORDER BY ${publicListingOrder("recent", undefined)}
+         ORDER BY ${RECENT_ORDER}
          LIMIT ${String(Math.trunc(limit))}`,
         bind,
       );
@@ -380,6 +436,17 @@ export function createPublicListingRepository(sequelize: Sequelize) {
           thumbnail: toMedia({ mediaType, mediaCloudinaryId, mediaPosition, mediaAlt }),
         };
       });
+    },
+
+    /** Zona horaria del tenant del contexto (dias de la ventana de popularidad, D41). */
+    async tenantTimeZone(): Promise<string> {
+      const rows = await query<{ timezone: string }>(
+        `SELECT "timezone" FROM "Tenant" WHERE "id" = $1::uuid`,
+        [requireTenantId()],
+      );
+      const zone = rows[0]?.timezone;
+      if (!zone) throw new Error("El tenant del contexto no existe");
+      return zone;
     },
 
     /**

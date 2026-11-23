@@ -123,9 +123,13 @@ export async function startPublicSiteWorld(
      * base, como en produccion. Por defecto (`false`) se mantiene la fuente falsa (`setFeatures`).
      */
     realFeatures?: boolean;
+    /** Particiones diarias de `MetricEvent` (UTC, inclusive) para las pruebas que siembran eventos crudos (D41). */
+    metricPartitions?: { from: string; to: string };
   } = {},
 ): Promise<PublicSiteWorld> {
-  const h = await startAuthHarness();
+  const h = await startAuthHarness(
+    options.metricPartitions ? { metricPartitions: options.metricPartitions } : {},
+  );
   const { migrator, cipher, clock } = h;
   const siteKeys: Record<TenantKey, string> = { a: "", b: "" };
   const tenantId: Record<TenantKey, string> = { a: "", b: "" };
