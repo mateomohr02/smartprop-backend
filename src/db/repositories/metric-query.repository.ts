@@ -85,7 +85,7 @@ export interface PageViewsByPage {
   uniqueVisitors: number;
 }
 
-/** D34: metricas de UNA publicacion en un rango. `channel` y `campaign` nulos = sin atribucion. */
+/** D34: metricas de UNA publicacion en un rango. Vistas sin origen = "direct" (D42); `channel` nulo = lead manual. */
 export interface ListingMetricsCounts {
   searchImpressions: number;
   detailViews: number;
@@ -214,7 +214,7 @@ export interface MetricQueryRepository {
     open: readonly OpenWindow[],
   ): Promise<DailyVisitors[]>;
   /**
-   * D39: visitas (D33: entradas al sitio) por dia y atribucion (`channel` + `platform`; nulos = sin atribucion). Dias
+   * D39: visitas (D33: entradas al sitio) por dia y atribucion (`channel` + `platform`; sin canal = "direct", D42). Dias
    * resumidos + dias abiertos en vivo con el MISMO SQL (paridad): la pagina arma las barras apiladas por origen.
    */
   visitsBySource(
@@ -404,10 +404,11 @@ export function createMetricQueryRepository(sequelize: Sequelize): MetricQueryRe
       const bind: unknown[] = [tenantId, from, to];
       const head = withSummarySource(open, bind);
       return select<SourceDayRow>(
-        `${head}SELECT "day"::text AS "day", "channel", "platform", sum("visits")::float8 AS "count"
+        `${head}SELECT "day"::text AS "day", COALESCE("channel", 'direct') AS "channel", "platform",
+           sum("visits")::float8 AS "count"
          FROM "ms"
          WHERE "tenantId" = $1::uuid AND "day" BETWEEN $2::date AND $3::date AND "eventType" = 'page_view'
-         GROUP BY "day", "channel", "platform"
+         GROUP BY "day", 2, "platform"
          HAVING sum("visits") > 0`,
         bind,
       );
@@ -417,11 +418,12 @@ export function createMetricQueryRepository(sequelize: Sequelize): MetricQueryRe
       const bind: unknown[] = [tenantId, from, to, listingId];
       const head = withSummarySource(open, bind);
       return select<SourceDayRow>(
-        `${head}SELECT "day"::text AS "day", "channel", "platform", sum("count")::float8 AS "count"
+        `${head}SELECT "day"::text AS "day", COALESCE("channel", 'direct') AS "channel", "platform",
+           sum("count")::float8 AS "count"
          FROM "ms"
          WHERE "tenantId" = $1::uuid AND "day" BETWEEN $2::date AND $3::date AND "entityId" = $4::uuid
            AND "eventType" = 'property_view'
-         GROUP BY "day", "channel", "platform"
+         GROUP BY "day", 2, "platform"
          HAVING sum("count") > 0`,
         bind,
       );
@@ -476,17 +478,17 @@ export function createMetricQueryRepository(sequelize: Sequelize): MetricQueryRe
     async listingMetrics(tenantId, listingId, from, to, start, end, open) {
       const bind: unknown[] = [tenantId, from, to, listingId];
       const head = withSummarySource(open, bind);
-      // Vistas del detalle por canal y campania. Solo el `page_view` de ENTRADA lleva atribucion (D3): las vistas
-      // internas del detalle caen en "sin atribucion" (`NULL`).
+      // Vistas del detalle por canal y campania. Las que no traen origen (recarga, pestania nueva: D34) cuentan como
+      // "direct" (D42). Los leads sin canal (carga manual) siguen en `NULL`.
       const views = await select<{
         channel: TrafficChannel | null;
         campaign: string | null;
         views: number;
       }>(
-        `${head}SELECT "channel", "campaign", sum("count")::float8 AS "views" FROM "ms"
+        `${head}SELECT COALESCE("channel", 'direct') AS "channel", "campaign", sum("count")::float8 AS "views" FROM "ms"
          WHERE "tenantId" = $1::uuid AND "day" BETWEEN $2::date AND $3::date AND "entityId" = $4::uuid
            AND "eventType" = 'property_view'
-         GROUP BY "channel", "campaign"`,
+         GROUP BY 1, "campaign"`,
         bind,
       );
       const uniqueBind: unknown[] = [tenantId, from, to, listingId];

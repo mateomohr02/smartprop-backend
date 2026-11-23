@@ -79,7 +79,7 @@ describe("D39 · series por origen para las barras apiladas", () => {
     // Miercoles 18: directo y WhatsApp
     await entry("2026-11-18T14:00:00Z", "a4", "direct", null);
     await entry("2026-11-18T14:05:00Z", "a5", "messaging", "whatsapp");
-    // Hoy (dia abierto, en vivo): Instagram, sin atribucion, y un evento anterior a D33 (entry ausente = entrada) de email
+    // Hoy (dia abierto, en vivo): Instagram, sin canal (cuenta como directo, D42), y un evento anterior a D33 (entry ausente = entrada) de email
     await entry("2026-11-23T14:00:00Z", "a6", "paid_social", "instagram");
     await entry("2026-11-23T14:05:00Z", "a7", null, null);
     await w.event("a", "2026-11-23T14:10:00Z", { visitor: "a8", channel: "email", platform: null });
@@ -106,7 +106,7 @@ describe("D39 · series por origen para las barras apiladas", () => {
     expect(table(dto.seriesBySource!)).toMatchObject({
       "2026-11-17": { instagram: 2, google: 1 },
       "2026-11-18": { direct: 1, whatsapp: 1 },
-      "2026-11-23": { instagram: 1, unattributed: 1, email: 1 },
+      "2026-11-23": { instagram: 1, direct: 1, email: 1 },
     });
     // Mismos periodos que `series` y la suma de las barras = Visitas (D33), periodo por periodo.
     expect(dto.seriesBySource!.map((p) => p.period)).toEqual(dto.series.map((p) => p.period));
@@ -124,11 +124,11 @@ describe("D39 · series por origen para las barras apiladas", () => {
     const weekly = (await overview("from=2026-11-17&to=2026-11-23&granularity=week")).dto;
     expect(table(weekly.seriesBySource!)).toMatchObject({
       "2026-11-16": { instagram: 2, google: 1, direct: 1, whatsapp: 1 },
-      "2026-11-23": { instagram: 1, unattributed: 1, email: 1 },
+      "2026-11-23": { instagram: 1, direct: 1, email: 1 },
     });
     const monthly = (await overview("from=2026-11-17&to=2026-11-23&granularity=month")).dto;
     expect(table(monthly.seriesBySource!)).toEqual({
-      "2026-11-01": { instagram: 3, google: 1, direct: 1, whatsapp: 1, unattributed: 1, email: 1 },
+      "2026-11-01": { instagram: 3, google: 1, direct: 2, whatsapp: 1, email: 1 },
     });
     expect(monthly.series[0]!.visits).toBe(8);
   });
@@ -170,7 +170,7 @@ describe("D39 · series por origen para las barras apiladas", () => {
       ["email", null, 4],
       ["referral", "other", 3], // other_utm
       ["direct", null, 2],
-      [null, null, 1], // unattributed
+      [null, null, 1], // sin canal: cuenta como directo (D42)
     ];
     let n = 0;
     for (const [channel, platform, count] of plan) {
@@ -198,7 +198,7 @@ describe("D39 · series por origen para las barras apiladas", () => {
       "email",
       "other",
     ]);
-    // other = other_utm (3) + direct (2) + unattributed (1) de hoy.
+    // other = other_utm (3) + direct (2 + 1 sin canal, D42) de hoy.
     expect(today.sources.at(-1)).toEqual({ source: "other", count: 6 });
     // El dia 20: `direct` quedo dentro de "Otras" (no se nombra una serie distinta por barra).
     const day20 = dto.seriesBySource!.find((p) => p.period === "2026-11-20")!;
@@ -256,7 +256,7 @@ describe("D39 · series por origen para las barras apiladas", () => {
       await seedViews();
       const day = (await listingMetrics("from=2026-11-17&to=2026-11-23&granularity=day")).dto;
       expect(table(day.detailViewsSeriesBySource!)).toMatchObject({
-        "2026-11-17": { instagram: 1, unattributed: 1 },
+        "2026-11-17": { instagram: 1, direct: 1 },
         "2026-11-18": { google: 1 },
         "2026-11-23": { instagram: 1 },
       });
@@ -270,12 +270,12 @@ describe("D39 · series por origen para las barras apiladas", () => {
       const week = (await listingMetrics("from=2026-11-17&to=2026-11-23&granularity=week")).dto;
       expect(week.range.granularity).toBe("week");
       expect(table(week.detailViewsSeriesBySource!)).toEqual({
-        "2026-11-16": { instagram: 1, unattributed: 1, google: 1 },
+        "2026-11-16": { instagram: 1, direct: 1, google: 1 },
         "2026-11-23": { instagram: 1 },
       });
       const month = (await listingMetrics("from=2026-11-17&to=2026-11-23&granularity=month")).dto;
       expect(table(month.detailViewsSeriesBySource!)).toEqual({
-        "2026-11-01": { instagram: 2, unattributed: 1, google: 1 },
+        "2026-11-01": { instagram: 2, direct: 1, google: 1 },
       });
     });
 

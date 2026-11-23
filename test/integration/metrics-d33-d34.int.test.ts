@@ -448,9 +448,10 @@ describe("D33 y D34 · visitas, paginas vistas y metricas por publicacion", () =
       });
       expect(dto.range.hasPendingDays).toBeUndefined();
       expect(dto.byChannel).toEqual([
-        { channel: null, detailViews: 2, leads: 1 },
-        { channel: "direct", detailViews: 1, leads: 2 },
+        // D42: las vistas sin canal cuentan como directo; el lead cargado a mano queda aparte (`null`).
+        { channel: "direct", detailViews: 3, leads: 2 },
         { channel: "organic_social", detailViews: 1, leads: 1 },
+        { channel: null, detailViews: 0, leads: 1 },
       ]);
       expect(dto.byCampaign).toEqual([
         { campaign: null, detailViews: 3, leads: 3 },
@@ -550,7 +551,7 @@ describe("D33 y D34 · visitas, paginas vistas y metricas por publicacion", () =
       expect([404, 422]).toContain(res.status);
     });
 
-    it("D34 · la ingesta real atribuye property_view con signals a la campania de la entrada; sin signals queda sin atribuir (vivo == resumen)", async () => {
+    it("D34 · la ingesta real atribuye property_view con signals a la campania de la entrada; sin signals cuenta como directo (D42; vivo == resumen)", async () => {
       const signals = { utm: { source: "instagram", medium: "social", campaign: "Verano" } };
       const view = (extra: Record<string, unknown> = {}) => ({
         type: "property_view",
@@ -574,7 +575,7 @@ describe("D33 y D34 · visitas, paginas vistas y metricas por publicacion", () =
       ).toBe(204);
       const expected = [
         { channel: "organic_social", detailViews: 2, leads: 0 },
-        { channel: null, detailViews: 1, leads: 0 },
+        { channel: "direct", detailViews: 1, leads: 0 }, // D42: sin signals cuenta como directo
       ];
       const live = await listingMetrics(listingA, "preset=last_7_days");
       expect(live.byChannel).toEqual(expected);

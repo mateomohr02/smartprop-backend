@@ -167,6 +167,9 @@ function main(): void {
       inventory: {
         writePerTenantPerMinute: env.INVENTORY_WRITE_RATE_LIMIT_TENANT_PER_MINUTE,
         writePerUserPerMinute: env.INVENTORY_WRITE_RATE_LIMIT_USER_PER_MINUTE,
+        // Las URLs de los medios del panel (ficha, listados) salen de la MISMA cuenta que sube las fotos. Sin esto
+        // quedaba el marcador de desarrollo y las imagenes del panel no cargaban.
+        ...(env.CLOUDINARY_CLOUD_NAME ? { mediaCloudName: env.CLOUDINARY_CLOUD_NAME } : {}),
       },
       publicSite: {
         // Secreto PROPIO (PUBLIC_LOCATION_SECRET), no derivado de otra clave: fija la grilla de la ubicacion aproximada.
