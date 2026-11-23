@@ -51,6 +51,8 @@ export interface AggregateParams {
  *
  * `entries`: visitas que empezaron en esa pagina = `page_view` con atribucion (solo el evento de entrada la lleva).
  * La atribucion ya la clasifico la ingesta: aca se agrupa tal cual, sin reclasificar.
+ * `visits` (D33): entradas al sitio = `page_view` con `entry` verdadero o AUSENTE (`NULL`: eventos anteriores a D33, que
+ * no se pueden distinguir y cuentan como entradas). Es el numero de "Visitas" del panel; `count` son las "Paginas vistas".
  */
 export function eventAggregateSelect(windows: string, p: AggregateParams): string {
   return `SELECT e."tenantId", w."day", e."eventType", e."pageType", e."section",
@@ -58,7 +60,8 @@ export function eventAggregateSelect(windows: string, p: AggregateParams): strin
                  e."device", e."locale", e."country", e."region",
                  count(*)::int AS "count",
                  count(DISTINCT e."visitorDayHash")::int AS "uniqueVisitors",
-                 (count(*) FILTER (WHERE e."eventType" = 'page_view' AND e."channel" IS NOT NULL))::int AS "entries"
+                 (count(*) FILTER (WHERE e."eventType" = 'page_view' AND e."channel" IS NOT NULL))::int AS "entries",
+                 (count(*) FILTER (WHERE e."eventType" = 'page_view' AND e."entry" IS NOT FALSE))::int AS "visits"
           FROM ${windows}
           JOIN "MetricEvent" e ON e."tenantId" = ${p.tenant}::uuid
            AND e."occurredAt" >= w."windowStart" AND e."occurredAt" < w."windowEnd"
@@ -77,7 +80,7 @@ export const manyWindows = (days: string, starts: string, ends: string): string 
   `unnest(${days}::date[], ${starts}::timestamptz[], ${ends}::timestamptz[]) AS w("day", "windowStart", "windowEnd")`;
 
 const SUMMARY_COLUMNS = `"tenantId", "day", "eventType", "pageType", "section", "entityId", "channel", "platform",
-  "campaign", "device", "locale", "country", "region", "count", "uniqueVisitors", "entries"`;
+  "campaign", "device", "locale", "country", "region", "count", "uniqueVisitors", "entries", "visits"`;
 
 /**
  * Cabecera `WITH "ms" AS (...)` con el resumen de metricas del rango: las filas de `MetricSummary` de los dias ya

@@ -1,4 +1,7 @@
 import request from "supertest";
+import { ListingImpressionDayModel } from "../../src/db/models/index.js";
+import { TenantGuardError } from "../../src/db/tenant-guard.js";
+import { withTenantContext } from "../../src/shared/tenancy/index.js";
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
 import { expectSqlState, inContext } from "../../test-utils/db-context.js";
 import {
@@ -141,6 +144,7 @@ describe("aislamiento · resumen y panel de metricas (M6-03)", () => {
     "MetricSummary",
     "SearchSummary",
     "MetricSummaryDay",
+    "ListingImpressionDay",
     "SearchEvent",
     "MetricRejection",
   ] as const;
@@ -190,7 +194,12 @@ describe("aislamiento · resumen y panel de metricas (M6-03)", () => {
   });
 
   it("SEC-10: sin app.tenant_id el rol app no ve resumenes ni marcadores, aunque tengan datos", async () => {
-    for (const table of ["MetricSummary", "SearchSummary", "MetricSummaryDay"] as const) {
+    for (const table of [
+      "MetricSummary",
+      "SearchSummary",
+      "MetricSummaryDay",
+      "ListingImpressionDay",
+    ] as const) {
       const { rows } = await world.migrator.query<{ n: string }>(
         `SELECT count(*) AS n FROM "${table}"`,
       );
@@ -326,5 +335,131 @@ describe("aislamiento · resumen y panel de metricas (M6-03)", () => {
       .set("Authorization", `Bearer ${world.superadminToken()}`);
     expect([401, 403]).toContain(res.status);
     expect(res.text).not.toContain(world.seed.a.metricCampaign);
+  });
+});
+
+describe("aislamiento · apariciones por publicacion (D34, ListingImpressionDay)", () => {
+  const impressions = async (key: TenantKey) =>
+    (
+      await world.migrator.query<{ listingId: string; count: number }>(
+        `SELECT "listingId", "count" FROM "ListingImpressionDay" WHERE "tenantId" = $1 ORDER BY "day"`,
+        [tenantId(key)],
+      )
+    ).rows;
+  const impressionEvent = (listingIds: string[]) => ({
+    events: [{ type: "search_impression", pageType: "listing", locale: "es", listingIds }],
+    context: { userAgent: UA },
+  });
+
+  it("la tabla nace con RLS ENABLE + FORCE y una sola politica (la de tenant): ni superadmin ni system", async () => {
+    const rls = await world.migrator.query<{ rls: boolean; force: boolean }>(
+      `SELECT relrowsecurity AS rls, relforcerowsecurity AS force FROM pg_class
+        WHERE relname = 'ListingImpressionDay' AND relkind = 'r'`,
+    );
+    expect(rls.rows).toEqual([{ rls: true, force: true }]);
+    const policies = await world.migrator.query<{ policyname: string }>(
+      `SELECT policyname FROM pg_policies WHERE tablename = 'ListingImpressionDay'`,
+    );
+    expect(policies.rows.map((p) => p.policyname)).toEqual(["tenant_isolation"]);
+  });
+
+  it("SEC-01 · A solo lee lo suyo; no puede insertar ni modificar ni borrar filas de B (RLS, aun sin guard)", async () => {
+    const seededB = await impressions("b");
+    expect(seededB.length).toBeGreaterThan(0);
+    await inContext(world.appClient, { tenantId: tenantId("a") }, async (c) => {
+      const visible = await c.query<{ tenantId: string }>(
+        `SELECT "tenantId" FROM "ListingImpressionDay"`,
+      );
+      expect(visible.rows.length).toBeGreaterThan(0);
+      expect(visible.rows.every((row) => row.tenantId === tenantId("a"))).toBe(true);
+      expect(
+        (
+          await c.query(`UPDATE "ListingImpressionDay" SET "count" = 1 WHERE "tenantId" = $1`, [
+            tenantId("b"),
+          ])
+        ).rowCount,
+      ).toBe(0);
+    });
+    await inContext(world.appClient, { tenantId: tenantId("a") }, async (c) => {
+      await expectSqlState(
+        c.query(
+          `INSERT INTO "ListingImpressionDay" ("tenantId","listingId","day","count") VALUES ($1,$2,CURRENT_DATE,5)`,
+          [tenantId("b"), world.seed.b.listingId],
+        ),
+        "42501",
+      );
+    });
+    await inContext(world.appClient, { tenantId: tenantId("a") }, async (c) => {
+      await expectSqlState(c.query(`DELETE FROM "ListingImpressionDay"`), "42501");
+    });
+    expect(await impressions("b")).toEqual(seededB);
+  });
+
+  it("el guard del ORM lanza si la consulta no lleva tenantId (o lleva el de otro tenant)", async () => {
+    await withTenantContext(world.sequelize, tenantId("a"), async () => {
+      await expect(ListingImpressionDayModel.findAll({})).rejects.toBeInstanceOf(TenantGuardError);
+      await expect(
+        ListingImpressionDayModel.findAll({ where: { tenantId: tenantId("b") } }),
+      ).rejects.toBeInstanceOf(TenantGuardError);
+      const own = await ListingImpressionDayModel.findAll({ where: { tenantId: tenantId("a") } });
+      expect(own.map((row) => row.listingId)).toEqual([world.seed.a.listingId]);
+    });
+  });
+
+  it("SEC-02 · la ingesta con ids de publicaciones de B firmada por A se descarta sin error y B no cambia", async () => {
+    const before = await snapshotTenant(world.migrator, tenantId("b"));
+    const seededA = await impressions("a");
+    const res = await post(
+      EVENTS,
+      impressionEvent([world.seed.b.listingId, world.seed.a.listingId]),
+    );
+    expect(res.status).toBe(204);
+    const afterA = await impressions("a");
+    // Solo la publicacion de A sumo (una fila nueva o el incremento de hoy); la de B no aparece en A.
+    expect(afterA.every((row) => row.listingId === world.seed.a.listingId)).toBe(true);
+    expect(afterA.reduce((sum, row) => sum + row.count, 0)).toBe(
+      seededA.reduce((sum, row) => sum + row.count, 0) + 1,
+    );
+    expect(diffSnapshots(before, await snapshotTenant(world.migrator, tenantId("b")))).toEqual([]);
+    // Y al reves: la firma de B con la publicacion de A tampoco suma en A.
+    const beforeA = await impressions("a");
+    expect(
+      (await post(EVENTS, impressionEvent([world.seed.a.listingId]), { as: "b" })).status,
+    ).toBe(204);
+    expect(await impressions("a")).toEqual(beforeA);
+  });
+
+  it("los filtros publicos de D32 nunca devuelven publicaciones de otro tenant (mismo catalogo global, mismo slug)", async () => {
+    const path = "/api/v1/public/listings";
+    const get = (query: string, as: TenantKey) => {
+      const url = `${path}?${query}`;
+      const headers = world.signedHeaders({
+        method: "GET",
+        url,
+        declaredTenantId: tenantId(as),
+        signWith: as,
+      });
+      let req = request(world.app).get(url);
+      for (const [name, value] of Object.entries(headers)) req = req.set(name, value);
+      return req;
+    };
+    // La comodidad sembrada ("seed-comodidad") la tienen las publicaciones de A y de B.
+    for (const query of [
+      "amenities=seed-comodidad",
+      "bathrooms=1",
+      "totalM2Min=1",
+      "expensesMax=999999999",
+    ]) {
+      const res = await get(query, "a");
+      expect(res.status, query).toBe(200);
+      const ids = (res.body.data.items as Array<{ id: string }>).map((item) => item.id);
+      expect(ids, query).not.toContain(world.seed.b.listingId);
+      expect(res.text, query).not.toContain(world.seed.b.listingId);
+      const own = await get(query, "b");
+      const ownIds = (own.body.data.items as Array<{ id: string }>).map((item) => item.id);
+      expect(ownIds, query).not.toContain(world.seed.a.listingId);
+    }
+    const map = await get("amenities=seed-comodidad", "a");
+    expect(map.text).not.toContain(world.seed.b.listingId);
   });
 });

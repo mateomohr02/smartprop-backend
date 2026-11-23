@@ -28,12 +28,16 @@ interface FakeRepoOptions {
   recent?: RecentVisitorEvent[];
   searchKeys?: string[];
   ownHosts?: string[];
+  /** Publicaciones `published` del tenant de la firma (D34): las unicas que cuentan apariciones. */
+  published?: string[];
+  timezone?: string;
 }
 
 function fakeRepo(options: FakeRepoOptions = {}) {
   const events: MetricEventInsert[] = [];
   const searches: SearchEventInsert[] = [];
   const rejections: RejectionCounts[] = [];
+  const impressions: Array<{ day: string; counts: Map<string, number> }> = [];
   const calls: string[] = [];
   const repository: MetricIngestRepository = {
     lockVisitor: () => {
@@ -64,8 +68,15 @@ function fakeRepo(options: FakeRepoOptions = {}) {
       calls.push("ownHosts");
       return Promise.resolve(options.ownHosts ?? []);
     },
+    tenantTimezone: () => Promise.resolve(options.timezone ?? "America/Argentina/Cordoba"),
+    publishedListingIds: (_tenant, ids) =>
+      Promise.resolve(ids.filter((id) => (options.published ?? []).includes(id))),
+    addImpressions: (_tenant, day, counts) => {
+      impressions.push({ day, counts: new Map(counts) });
+      return Promise.resolve();
+    },
   };
-  return { repository, events, searches, rejections, calls };
+  return { repository, events, searches, rejections, impressions, calls };
 }
 
 const fixedSalts: DailySaltProvider = {

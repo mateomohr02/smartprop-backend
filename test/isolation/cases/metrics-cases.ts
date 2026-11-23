@@ -28,6 +28,11 @@ export const METRICS_PANEL_CASES: Record<string, RouteCase> = {
   "GET /api/v1/metrics/listings/:id/funnel": panelMetrics({
     params: (world) => ({ id: { own: world.seed.a.listingId, foreign: world.seed.b.listingId } }),
   }),
+  // D34: metricas de UNA publicacion. La de B responde 404 identico a un id inexistente; la propia trae lo de A.
+  "GET /api/v1/metrics/listings/:id": panelMetrics({
+    params: (world) => ({ id: { own: world.seed.a.listingId, foreign: world.seed.b.listingId } }),
+    expectOwnMarkers: (world) => [world.seed.a.listingId],
+  }),
   "GET /api/v1/metrics/leads": panelMetrics(),
   "GET /api/v1/metrics/searches/unmet": panelMetrics(),
   "GET /api/v1/metrics/rejections": panelMetrics(),

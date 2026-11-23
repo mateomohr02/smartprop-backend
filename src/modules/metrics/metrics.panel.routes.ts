@@ -1,5 +1,6 @@
 import {
   METRICS_FEATURES,
+  MetricsListingQuerySchema,
   MetricsPresetSchema,
   MetricsRangeQuerySchema,
   MetricsRangeSchema,
@@ -162,6 +163,21 @@ export function registerMetricsPanelRoutes(
           res,
           200,
           await service.listingFunnel(String(req.params.id), query<MetricsRange>(res)),
+        );
+      }),
+    })
+    .defineRoute({
+      // D34: ficha de la propiedad. Todos los roles (D10) y sin feature de plan, como `overview`.
+      method: "get",
+      path: "/api/v1/metrics/listings/:id",
+      surface: "panel",
+      resource: { param: "id", model: "Listing" },
+      middlewares: [...readLimits, rangeQuery(MetricsListingQuerySchema, deps.clock)],
+      handler: catchAsync(async (req, res) => {
+        sendResponse(
+          res,
+          200,
+          await service.listingMetrics(String(req.params.id), query<MetricsRange>(res)),
         );
       }),
     })

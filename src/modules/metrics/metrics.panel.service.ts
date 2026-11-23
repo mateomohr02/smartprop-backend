@@ -1,5 +1,6 @@
 import {
   METRICS_FEATURES,
+  MAX_LISTING_CAMPAIGN_ROWS,
   MAX_TOP_LISTINGS,
   METRIC_REJECTION_REASONS,
   UNMET_DEMAND_BASE_LIMIT,
@@ -14,6 +15,7 @@ import {
   type MetricsAccess,
   type MetricsGranularity,
   type MetricsLeadsDto,
+  type MetricsListingDto,
   type MetricsListingFunnelDto,
   type MetricsOverviewDto,
   type MetricsRange,
@@ -152,7 +154,7 @@ export function createMetricsPanelService(deps: MetricsPanelDeps) {
       const window = windowOf(query, timezone);
       const live = await openWindows(tenantId, query, timezone);
       const open = live.windows;
-      const [views, visitors, leads, intent, top, access] = await Promise.all([
+      const [views, visitors, leads, intent, top, access, byPage] = await Promise.all([
         repository.dailyViews(tenantId, query.from, query.to, open),
         repository.dailyVisitors(tenantId, query.from, query.to, open),
         repository.leadsPerDay(tenantId, timezone, window.start, window.end),
@@ -172,6 +174,7 @@ export function createMetricsPanelService(deps: MetricsPanelDeps) {
         ),
         repository.topListings(tenantId, query.from, query.to, MAX_TOP_LISTINGS, open),
         accessFor(session),
+        repository.pageViewsByPage(tenantId, query.from, query.to, open),
       ]);
       const titles = await repository.listingTitles(
         tenantId,
@@ -181,24 +184,30 @@ export function createMetricsPanelService(deps: MetricsPanelDeps) {
       const series = new Map<DayKey, MetricsSeriesPoint>(
         periodsOf(query.from, query.to, query.granularity).map((period) => [
           period,
-          { period, pageViews: 0, uniqueVisitors: 0, leads: 0 },
+          { period, visits: 0, pageViews: 0, uniqueVisitors: 0, leads: 0 },
         ]),
       );
-      const add = (day: DayKey, field: "pageViews" | "uniqueVisitors" | "leads", n: number) => {
+      type SeriesField = "visits" | "pageViews" | "uniqueVisitors" | "leads";
+      const add = (day: DayKey, field: SeriesField, n: number) => {
         const point = series.get(periodStart(day, query.granularity));
-        if (point) point[field] += n;
+        if (point) point[field] = (point[field] ?? 0) + n;
       };
-      for (const row of views) add(row.day, "pageViews", row.pageViews);
+      for (const row of views) {
+        add(row.day, "pageViews", row.pageViews);
+        add(row.day, "visits", row.visits);
+      }
       for (const row of visitors) add(row.day, "uniqueVisitors", row.uniqueVisitors);
       for (const row of leads) add(row.day, "leads", row.leads);
       const points = [...series.values()];
-      const sum = (field: "pageViews" | "uniqueVisitors" | "leads"): number =>
-        points.reduce((total, point) => total + point[field], 0);
+      const sum = (field: SeriesField): number =>
+        points.reduce((total, point) => total + (point[field] ?? 0), 0);
       const count = (type: string): number => intent.get(type) ?? 0;
 
       return {
         range: rangeDto(query, timezone, query.granularity, live.truncated),
         totals: {
+          // D33: "Visitas" = entradas al sitio; "Paginas vistas" = todos los `page_view`.
+          visits: sum("visits"),
           pageViews: sum("pageViews"),
           uniqueVisitors: sum("uniqueVisitors"),
           leads: sum("leads"),
@@ -216,7 +225,49 @@ export function createMetricsPanelService(deps: MetricsPanelDeps) {
           title: titles.get(item.listingId) ?? null,
           views: item.views,
         })),
+        pageViewsByPage: byPage.map((row) => ({
+          pageType: row.pageType,
+          pageViews: row.pageViews,
+          uniqueVisitors: row.uniqueVisitors,
+        })),
         access,
+      };
+    },
+
+    /**
+     * `GET /metrics/listings/:id` (D34, ficha de la propiedad): apariciones en resultados, vistas del detalle, unicos,
+     * consultas y desglose por canal y campania. En tiempo real como el resto; mismo acceso (todos los roles, D10).
+     * 404 si la publicacion no es del tenant. RT-12 no aplica: el desglose no cruza geografia.
+     */
+    async listingMetrics(listingId: string, query: MetricsRange): Promise<MetricsListingDto> {
+      const tenantId = requireTenantId();
+      const listing = await ListingModel.findOne({ where: { id: listingId, tenantId } });
+      if (!listing) throw notFound();
+      const { timezone } = await loadTenantInfo();
+      const window = windowOf(query, timezone);
+      const live = await openWindows(tenantId, query, timezone);
+      const counts = await repository.listingMetrics(
+        tenantId,
+        listingId,
+        query.from,
+        query.to,
+        window.start,
+        window.end,
+        live.windows,
+      );
+      return {
+        range: rangeDto(query, timezone, "day", live.truncated),
+        listingId,
+        searchImpressions: counts.searchImpressions,
+        detailViews: counts.detailViews,
+        uniqueVisitors: counts.uniqueVisitors,
+        leads: counts.leads,
+        byChannel: counts.byChannel,
+        // "Sin campania" (`null`) siempre entra; el resto, las de mas vistas hasta el tope del contrato.
+        byCampaign: [
+          ...counts.byCampaign.filter((row) => row.campaign === null),
+          ...counts.byCampaign.filter((row) => row.campaign !== null),
+        ].slice(0, MAX_LISTING_CAMPAIGN_ROWS),
       };
     },
 

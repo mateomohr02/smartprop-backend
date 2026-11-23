@@ -126,3 +126,22 @@ Superficie `panel` (sesión; todos los roles del tenant, D10; recurso de otro te
 ## Rechazos del formulario de leads (M6-03, L03)
 
 El honeypot, Turnstile inválido o ausente y los límites de velocidad (por visitante y por contacto) suman a `MetricRejection` con los motivos `lead_honeypot`, `lead_turnstile` y `lead_rate_limited` (sin capa de D3). El 429 de un límite hace rollback de la transacción del pedido, así que se cuenta por un acumulador en memoria (`metrics.rejections.ts`) que descarga una transacción por tenant cada 5 s; es mejor esfuerzo (se pierde lo acumulado si el proceso cae antes de descargar; tope de 10.000 claves y 5 intentos por clave). El 503 por Cloudflare caído **no** es un rechazo y no se cuenta. **PEDIDO para contracts:** llevar esos tres motivos a `METRIC_REJECTION_REASONS`; mientras tanto `GET /rejections` los omite.
+
+## Visitas, apariciones y métricas por publicación (D33, D34; migración 053)
+
+- **Visitas = entradas (D33).** El beacon manda `entry` en cada `page_view`; la ingesta lo guarda en `MetricEvent.entry`
+  (`NULL`/ausente = entrada, igual que todo evento anterior a D33). `eventAggregateSelect` (compartido por el resumen y el
+  panel en vivo) calcula `visits` = `page_view` con `entry IS NOT FALSE`; `count` sigue siendo "páginas vistas".
+  `MetricSummary.visits` nace con `visits = count` en los `page_view` ya resumidos. El overview devuelve `totals.visits`,
+  `series[].visits` y `pageViewsByPage` (por `pageType`: D3 no guarda URLs; los únicos son la suma de los únicos diarios,
+  cota superior). Paridad vivo == resumen probada con el reloj cruzando el corte de día.
+- **Apariciones (D34).** `search_impression` NO se guarda como evento: pasa los mismos filtros que el resto (bot, frecuencia,
+  duplicado en el lote) y suma a `ListingImpressionDay` (tenant, publicación, día de `Tenant.timezone`, `count`) con `UPSERT`
+  incremental. Cada id se valida contra la base: solo cuentan publicaciones `published` del tenant de la firma; las demás se
+  descartan sin error ni rechazo. Es un agregado sin datos del visitante y permanente (como `MetricSummary`: no entra en la
+  retención de 30 días del crudo). No hay dedupe entre requests (una recarga de la página de resultados es una aparición real);
+  lo acotan el límite por IP y por tenant.
+- **`GET /metrics/listings/:id?from&to` (D34).** Todos los roles del tenant (D10), mismo rate limit de lectura, publicación de otro
+  tenant = 404. Las vistas del detalle por canal y campaña salen de `MetricSummary` + días abiertos en vivo (tope
+  `MAX_LIVE_OPEN_DAYS`, `range.hasPendingDays`). Solo el `page_view` de entrada lleva atribución (D3): las vistas internas del
+  detalle caen en "sin atribución".

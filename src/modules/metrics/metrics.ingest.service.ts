@@ -5,6 +5,7 @@ import {
   MAX_EVENTS_PER_BATCH,
   PublicSearchEventSchema,
   classifyTraffic,
+  toDayKey,
   utcDayKey,
   type BeaconEvent,
   type DayKey,
@@ -232,6 +233,7 @@ export function createMetricsIngestService(deps: MetricsIngestDeps) {
           section: null,
           listingId: null,
           postId: null,
+          entry: null,
           channel: null,
           platform: null,
           campaign: null,
@@ -311,10 +313,24 @@ export function createMetricsIngestService(deps: MetricsIngestDeps) {
     const ownHosts = needsOwnHosts ? await repository.ownHosts(tenantId) : [];
 
     const rows: MetricEventInsert[] = [];
+    // D34: apariciones en resultados. No son un evento crudo: se suman a un contador diario por publicacion.
+    const impressions: Array<readonly string[]> = [];
+    const seenImpressions = new Set<string>();
     for (const event of candidates) {
-      // Capa 4: frecuencia (eventos ya guardados en el ultimo minuto + los aceptados de este lote).
-      if (recent.length + rows.length >= config.visitorMaxEventsPerMinute) {
+      // Capa 4: frecuencia (eventos ya guardados en el ultimo minuto + los aceptados de este lote, de cualquier tipo).
+      if (recent.length + rows.length + impressions.length >= config.visitorMaxEventsPerMinute) {
         addRejection(rejected, "visitor_rate_exceeded");
+        continue;
+      }
+      if (event.type === "search_impression") {
+        // Misma pagina de resultados repetida en el mismo lote: se cuenta una vez.
+        const key = [...(event.listingIds ?? [])].sort().join(",");
+        if (seenImpressions.has(key)) {
+          addRejection(rejected, "duplicate");
+          continue;
+        }
+        seenImpressions.add(key);
+        impressions.push(event.listingIds ?? []);
         continue;
       }
       // Canal, plataforma y campania: solo el evento de entrada (el que trae `signals`).
@@ -330,6 +346,8 @@ export function createMetricsIngestService(deps: MetricsIngestDeps) {
         section: event.section ?? null,
         listingId: event.listingId ?? null,
         postId: event.postId ?? null,
+        // D33: solo `page_view`. Ausente = entrada (`null`, igual que los eventos anteriores a D33).
+        entry: event.type === "page_view" && event.entry !== undefined ? event.entry : null,
         channel: traffic?.channel ?? null,
         platform: traffic?.platform ?? null,
         campaign: traffic?.campaign ?? null,
@@ -350,7 +368,32 @@ export function createMetricsIngestService(deps: MetricsIngestDeps) {
       rows.push(row);
     }
     await repository.insertEvents(rows);
-    return rows.length;
+    await recordImpressions(tenantId, now, impressions);
+    return rows.length + impressions.length;
+  }
+
+  /**
+   * D34: suma las apariciones al contador diario (dia de `Tenant.timezone`). Cada id se valida contra la base: tiene que
+   * ser una publicacion `published` del tenant de la firma (el contexto, nunca el cuerpo); los demas se descartan EN
+   * SILENCIO (sin rechazo, sin error: no se le dice al visitante que el id existe en otro tenant). Un id repetido en dos
+   * paginas del mismo lote cuenta dos apariciones.
+   */
+  async function recordImpressions(
+    tenantId: string,
+    now: Date,
+    events: ReadonlyArray<readonly string[]>,
+  ): Promise<void> {
+    if (events.length === 0) return;
+    const valid = new Set(
+      await repository.publishedListingIds(tenantId, [...new Set(events.flat())]),
+    );
+    const counts = new Map<string, number>();
+    for (const ids of events) {
+      for (const id of ids) if (valid.has(id)) counts.set(id, (counts.get(id) ?? 0) + 1);
+    }
+    if (counts.size === 0) return;
+    const timezone = await repository.tenantTimezone(tenantId);
+    await repository.addImpressions(tenantId, toDayKey(now, timezone), counts);
   }
 }
 

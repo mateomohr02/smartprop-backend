@@ -30,6 +30,8 @@ export interface RawEventInput {
   section?: string | null;
   listingId?: string | null;
   postId?: string | null;
+  /** D33: solo `page_view`. Ausente o `null` = entrada (como los eventos anteriores a D33). */
+  entry?: boolean | null;
   channel?: string | null;
   platform?: string | null;
   campaign?: string | null;
@@ -123,7 +125,8 @@ export async function startMetricsPanelWorld(options: {
   const clear = async (): Promise<void> => {
     await h.migrator.query(
       `DELETE FROM "MetricEvent"; DELETE FROM "SearchEvent"; DELETE FROM "MetricRejection";
-       DELETE FROM "MetricSummary"; DELETE FROM "SearchSummary"; DELETE FROM "MetricSummaryDay";`,
+       DELETE FROM "MetricSummary"; DELETE FROM "SearchSummary"; DELETE FROM "MetricSummaryDay";
+       DELETE FROM "ListingImpressionDay";`,
     );
   };
   await prepare();
@@ -169,8 +172,8 @@ export async function startMetricsPanelWorld(options: {
       const eventType = input.eventType ?? "page_view";
       await q(
         `INSERT INTO "MetricEvent" ("id","tenantId","day","eventType","pageType","section","listingId","postId","channel",
-           "platform","campaign","device","locale","country","region","visitorDayHash","occurredAt")
-         VALUES ($1,$2,($3::timestamptz AT TIME ZONE 'UTC')::date,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$3::timestamptz)`,
+           "platform","campaign","device","locale","country","region","visitorDayHash","occurredAt","entry")
+         VALUES ($1,$2,($3::timestamptz AT TIME ZONE 'UTC')::date,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$3::timestamptz,$17)`,
         [
           randomUUID(),
           tenantId[tenant],
@@ -188,6 +191,7 @@ export async function startMetricsPanelWorld(options: {
           input.country === undefined ? "AR" : input.country,
           input.region === undefined ? "S" : input.region,
           hashOf(input.visitor ?? "visitante-1"),
+          input.entry ?? null,
         ],
       );
     },

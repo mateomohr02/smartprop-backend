@@ -84,13 +84,13 @@ describe("metricas en tiempo real (D3, MET-06)", () => {
 
     const dto = await overview("from=2026-11-10&to=2026-11-14");
     expect(dto.series).toEqual([
-      { period: "2026-11-10", pageViews: 2, uniqueVisitors: 2, leads: 0 },
-      { period: "2026-11-11", pageViews: 1, uniqueVisitors: 1, leads: 0 },
-      { period: "2026-11-12", pageViews: 0, uniqueVisitors: 0, leads: 0 },
-      { period: "2026-11-13", pageViews: 0, uniqueVisitors: 0, leads: 0 },
-      { period: "2026-11-14", pageViews: 3, uniqueVisitors: 2, leads: 0 },
+      { period: "2026-11-10", visits: 2, pageViews: 2, uniqueVisitors: 2, leads: 0 },
+      { period: "2026-11-11", visits: 1, pageViews: 1, uniqueVisitors: 1, leads: 0 },
+      { period: "2026-11-12", visits: 0, pageViews: 0, uniqueVisitors: 0, leads: 0 },
+      { period: "2026-11-13", visits: 0, pageViews: 0, uniqueVisitors: 0, leads: 0 },
+      { period: "2026-11-14", visits: 3, pageViews: 3, uniqueVisitors: 2, leads: 0 },
     ]);
-    expect(dto.totals).toEqual({ pageViews: 6, uniqueVisitors: 5, leads: 0 });
+    expect(dto.totals).toEqual({ visits: 6, pageViews: 6, uniqueVisitors: 5, leads: 0 });
     // Un rango solo de dias resumidos no cambia: no mira el crudo.
     expect((await overview("from=2026-11-10&to=2026-11-11")).totals.pageViews).toBe(3);
   });

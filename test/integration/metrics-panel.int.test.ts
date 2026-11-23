@@ -238,11 +238,11 @@ describe("panel de metricas (M6-03)", () => {
         timezone: CORDOBA,
       });
       expect(dto.series).toEqual([
-        { period: "2026-11-10", pageViews: 3, uniqueVisitors: 2, leads: 1 },
-        { period: "2026-11-11", pageViews: 2, uniqueVisitors: 2, leads: 2 },
-        { period: "2026-11-12", pageViews: 0, uniqueVisitors: 0, leads: 1 },
+        { period: "2026-11-10", visits: 3, pageViews: 3, uniqueVisitors: 2, leads: 1 },
+        { period: "2026-11-11", visits: 2, pageViews: 2, uniqueVisitors: 2, leads: 2 },
+        { period: "2026-11-12", visits: 0, pageViews: 0, uniqueVisitors: 0, leads: 1 },
       ]);
-      expect(dto.totals).toEqual({ pageViews: 5, uniqueVisitors: 4, leads: 4 });
+      expect(dto.totals).toEqual({ visits: 5, pageViews: 5, uniqueVisitors: 4, leads: 4 });
       expect(dto.contactIntent).toEqual({
         whatsappClicks: 1,
         phoneClicks: 0,
@@ -263,13 +263,13 @@ describe("panel de metricas (M6-03)", () => {
       );
       // 10/11/2026 es martes: la semana empieza el lunes 9.
       expect(week.series).toEqual([
-        { period: "2026-11-09", pageViews: 5, uniqueVisitors: 4, leads: 4 },
+        { period: "2026-11-09", visits: 5, pageViews: 5, uniqueVisitors: 4, leads: 4 },
       ]);
       const month = MetricsOverviewDtoSchema.parse(
         data(await w.get("ownerA", `/api/v1/metrics/overview?${RANGE}&granularity=month`)),
       );
       expect(month.series).toEqual([
-        { period: "2026-11-01", pageViews: 5, uniqueVisitors: 4, leads: 4 },
+        { period: "2026-11-01", visits: 5, pageViews: 5, uniqueVisitors: 4, leads: 4 },
       ]);
     });
 
@@ -334,8 +334,8 @@ describe("panel de metricas (M6-03)", () => {
       const b = MetricsOverviewDtoSchema.parse(
         data(await w.get("ownerB", `/api/v1/metrics/overview?${RANGE}`)),
       );
-      expect(a.totals).toEqual({ pageViews: 5, uniqueVisitors: 4, leads: 4 });
-      expect(b.totals).toEqual({ pageViews: 1, uniqueVisitors: 1, leads: 1 });
+      expect(a.totals).toEqual({ visits: 5, pageViews: 5, uniqueVisitors: 4, leads: 4 });
+      expect(b.totals).toEqual({ visits: 1, pageViews: 1, uniqueVisitors: 1, leads: 1 });
     });
 
     it("no expone datos personales ni el hash del visitante", async () => {

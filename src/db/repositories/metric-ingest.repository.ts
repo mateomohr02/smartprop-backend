@@ -8,6 +8,7 @@ import {
 } from "@smartprop/shared";
 import { Op, QueryTypes, type Sequelize } from "sequelize";
 import { requireContext } from "../../shared/tenancy/index.js";
+import { ListingModel } from "../models/listing.model.js";
 import { MetricEventModel } from "../models/metric-event.model.js";
 import { SearchEventModel } from "../models/search-event.model.js";
 import { TenantModel } from "../models/tenant.model.js";
@@ -37,6 +38,7 @@ export type MetricEventInsert = Pick<
   | "section"
   | "listingId"
   | "postId"
+  | "entry"
   | "channel"
   | "platform"
   | "campaign"
@@ -98,6 +100,15 @@ export interface MetricIngestRepository {
   recordRejections(tenantId: string, day: DayKey, counts: RejectionCounts): Promise<void>;
   /** Dominio del tenant (sin esquema) para no tomar un referrer interno como origen. */
   ownHosts(tenantId: string): Promise<string[]>;
+  /** `Tenant.timezone`: el dia de los contadores de apariciones (D34) es el del calendario del tenant. */
+  tenantTimezone(tenantId: string): Promise<string>;
+  /**
+   * D34: de `ids`, los que son publicaciones `published` DEL TENANT (el tenant sale del contexto, nunca de los ids). Una
+   * publicacion de otro tenant, pausada, cerrada, en borrador o inexistente no vuelve.
+   */
+  publishedListingIds(tenantId: string, ids: readonly string[]): Promise<string[]>;
+  /** D34: suma `count` apariciones por publicacion al contador del dia (`UPSERT` incremental, una fila por dia). */
+  addImpressions(tenantId: string, day: DayKey, counts: ReadonlyMap<string, number>): Promise<void>;
 }
 
 export function createMetricIngestRepository(sequelize: Sequelize): MetricIngestRepository {
@@ -158,6 +169,42 @@ export function createMetricIngestRepository(sequelize: Sequelize): MetricIngest
           },
         );
       }
+    },
+
+    async tenantTimezone(tenantId) {
+      const tenant = await TenantModel.findOne({
+        where: { id: tenantId },
+        attributes: ["timezone"],
+      });
+      return tenant?.timezone ?? "UTC";
+    },
+
+    async publishedListingIds(tenantId, ids) {
+      if (ids.length === 0) return [];
+      const rows = await ListingModel.findAll({
+        where: { tenantId, id: { [Op.in]: [...ids] }, status: "published" },
+        attributes: ["id"],
+        raw: true,
+      });
+      return (rows as unknown as Array<{ id: string }>).map((row) => row.id);
+    },
+
+    async addImpressions(tenantId, day, counts) {
+      if (counts.size === 0) return;
+      const ids = [...counts.keys()];
+      // Una sentencia: sin SELECT previo y sin carrera entre replicas (la fila se crea o se incrementa en la base).
+      await sequelize.query(
+        `INSERT INTO "ListingImpressionDay" ("tenantId", "listingId", "day", "count")
+         SELECT $1::uuid, x."id", $2::date, x."n"
+         FROM unnest($3::uuid[], $4::integer[]) AS x("id", "n")
+         ON CONFLICT ("tenantId", "listingId", "day")
+         DO UPDATE SET "count" = "ListingImpressionDay"."count" + EXCLUDED."count", "updatedAt" = now()`,
+        {
+          bind: [tenantId, day, ids, ids.map((id) => counts.get(id)!)],
+          type: QueryTypes.INSERT,
+          transaction: requireContext().transaction,
+        },
+      );
     },
 
     async ownHosts(tenantId) {

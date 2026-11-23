@@ -5,8 +5,10 @@ import {
   type LeadSource,
   type ListingOperation,
   type MetricDimension,
+  type MetricPageType,
   type PriceCurrency,
   type SearchBedroomsBucket,
+  type TrafficChannel,
 } from "@smartprop/shared";
 import { QueryTypes, type Sequelize } from "sequelize";
 import { requireContext } from "../../shared/tenancy/index.js";
@@ -48,6 +50,15 @@ const LEAD_COLUMNS: Partial<Record<MetricDimension, string>> = {
   locale: "locale",
 };
 
+/**
+ * Visitantes unicos de un dia sobre las filas de `"ms"` de un mismo grupo (`GROUP BY "day", ...`). El resumen guarda unicos
+ * por fila fina (el evento de ENTRADA lleva atribucion y las vistas internas no, asi que un visitante puede estar en dos
+ * filas): no se pueden deduplicar entre filas. Se SUMAN (cota superior: solo cuenta dos veces a quien entro por esa pagina
+ * y la volvio a ver el mismo dia) y se topean con las vistas del grupo. Lo mismo vale para el dia abierto (en vivo) y el
+ * resumido: es la regla de `metric-aggregate.sql.ts` aplicada sobre `"ms"`.
+ */
+const DAILY_UNIQUE_SQL = `LEAST(sum("uniqueVisitors"), sum("count"))`;
+
 /** Etiqueta con que se agrupan las campanias menos frecuentes (los parentesis no pasan la regex de campania: no choca). */
 export const OTHER_CAMPAIGNS = "(otros)";
 /** Campanias distintas que se muestran antes de agrupar el resto en "otros". */
@@ -58,6 +69,25 @@ export const TRAFFIC_FETCH_CAP = 5000;
 export interface DailyViews {
   day: DayKey;
   pageViews: number;
+  /** D33: entradas al sitio del dia. */
+  visits: number;
+}
+
+/** D33: paginas vistas por tipo de pagina (D3 no guarda URLs). `uniqueVisitors` es la suma de los unicos diarios. */
+export interface PageViewsByPage {
+  pageType: MetricPageType;
+  pageViews: number;
+  uniqueVisitors: number;
+}
+
+/** D34: metricas de UNA publicacion en un rango. `channel` y `campaign` nulos = sin atribucion. */
+export interface ListingMetricsCounts {
+  searchImpressions: number;
+  detailViews: number;
+  uniqueVisitors: number;
+  leads: number;
+  byChannel: Array<{ channel: TrafficChannel | null; detailViews: number; leads: number }>;
+  byCampaign: Array<{ campaign: string | null; detailViews: number; leads: number }>;
 }
 
 export interface DailyVisitors {
@@ -150,6 +180,23 @@ export interface MetricQueryRepository {
     to: DayKey,
     open: readonly OpenWindow[],
   ): Promise<DailyVisitors[]>;
+  /** D33: paginas vistas por tipo de pagina, de mas a menos vistas. */
+  pageViewsByPage(
+    tenantId: string,
+    from: DayKey,
+    to: DayKey,
+    open: readonly OpenWindow[],
+  ): Promise<PageViewsByPage[]>;
+  /** D34: metricas de una publicacion (`start`/`end`: ventana UTC del rango, para los leads). */
+  listingMetrics(
+    tenantId: string,
+    listingId: string,
+    from: DayKey,
+    to: DayKey,
+    start: Date,
+    end: Date,
+    open: readonly OpenWindow[],
+  ): Promise<ListingMetricsCounts>;
   /** Conteo por tipo de evento (solo los pedidos) en el rango. */
   eventCounts(
     tenantId: string,
@@ -291,7 +338,8 @@ export function createMetricQueryRepository(sequelize: Sequelize): MetricQueryRe
       const bind: unknown[] = [tenantId, from, to];
       const head = withSummarySource(open, bind);
       return select<DailyViews>(
-        `${head}SELECT "day"::text AS "day", sum("count")::float8 AS "pageViews"
+        `${head}SELECT "day"::text AS "day", sum("count")::float8 AS "pageViews",
+                sum("visits")::float8 AS "visits"
          FROM "ms"
          WHERE "tenantId" = $1::uuid AND "day" BETWEEN $2::date AND $3::date AND "eventType" = 'page_view'
          GROUP BY "day"`,
@@ -326,6 +374,105 @@ export function createMetricQueryRepository(sequelize: Sequelize): MetricQueryRe
          ${live}`,
         bind,
       );
+    },
+
+    async pageViewsByPage(tenantId, from, to, open) {
+      const bind: unknown[] = [tenantId, from, to];
+      const head = withSummarySource(open, bind);
+      // Unicos por dia y tipo de pagina: ver `DAILY_UNIQUE_SQL`. Se suman los dias (D3: no hay unicos de un rango).
+      return select<PageViewsByPage>(
+        `${head}SELECT "pageType", sum("count")::float8 AS "pageViews", sum("u")::float8 AS "uniqueVisitors" FROM (
+           SELECT "day", "pageType", sum("count") AS "count", ${DAILY_UNIQUE_SQL} AS "u"
+           FROM "ms"
+           WHERE "tenantId" = $1::uuid AND "day" BETWEEN $2::date AND $3::date
+             AND "eventType" = 'page_view' AND "pageType" IS NOT NULL
+           GROUP BY "day", "pageType"
+         ) d
+         GROUP BY "pageType" ORDER BY "pageViews" DESC, "pageType"`,
+        bind,
+      );
+    },
+
+    async listingMetrics(tenantId, listingId, from, to, start, end, open) {
+      const bind: unknown[] = [tenantId, from, to, listingId];
+      const head = withSummarySource(open, bind);
+      // Vistas del detalle por canal y campania. Solo el `page_view` de ENTRADA lleva atribucion (D3): las vistas
+      // internas del detalle caen en "sin atribucion" (`NULL`).
+      const views = await select<{
+        channel: TrafficChannel | null;
+        campaign: string | null;
+        views: number;
+      }>(
+        `${head}SELECT "channel", "campaign", sum("count")::float8 AS "views" FROM "ms"
+         WHERE "tenantId" = $1::uuid AND "day" BETWEEN $2::date AND $3::date AND "entityId" = $4::uuid
+           AND "eventType" = 'property_view'
+         GROUP BY "channel", "campaign"`,
+        bind,
+      );
+      const uniqueBind: unknown[] = [tenantId, from, to, listingId];
+      const uniqueHead = withSummarySource(open, uniqueBind);
+      const unique = await select<{ visitors: number | null }>(
+        `${uniqueHead}SELECT sum("u")::float8 AS "visitors" FROM (
+           SELECT "day", ${DAILY_UNIQUE_SQL} AS "u" FROM "ms"
+           WHERE "tenantId" = $1::uuid AND "day" BETWEEN $2::date AND $3::date AND "entityId" = $4::uuid
+             AND "eventType" = 'property_view'
+           GROUP BY "day"
+         ) d`,
+        uniqueBind,
+      );
+      const leads = await select<{
+        channel: TrafficChannel | null;
+        campaign: string | null;
+        leads: number;
+      }>(
+        `SELECT "channel", "campaign", count(*)::int AS "leads" FROM "Lead"
+         WHERE "tenantId" = $1::uuid AND "listingId" = $2::uuid
+           AND "createdAt" >= $3::timestamptz AND "createdAt" < $4::timestamptz
+         GROUP BY "channel", "campaign"`,
+        [tenantId, listingId, start, end],
+      );
+      // Apariciones: contador diario por publicacion en dias de `Tenant.timezone` (D34); sin resumen ni crudo.
+      const impressions = await select<{ total: number | null }>(
+        `SELECT sum("count")::float8 AS "total" FROM "ListingImpressionDay"
+         WHERE "tenantId" = $1::uuid AND "listingId" = $2::uuid AND "day" BETWEEN $3::date AND $4::date`,
+        [tenantId, listingId, from, to],
+      );
+      const channels = new Map<
+        TrafficChannel | null,
+        { channel: TrafficChannel | null; detailViews: number; leads: number }
+      >();
+      const campaigns = new Map<
+        string | null,
+        { campaign: string | null; detailViews: number; leads: number }
+      >();
+      const channelRow = (channel: TrafficChannel | null) => {
+        const row = channels.get(channel) ?? { channel, detailViews: 0, leads: 0 };
+        channels.set(channel, row);
+        return row;
+      };
+      const campaignRow = (campaign: string | null) => {
+        const row = campaigns.get(campaign) ?? { campaign, detailViews: 0, leads: 0 };
+        campaigns.set(campaign, row);
+        return row;
+      };
+      for (const row of views) {
+        channelRow(row.channel).detailViews += Number(row.views);
+        campaignRow(row.campaign).detailViews += Number(row.views);
+      }
+      for (const row of leads) {
+        channelRow(row.channel).leads += Number(row.leads);
+        campaignRow(row.campaign).leads += Number(row.leads);
+      }
+      const byWeight = <T extends { detailViews: number; leads: number }>(a: T, b: T): number =>
+        b.detailViews - a.detailViews || b.leads - a.leads;
+      return {
+        searchImpressions: Number(impressions[0]?.total ?? 0),
+        detailViews: views.reduce((total, row) => total + Number(row.views), 0),
+        uniqueVisitors: Number(unique[0]?.visitors ?? 0),
+        leads: leads.reduce((total, row) => total + Number(row.leads), 0),
+        byChannel: [...channels.values()].sort(byWeight),
+        byCampaign: [...campaigns.values()].sort(byWeight),
+      };
     },
 
     async eventCounts(tenantId, from, to, eventTypes, open) {

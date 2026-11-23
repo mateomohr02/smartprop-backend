@@ -175,11 +175,12 @@ export function createMetricSummaryRepository(sequelize: Sequelize): MetricSumma
       // La agregacion es la MISMA que usa el panel en vivo para los dias sin marcador (`metric-aggregate.sql.ts`).
       return exec(
         `INSERT INTO "MetricSummary" ("tenantId", "day", "eventType", "pageType", "section", "entityId", "channel",
-           "platform", "campaign", "device", "locale", "country", "region", "count", "uniqueVisitors", "entries")
+           "platform", "campaign", "device", "locale", "country", "region", "count", "uniqueVisitors", "entries",
+           "visits")
          ${eventAggregateSelect(singleWindow("$2", "$5", "$6"), { tenant: "$1", fromDay: "$3", toDay: "$4" })}
          ON CONFLICT ON CONSTRAINT "MetricSummary_key" DO UPDATE
            SET "count" = EXCLUDED."count", "uniqueVisitors" = EXCLUDED."uniqueVisitors",
-               "entries" = EXCLUDED."entries", "updatedAt" = now()`,
+               "entries" = EXCLUDED."entries", "visits" = EXCLUDED."visits", "updatedAt" = now()`,
         [tenantId, window.day, fromDay, toDay, window.windowStart, window.windowEnd],
       );
     },
