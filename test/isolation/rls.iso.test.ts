@@ -16,6 +16,7 @@ const PII_TABLES = ["Contact", "Lead", "LeadActivity", "Visit", "Consent"];
  */
 const SUPERADMIN_TABLES = [
   "AuditLog",
+  "Charge",
   "DataExport",
   "Deployment",
   "ErrorLog",
@@ -217,6 +218,7 @@ describe("aislamiento · roles, RLS y privilegios (Postgres real, rol app)", () 
       expect(rlsTables.filter((table) => !isPartition(table))).toEqual(
         [
           "AuditLog",
+          "Charge",
           "Consent",
           "Contact",
           "DataExport",
@@ -505,6 +507,10 @@ describe("aislamiento · roles, RLS y privilegios (Postgres real, rol app)", () 
           ...CATALOG_ADMIN_TABLES.map((table) => `${table}:ALL`), // superadmin_write / superadmin_all (D9)
           "AuditLog:INSERT", // superadmin_audit_insert
           "AuditLog:SELECT",
+          // D43 (055): el backoffice lee los cobros y escribe SOLO la configuracion (INSERT pending o waived; UPDATE de un pending).
+          "Charge:INSERT",
+          "Charge:SELECT",
+          "Charge:UPDATE",
           "DataExport:INSERT", // superadmin_audit_insert (M8-04: el pedido de exportacion, con app.audit_tenant_id)
           "DataExport:SELECT",
           "DataExport:UPDATE", // superadmin_audit_update (D25: contar una descarga; un disparador limita la columna)

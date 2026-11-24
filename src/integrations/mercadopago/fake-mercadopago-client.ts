@@ -229,7 +229,7 @@ export class FakeMercadoPagoClient implements MercadoPagoClient {
     return Promise.resolve();
   }
 
-  updateSubscriptionAmount(id: string, amount: number): Promise<void> {
+  updateSubscriptionAmount(id: string, amount: number, _currency?: "ARS"): Promise<void> {
     this.calls.push({ method: "updateSubscriptionAmount", id, amount });
     try {
       this.guard();

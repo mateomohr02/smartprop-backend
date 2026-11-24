@@ -18,6 +18,7 @@ import { FakeExportStorage, exportKeyFor } from "../../../src/integrations/expor
 import { runBillingLifecycle } from "../../../src/worker/jobs/billing-lifecycle.js";
 import { createExportHandler } from "../../../src/worker/handlers/export.handler.js";
 import { reconcilePayments } from "../../../src/worker/jobs/reconcile-payments.js";
+import { runBillingPendingPoll } from "../../../src/worker/jobs/billing-pending-poll.js";
 import { readZip } from "../../../test-utils/zip.js";
 import { sweepMediaOrphans } from "../../../src/worker/jobs/sweep-media-orphans.js";
 import { sweepPreviewSessions } from "../../../src/worker/jobs/sweep-preview-sessions.js";
@@ -432,7 +433,82 @@ async function billingState(world: IsolationWorld, tenantId: string) {
   return rows[0]!;
 }
 
+/** Cobro de configuracion pendiente de cada tenant en la suite de `billing-pending-poll`. */
+const POLL_PREFERENCE = (key: "a" | "b"): string => `pref-iso-poll-${key}`;
+const POLL_PAYMENT = (key: "a" | "b"): string => `mp-pay-iso-poll-${key}`;
+
+async function pollState(world: IsolationWorld, tenantId: string) {
+  const { rows } = await world.migrator.query<{ status: string; payments: string }>(
+    `SELECT c."status",
+            (SELECT count(*) FROM "Payment" p WHERE p."chargeId" = c."id")::text AS payments
+       FROM "Charge" c WHERE c."tenantId" = $1 AND c."providerPreferenceId" LIKE 'pref-iso-poll-%'`,
+    [tenantId],
+  );
+  return rows[0]!;
+}
+
 export const CRON_CASES: Record<string, CronCase> = {
+  "billing-pending-poll": {
+    description:
+      "Cobros pendientes (D43.6): `system` solo lista tenants; cada uno consulta SUS cobros en SU transaccion. El pago aprobado de A (aprobacion demorada) lo aplica solo en A; el de B espera a su turno.",
+    async prepare(world) {
+      const { migrator, billing } = world;
+      billing.provider.reset();
+      await migrator.query(
+        `DELETE FROM "Payment" WHERE "providerPaymentId" LIKE 'mp-pay-iso-poll-%'`,
+      );
+      for (const key of ["a", "b"] as const) {
+        const tenant = world.seed[key];
+        await migrator.query(`DELETE FROM "Charge" WHERE "tenantId" = $1`, [tenant.id]);
+        const { rows } = await migrator.query<{ id: string }>(
+          `INSERT INTO "Charge" ("tenantId","kind","status","planId","billingCycle","amount","priceVariant",
+             "providerPreferenceId","checkoutUrl","expiresAt","createdAt")
+           VALUES ($1,'setup','pending',$2,'monthly',777700,'list',$3,'https://www.mercadopago.com.ar/x',
+             $4::timestamptz + interval '1 day',$4::timestamptz - interval '1 hour') RETURNING "id"`,
+          [tenant.id, world.seed.plans[tenant.planSlug], POLL_PREFERENCE(key), START_ISO],
+        );
+        billing.provider.setPayment({
+          providerPaymentId: POLL_PAYMENT(key),
+          status: "approved",
+          amount: 777_700,
+          currency: "ARS",
+          externalReference: `chg:${rows[0]!.id}`,
+          providerSubscriptionId: null,
+          createdAt: START_ISO,
+          approvedAt: START_ISO,
+        });
+      }
+    },
+    async run(world, clock, tenantIds) {
+      const summary = await runBillingPendingPoll(
+        { sequelize: world.sequelize, provider: world.billing.provider },
+        clock,
+        { tenantIds },
+      );
+      if (summary.tenantErrors > 0) throw new Error("billing-pending-poll fallo");
+    },
+    async verify(world) {
+      expect(
+        await pollState(world, world.seed.a.id),
+        "A se proceso: cobro pagado y su Payment",
+      ).toEqual({
+        status: "paid",
+        payments: "1",
+      });
+      expect(await pollState(world, world.seed.b.id), "B no se toco").toEqual({
+        status: "pending",
+        payments: "0",
+      });
+    },
+    async verifyAll(world) {
+      for (const key of ["a", "b"] as const) {
+        expect(
+          await pollState(world, world.seed[key].id),
+          `${key}: cada tenant se procesa en SU transaccion`,
+        ).toEqual({ status: "paid", payments: "1" });
+      }
+    },
+  },
   "billing-lifecycle": {
     description:
       "Ciclo de vida por suscripcion (L11, M8-04): `system` solo lista tenants; cada uno avanza SUS plazos en SU transaccion. A (vencido hace 21 dias) llega a `site_suspended` con sus avisos; B no se toca hasta que le toque.",

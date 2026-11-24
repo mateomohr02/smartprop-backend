@@ -9,6 +9,8 @@ export interface RawContext {
   auditTenantId?: string;
   /** Solo `system` (D24): id de la suscripcion en el proveedor de cobro (`app.provider_subscription_id`). */
   providerSubscriptionId?: string;
+  /** Solo `system` (D43): id de un `Charge` (`app.charge_id`). */
+  chargeId?: string;
 }
 
 /**
@@ -27,13 +29,15 @@ export async function inContext<T>(
       await client.query(
         `SELECT set_config('app.tenant_id', $1, true), set_config('app.role', $2, true),
                 set_config('app.user_id', $3, true), set_config('app.audit_tenant_id', $4, true),
-                set_config('app.provider_subscription_id', $5, true)`,
+                set_config('app.provider_subscription_id', $5, true),
+                set_config('app.charge_id', $6, true)`,
         [
           ctx.tenantId ?? "",
           ctx.role ?? "",
           ctx.userId ?? "",
           ctx.auditTenantId ?? "",
           ctx.providerSubscriptionId ?? "",
+          ctx.chargeId ?? "",
         ],
       );
     }

@@ -40,6 +40,8 @@ const GLOBAL_WITHOUT_RLS: Record<string, string> = {
   DailySalt:
     "sal aleatoria diaria del hash del visitante (D3, M6-02): sin tenantId ni datos personales, la misma para todos los tenants del dia (el hash ya incluye el tenantId); ningun endpoint la expone y se borra pasadas 48 h",
   Plan: "catalogo comercial de planes (D5, D14, M8-02): slug, features y precio de lista, sin tenantId ni datos personales; es el mismo para todos los tenants y el rol app solo tiene SELECT (lo carga el seed con el rol migrator)",
+  PlanPrice:
+    "precio de cada plan por ciclo de contratacion (D43.4, migracion 054): catalogo comercial sin tenantId ni datos personales, el mismo para todos los tenants; el rol app solo tiene SELECT (lo carga el seed con el rol migrator)",
 };
 
 const FIVE_LOOKUPS = [

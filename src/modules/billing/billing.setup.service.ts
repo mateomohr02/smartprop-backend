@@ -58,11 +58,16 @@ export function createSetupService(deps: SetupServiceDeps) {
   const { provider, clock, config, logger } = deps;
   const prices = createPlanPriceRepository();
 
-  async function requireTenant(tenantId: string): Promise<TenantModel> {
+  /**
+   * El tenant objetivo (404 si no existe). `lock` lo bloquea (`FOR UPDATE`): dos pedidos del superadmin sobre el mismo tenant se
+   * serializan y el segundo ve lo que dejo el primero (un solo cobro de configuracion activo).
+   */
+  async function requireTenant(tenantId: string, lock = false): Promise<TenantModel> {
     if (!isUuid(tenantId)) throw notFound();
     const tenant = await TenantModel.findOne({
       where: { id: tenantId },
       attributes: ["id", "status", "timezone"],
+      ...(lock ? { lock: requireContext().transaction.LOCK.UPDATE } : {}),
       transaction: requireContext().transaction,
     });
     if (!tenant) throw notFound();
@@ -89,7 +94,7 @@ export function createSetupService(deps: SetupServiceDeps) {
       tenantId: string,
       body: CreateSetupChargeRequest,
     ): Promise<ChargeDto> {
-      const tenant = await requireTenant(tenantId);
+      const tenant = await requireTenant(tenantId, true);
       assertActive(tenant);
       const { transaction } = requireContext();
       const now = clock.now();
@@ -203,7 +208,7 @@ export function createSetupService(deps: SetupServiceDeps) {
       tenantId: string,
       body: WaiveSetupRequest,
     ): Promise<ChargeDto> {
-      const tenant = await requireTenant(tenantId);
+      const tenant = await requireTenant(tenantId, true);
       assertActive(tenant);
       const { transaction } = requireContext();
       const now = clock.now();

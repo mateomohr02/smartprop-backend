@@ -25,7 +25,8 @@
     "db:migrate:undo:all": "tsx src/db/migrate.ts down --all",
     "db:seed:geo": "tsx src/db/seeds/seed-geo-cli.ts",
     "db:seed:site": "tsx src/db/seeds/seed-site-cli.ts",
-    "db:seed:plans": "tsx src/db/seeds/seed-plans-cli.ts"
+    "db:seed:plans": "tsx src/db/seeds/seed-plans-cli.ts",
+    "mp:sandbox-check": "tsx scripts/mp-sandbox-check.ts"
   },
   "dependencies": {
     "@smartprop/shared": "workspace:*",

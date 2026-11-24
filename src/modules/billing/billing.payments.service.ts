@@ -388,6 +388,16 @@ export function createPaymentsService(deps: PaymentsServiceDeps) {
         held = "charge_closed";
       } else if (tenant.status === "canceled" || tenant.status === "purged") {
         held = "inactive_tenant";
+      } else if (
+        charge.kind === "setup" &&
+        (await ChargeModel.findOne({
+          where: { tenantId, kind: "setup", status: ["paid", "waived"] },
+          attributes: ["id", "tenantId"],
+          transaction,
+        }))
+      ) {
+        // La configuracion ya se cerro por otro cobro (pagado o bonificado): este pago no se aplica (devolucion manual).
+        held = "charge_closed";
       } else if (charge.kind === "proration") {
         sub = await SubscriptionModel.findOne({
           where: { tenantId },

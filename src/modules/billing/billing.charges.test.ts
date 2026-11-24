@@ -24,7 +24,7 @@ const row = (patch: Partial<Parameters<typeof toChargeDto>[0]> = {}) => ({
 describe("toChargeDto · el link solo sale con el cobro pendiente Y vigente (reloj inyectado)", () => {
   it("pendiente y vigente: lleva el link; justo al vencer o vencido: null", () => {
     expect(toChargeDto(row(), "base", NOW).checkoutUrl).toMatch(/^https:/);
-    const expiry = row().expiresAt;
+    const expiry = new Date("2026-11-18T12:00:00.000Z");
     expect(toChargeDto(row(), "base", new Date(expiry.getTime() - 1)).checkoutUrl).toMatch(
       /^https:/,
     );

@@ -1,0 +1,240 @@
+/**
+ * Verificacion MANUAL contra la API real de Mercado Pago con credenciales de PRUEBA (D43.9). NO corre en CI ni en las pruebas:
+ * las pruebas usan el cliente falso y nunca llaman a Mercado Pago.
+ *
+ *   pnpm --filter @smartprop/api run mp:sandbox-check
+ *
+ * Lee `apps/api/.env.sandbox.local` (ignorado por git; nunca se sube). Variables:
+ *   MP_ACCESS_TOKEN          obligatoria: access token de la cuenta VENDEDORA de prueba.
+ *   MP_TEST_BUYER_EMAIL      opcional: email de la cuenta COMPRADORA de prueba (necesaria para crear la preaprobacion).
+ *   MP_TEST_BUYER_USERNAME   opcional: si no hay email, se deriva `<username>@testuser.com` (formato de las cuentas de prueba).
+ *   MP_API_BASE_URL          opcional: solo para apuntar a otro servidor (por defecto https://api.mercadopago.com).
+ *
+ * Que verifica (usa `HttpMercadoPagoClient`, el MISMO codigo de produccion):
+ *   1. Preferencia de Checkout Pro: se crea (monto chico, retorno https de ejemplo), el `init_point` se normaliza y valida, la
+ *      busqueda por su `external_reference` responde y se vence.
+ *   2. Preaprobacion `pending` mensual: se crea, se consulta y normaliza, se le actualiza el monto y se cancela.
+ * Imprime SOLO pasos [OK] / [FALLA] / [OMITIDO] y NOMBRES de campos faltantes. Nunca el token, ids de pagos o preferencias,
+ * emails ni cuerpos de respuesta. Todo lo que crea se vence o cancela al terminar. Sale con codigo 1 si algun paso falla.
+ */
+import { randomUUID } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { parseEnv } from "node:util";
+import {
+  buildMercadoPagoChargeReference,
+  buildMercadoPagoExternalReference,
+} from "@smartprop/shared";
+import {
+  HttpMercadoPagoClient,
+  MERCADOPAGO_API_URL,
+  MercadoPagoRejectedError,
+  MercadoPagoUnavailableError,
+} from "../src/integrations/mercadopago/index.js";
+
+const ENV_FILE = join(dirname(fileURLToPath(import.meta.url)), "..", ".env.sandbox.local");
+const AMOUNT = 10_000; // ARS 100,00 (unidad minima).
+const NEW_AMOUNT = 11_000;
+const BACK = "https://example.com/smartprop-sandbox";
+
+/** Falla de una comprobacion propia: su mensaje es fijo y seguro de imprimir (sin ids, emails ni cuerpos). */
+class CheckFailed extends Error {}
+
+let failures = 0;
+const ok = (step: string): void => console.warn(`[OK] ${step}`);
+const skip = (step: string, why: string): void => console.warn(`[OMITIDO] ${step}: ${why}`);
+const fail = (step: string, why: string): void => {
+  failures += 1;
+  console.warn(`[FALLA] ${step}: ${why}`);
+};
+
+/** Descripcion segura de un error: solo el tipo y el HTTP del rechazo, nunca el cuerpo ni la URL. */
+function describe(error: unknown): string {
+  if (error instanceof MercadoPagoRejectedError)
+    return `Mercado Pago rechazo el pedido (HTTP ${String(error.status)})`;
+  if (error instanceof CheckFailed) return error.message;
+  if (error instanceof MercadoPagoUnavailableError)
+    return "no disponible o respuesta inutilizable (revisar el formato de la respuesta)";
+  return "error inesperado";
+}
+
+async function step<T>(name: string, run: () => Promise<T>): Promise<T | null> {
+  try {
+    const value = await run();
+    ok(name);
+    return value;
+  } catch (error) {
+    fail(name, describe(error));
+    return null;
+  }
+}
+
+/** Nombres de los campos que faltan en un GET crudo (solo claves, nunca valores). */
+async function missingFields(
+  baseUrl: string,
+  token: string,
+  path: string,
+  required: readonly string[],
+): Promise<string[]> {
+  const response = await fetch(`${baseUrl}${path}`, {
+    headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
+    redirect: "error",
+    signal: AbortSignal.timeout(10_000),
+  });
+  if (!response.ok) return [`(HTTP ${String(response.status)})`];
+  const body = (await response.json()) as Record<string, unknown>;
+  const has = (key: string): boolean => {
+    let current: unknown = body;
+    for (const part of key.split(".")) {
+      if (typeof current !== "object" || current === null || !(part in current)) return false;
+      current = (current as Record<string, unknown>)[part];
+    }
+    return current !== undefined && current !== null;
+  };
+  return required.filter((key) => !has(key));
+}
+
+async function main(): Promise<void> {
+  if (!existsSync(ENV_FILE)) {
+    console.error(
+      "Falta apps/api/.env.sandbox.local: cree el archivo con MP_ACCESS_TOKEN=<access token de PRUEBA> (y opcionalmente MP_TEST_BUYER_EMAIL). No se sube al repositorio.",
+    );
+    process.exit(2);
+  }
+  const env = parseEnv(readFileSync(ENV_FILE, "utf8"));
+  const token = env.MP_ACCESS_TOKEN?.trim();
+  if (!token) {
+    console.error("Falta MP_ACCESS_TOKEN en apps/api/.env.sandbox.local.");
+    process.exit(2);
+  }
+  const baseUrl = (env.MP_API_BASE_URL?.trim() || MERCADOPAGO_API_URL).replace(/\/+$/, "");
+  const buyerEmail =
+    env.MP_TEST_BUYER_EMAIL?.trim() ||
+    (env.MP_TEST_BUYER_USERNAME?.trim()
+      ? `${env.MP_TEST_BUYER_USERNAME.trim().toLowerCase()}@testuser.com`
+      : "");
+  const client = new HttpMercadoPagoClient({
+    accessToken: token,
+    ...(baseUrl === MERCADOPAGO_API_URL ? {} : { baseUrl }),
+  });
+  const now = new Date();
+
+  // 1. Preferencia de Checkout Pro.
+  const chargeReference = buildMercadoPagoChargeReference(randomUUID());
+  const preference = await step(
+    "crear la preferencia de Checkout Pro (init_point https de Mercado Pago)",
+    () =>
+      client.createPreference({
+        externalReference: chargeReference,
+        title: "SmartProp - verificacion del sandbox",
+        amount: AMOUNT,
+        currency: "ARS",
+        backUrls: {
+          success: `${BACK}?resultado=exito`,
+          pending: `${BACK}?resultado=pendiente`,
+          failure: `${BACK}?resultado=fallido`,
+        },
+        notificationUrl: null,
+        validFrom: now,
+        expiresAt: new Date(now.getTime() + 3_600_000),
+        statementDescriptor: "SMARTPROP",
+        idempotencyKey: chargeReference,
+      }),
+  );
+  if (preference) {
+    await step("buscar pagos por la referencia chg: (sin pagos todavia)", async () => {
+      const found = await client.searchPayments({
+        externalReference: chargeReference,
+        since: new Date(now.getTime() - 3_600_000),
+      });
+      if (found.length !== 0) throw new CheckFailed("se esperaba una lista vacia");
+    });
+    await step("vencer la preferencia (PUT con expiration_date_to)", () =>
+      client.expirePreference(preference.providerPreferenceId, new Date()),
+    );
+  }
+
+  // 2. Preaprobacion pending mensual.
+  if (!buyerEmail) {
+    skip(
+      "preaprobacion pending mensual",
+      "falta MP_TEST_BUYER_EMAIL (o MP_TEST_BUYER_USERNAME) de la cuenta compradora de prueba",
+    );
+  } else {
+    const subscriptionReference = buildMercadoPagoExternalReference(randomUUID());
+    const created = await step("crear la preaprobacion pending mensual (frecuencia 1 mes)", () =>
+      client.createSubscription({
+        externalReference: subscriptionReference,
+        reason: "SmartProp - verificacion del sandbox",
+        amount: AMOUNT,
+        currency: "ARS",
+        payerEmail: buyerEmail,
+        backUrl: BACK,
+        startsAt: null,
+        frequencyMonths: 1,
+        notificationUrl: null,
+        idempotencyKey: subscriptionReference,
+      }),
+    );
+    if (created) {
+      const id = created.providerSubscriptionId;
+      await step(
+        "consultar y normalizar la preaprobacion (estado, monto, moneda, referencia)",
+        async () => {
+          const remote = await client.getSubscription(id);
+          if (remote === null) {
+            const missing = await missingFields(
+              baseUrl,
+              token,
+              `/preapproval/${encodeURIComponent(id)}`,
+              [
+                "id",
+                "status",
+                "external_reference",
+                "auto_recurring.transaction_amount",
+                "auto_recurring.currency_id",
+                "init_point",
+              ],
+            );
+            throw new CheckFailed(
+              `no normaliza; campos faltantes: ${missing.join(", ") || "(ninguno: revisar tipos)"}`,
+            );
+          }
+          if (remote.status !== "pending") throw new CheckFailed("el estado no es pending");
+          if (remote.amount !== AMOUNT || remote.currency !== "ARS")
+            throw new CheckFailed("monto o moneda distintos");
+          if (remote.externalReference !== subscriptionReference)
+            throw new CheckFailed("la referencia no coincide");
+        },
+      );
+      await step(
+        "actualizar el monto (PUT /preapproval con auto_recurring.transaction_amount)",
+        async () => {
+          await client.updateSubscriptionAmount(id, NEW_AMOUNT, "ARS");
+          const remote = await client.getSubscription(id);
+          if (remote?.amount !== NEW_AMOUNT) throw new CheckFailed("el monto no cambio");
+        },
+      );
+      await step("cancelar la preaprobacion de prueba", async () => {
+        await client.cancelSubscription(id);
+        const remote = await client.getSubscription(id);
+        if (remote?.status !== "cancelled") throw new CheckFailed("no quedo cancelada");
+      });
+    }
+  }
+
+  console.warn(
+    failures === 0
+      ? "Verificacion terminada: todo OK."
+      : `Verificacion terminada: ${String(failures)} paso(s) con FALLA.`,
+  );
+  process.exit(failures === 0 ? 0 : 1);
+}
+
+main().catch(() => {
+  console.error(
+    "La verificacion termino con un error inesperado (no se muestran detalles para no exponer datos).",
+  );
+  process.exit(1);
+});
