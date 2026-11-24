@@ -135,7 +135,13 @@ export function createBillingPanelService(deps: BillingPanelServiceDeps) {
       const sub = await SubscriptionModel.findOne({ where: { tenantId }, transaction });
       const complimentary = isComplimentaryTenant({
         tenantStatus: tenant.status,
-        subscription: sub ? { providerSubscriptionId: sub.providerSubscriptionId } : null,
+        subscription: sub
+          ? {
+              providerSubscriptionId: sub.providerSubscriptionId,
+              pendingProviderSubscriptionId: sub.pendingProviderSubscriptionId,
+              pendingPlanId: sub.pendingPlanId,
+            }
+          : null,
       });
       const current = complimentary && sub ? await plans.findById(sub.planId) : null;
       return BillingOverviewDtoSchema.parse({

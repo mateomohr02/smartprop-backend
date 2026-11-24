@@ -81,6 +81,44 @@ describe("GET /billing/overview (D45)", () => {
     }
   });
 
+  it("active con un alta en curso (pendingProviderSubscriptionId, tras un checkout real): NO bonificada, y el plan elegido sin pagar no se muestra", async () => {
+    await withoutSubscription("b");
+    expect(await overview("ownerB")).toEqual({ complimentary: true, plan: null });
+    await w.post("ownerB", "/api/v1/billing/checkout", { planSlug: "premium" }).expect(201);
+    const sub = await w.subscription("b");
+    expect(sub.providerSubscriptionId).toBeNull();
+    expect(sub.pendingProviderSubscriptionId).not.toBeNull();
+    const res = await w.get("ownerB", "/api/v1/billing/overview").expect(200);
+    expect(res.body.data).toEqual({ complimentary: false, plan: null });
+    expect(JSON.stringify(res.body)).not.toMatch(/premium/i);
+    await w.get("ownerB", "/api/v1/billing/subscription").expect(404);
+  });
+
+  it("una bonificada con Subscription que contrata un cambio (checkout real) deja de serlo mientras hay algo pendiente", async () => {
+    await unconfirmedSubscription("a");
+    expect((await overview("ownerA")).complimentary).toBe(true);
+    await w.post("ownerA", "/api/v1/billing/checkout", { planSlug: "base" }).expect(201);
+    expect(await overview("ownerA")).toEqual({ complimentary: false, plan: null });
+  });
+
+  it("active con pendingPlanId y su preaprobacion pendiente (el par es inseparable en la base): NO bonificada", async () => {
+    await unconfirmedSubscription("a");
+    await w.q(
+      `UPDATE "Subscription" SET "pendingPlanId" = "planId", "pendingPriceSnapshot" = "priceSnapshot", "pendingProviderSubscriptionId" = $2 WHERE "tenantId" = $1`,
+      [w.tenantId.a, "mp-pending-d45-1"],
+    );
+    expect(await overview("ownerA")).toEqual({ complimentary: false, plan: null });
+  });
+
+  it("suscripcion cancelada con el tenant cancelado, o cualquier tenant distinto de active: NO bonificada", async () => {
+    await unconfirmedSubscription("a");
+    await w.q(`UPDATE "Subscription" SET "status" = 'canceled' WHERE "tenantId" = $1`, [
+      w.tenantId.a,
+    ]);
+    await w.setTenantStatus("a", "canceled");
+    expect(await overview("ownerA")).toEqual({ complimentary: false, plan: null });
+  });
+
   it("roles de D10: el dueño y el admin lo ven; el agente (403) y sin sesion (401) no", async () => {
     await w.get("adminA", "/api/v1/billing/overview").expect(200);
     const agent = await w.get("agentA", "/api/v1/billing/overview").expect(403);
