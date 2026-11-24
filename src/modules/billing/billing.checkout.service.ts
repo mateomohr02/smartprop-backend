@@ -9,6 +9,7 @@ import {
   checkoutBillingCycle,
   classifyPlanChange,
   computeProration,
+  featuresFromSnapshot,
   isChargeableAmount,
   PRORATION_LINK_TTL_HOURS,
   toDayKey,
@@ -398,12 +399,16 @@ export function createCheckoutService(deps: CheckoutServiceDeps) {
         }
       } else {
         replacedPending = sub.pendingProviderSubscriptionId;
-        if (!activated) {
-          // Nunca se cobro: la fila sigue siendo un alta; se apunta al plan elegido ahora (sin features hasta pagar).
+        if (!activated && featuresFromSnapshot(sub.featuresSnapshot).length === 0) {
+          // Un alta que nunca se cobro y todavia no habilita nada: la fila se apunta al plan elegido ahora (sin features hasta
+          // pagar). No hay nada que perder.
           Object.assign(sub, subscriptionFieldsFor(plan, { billingCycle: cycle, amount }), {
             featuresSnapshot: buildFeaturesSnapshot(plan.slug, []),
           });
         }
+        // Una fila que nunca se cobro pero SI habilita features es una inmobiliaria bonificada (D45): `planId`, el precio y
+        // `featuresSnapshot` no se tocan al iniciar un checkout (no pierde sus features sin pagar). El plan elegido, su precio
+        // y su ciclo viven en `pending*`; el primer pago aprobado regraba el snapshot del plan pagado (billing.payments.service).
         sub.pendingPlanId = plan.id;
         sub.pendingProviderSubscriptionId = created.providerSubscriptionId;
         // El precio y el ciclo de ESTE cambio quedan fijados ahora: es lo que se espera en su primer pago.

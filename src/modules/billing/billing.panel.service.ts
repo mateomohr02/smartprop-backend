@@ -11,6 +11,7 @@ import {
   ChargeListDtoSchema,
   PaymentListDtoSchema,
   PlanListDtoSchema,
+  featuresFromSnapshot,
   isComplimentaryTenant,
   toBillingAccessDto,
   type BillingOverviewDto,
@@ -120,7 +121,7 @@ export function createBillingPanelService(deps: BillingPanelServiceDeps) {
   return {
     /**
      * Estado de cobro para P8 (D45), siempre 200: dice si la inmobiliaria esta BONIFICADA (`active` sin suscripcion
-     * confirmada con Mercado Pago) y, si lo esta, el plan de su `Subscription` (null si no la tiene). Nunca montos ni ids
+     * confirmada con Mercado Pago) y, si lo esta, el plan de su `Subscription` si esta habilita features (null si no). Nunca montos ni ids
      * del proveedor. Solo lee el tenant del contexto; no cambia `GET /billing/subscription` ni abre ninguna ruta de cobro.
      */
     async overview(): Promise<BillingOverviewDto> {
@@ -133,8 +134,15 @@ export function createBillingPanelService(deps: BillingPanelServiceDeps) {
       });
       if (!tenant) throw notFound();
       const sub = await SubscriptionModel.findOne({ where: { tenantId }, transaction });
+      // Un cobro por pagar (p. ej. el link de la configuracion que genero el superadmin): P8 no lo esconde.
+      const pendingCharge = await ChargeModel.findOne({
+        where: { tenantId, status: "pending" },
+        attributes: ["id", "tenantId"],
+        transaction,
+      });
       const complimentary = isComplimentaryTenant({
         tenantStatus: tenant.status,
+        hasPendingCharge: pendingCharge !== null,
         subscription: sub
           ? {
               providerSubscriptionId: sub.providerSubscriptionId,
@@ -143,7 +151,11 @@ export function createBillingPanelService(deps: BillingPanelServiceDeps) {
             }
           : null,
       });
-      const current = complimentary && sub ? await plans.findById(sub.planId) : null;
+      // El plan solo se muestra si la suscripcion habilita features: un plan elegido y nunca pagado (alta cancelada) no.
+      const current =
+        complimentary && sub && featuresFromSnapshot(sub.featuresSnapshot).length > 0
+          ? await plans.findById(sub.planId)
+          : null;
       return BillingOverviewDtoSchema.parse({
         complimentary,
         plan: current ? { slug: current.slug, name: current.name } : null,

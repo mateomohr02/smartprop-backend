@@ -1,5 +1,6 @@
 import {
   BillingOverviewResponseSchema,
+  PLAN_FEATURES,
   BillingSubscriptionResponseSchema,
 } from "@smartprop/shared";
 import request from "supertest";
@@ -136,12 +137,101 @@ describe("GET /billing/overview (D45)", () => {
     await cancelPending("ownerB").expect(200);
     expect((await overview("ownerB")).complimentary).toBe(true);
     expect((await w.subscription("b")).providerSubscriptionId).toBeNull();
+    // Una alta cancelada deja la fila con el plan elegido pero SIN features: nunca se pago, asi que no se muestra (D45).
+    expect(await overview("ownerB")).toEqual({ complimentary: true, plan: null });
     // Con una Subscription sin id del proveedor (piloto): lo mismo.
     await unconfirmedSubscription("a");
     await w.post("ownerA", "/api/v1/billing/checkout", { planSlug: "base" }).expect(201);
     expect((await overview("ownerA")).complimentary).toBe(false);
     await cancelPending("ownerA").expect(200);
-    expect(await overview("ownerA")).toMatchObject({ complimentary: true });
+    expect(await overview("ownerA")).toEqual({
+      complimentary: true,
+      plan: { slug: "premium", name: "Premium" },
+    });
+  });
+
+  it("un cobro pendiente (link de la configuracion que genero el superadmin) hace que P8 no lo esconda: NO bonificada", async () => {
+    await w.signInRoot();
+    await withoutSubscription("b");
+    await w.q(`DELETE FROM "Charge" WHERE "tenantId" = $1`, [w.tenantId.b]);
+    expect(await overview("ownerB")).toEqual({ complimentary: true, plan: null });
+    await w
+      .admin("post", `/api/v1/admin/tenants/${w.tenantId.b}/setup-charge`, {
+        planId: w.h.seed.plans.base,
+        variant: "list",
+      })
+      .expect(201);
+    expect(await overview("ownerB")).toEqual({ complimentary: false, plan: null });
+    await w.get("ownerB", "/api/v1/billing/subscription").expect(404);
+    // El cobro pendiente es de B: A (bonificada, sin nada pendiente) no cambia.
+    await unconfirmedSubscription("a");
+    expect((await overview("ownerA")).complimentary).toBe(true);
+  });
+
+  describe("checkout sobre una bonificada con features (D45): no pierde el snapshot sin pagar", () => {
+    const snapshotOf = async (tenant: "a" | "b") => (await w.subscription(tenant)).featuresSnapshot;
+
+    it("checkout y cancelar dejan planId, precio y snapshot intactos; el pago aprobado graba el snapshot del plan pagado", async () => {
+      await unconfirmedSubscription("a");
+      const before = await w.subscription("a");
+      expect((before.featuresSnapshot as { features: string[] }).features).toEqual([
+        ...PLAN_FEATURES.premium,
+      ]);
+
+      await w.post("ownerA", "/api/v1/billing/checkout", { planSlug: "base" }).expect(201);
+      const pending = await w.subscription("a");
+      expect(pending).toMatchObject({
+        planId: before.planId,
+        priceSnapshot: before.priceSnapshot,
+        billingCycle: before.billingCycle,
+        providerSubscriptionId: null,
+        pendingPlanId: w.h.seed.plans.base,
+      });
+      expect(await snapshotOf("a")).toEqual(before.featuresSnapshot);
+
+      await cancelPending("ownerA").expect(200);
+      expect(await snapshotOf("a")).toEqual(before.featuresSnapshot);
+      expect(await w.subscription("a")).toMatchObject({ planId: before.planId });
+
+      // De nuevo: ahora se paga. El snapshot pasa a ser el del plan PAGADO (Base), recien al confirmarse el pago.
+      await w.post("ownerA", "/api/v1/billing/checkout", { planSlug: "base" }).expect(201);
+      const again = await w.subscription("a");
+      const pendingId = String(again.pendingProviderSubscriptionId);
+      w.provider.setSubscription({
+        ...w.provider.subscription(pendingId)!,
+        status: "authorized",
+        nextPaymentDay: "2026-12-11",
+      });
+      expect(await snapshotOf("a")).toEqual(before.featuresSnapshot);
+      const payment = await w.paymentFor("a", {
+        providerSubscriptionId: pendingId,
+        amount: Number(again.pendingPriceSnapshot),
+      });
+      expect((await w.deliver(payment)).body.data.outcome).toBe("applied");
+      const paid = await w.subscription("a");
+      expect(paid).toMatchObject({
+        planId: w.h.seed.plans.base,
+        providerSubscriptionId: pendingId,
+        pendingPlanId: null,
+      });
+      expect(paid.featuresSnapshot).toMatchObject({
+        planSlug: "base",
+        features: [...PLAN_FEATURES.base],
+      });
+      expect((await overview("ownerA")).complimentary).toBe(false);
+    });
+
+    it("el alta normal (sin fila previa) sigue igual: fila sin features hasta el primer pago, y un segundo intento la apunta al plan nuevo", async () => {
+      await withoutSubscription("b");
+      await w.post("ownerB", "/api/v1/billing/checkout", { planSlug: "base" }).expect(201);
+      await w.post("ownerB", "/api/v1/billing/checkout", { planSlug: "premium" }).expect(201);
+      const sub = await w.subscription("b");
+      expect(sub).toMatchObject({
+        planId: w.h.seed.plans.premium,
+        pendingPlanId: w.h.seed.plans.premium,
+      });
+      expect((sub.featuresSnapshot as { features: string[] }).features).toEqual([]);
+    });
   });
 
   it("alta de un tenant en provisioning: el primer pago confirma la suscripcion pero NO lo activa (solo el backoffice, L11)", async () => {
