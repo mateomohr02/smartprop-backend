@@ -133,14 +133,14 @@ Las politicas de `Payment` dejan **SELECT** al contexto de tenant, pero **INSERT
 
 ### Deuda registrada
 
-Hallazgos de la revision adversarial que **no se implementaron** en esta pasada (M8, M10, M11 y M12). El pedido que origino este trabajo los nombra pero no trae su texto; quedan registrados aqui con su identificador para completarlos con el informe de la revision:
+Hallazgos de la revision adversarial que **no se implementaron** en esta pasada (M8, M10, M11 y M12):
 
-| Id  | Estado    | Descripcion                                                                           |
-| --- | --------- | ------------------------------------------------------------------------------------- |
-| M8  | pendiente | (texto del hallazgo no incluido en el pedido: completar desde el informe de revision) |
-| M10 | pendiente | (texto del hallazgo no incluido en el pedido: completar desde el informe de revision) |
-| M11 | pendiente | (texto del hallazgo no incluido en el pedido: completar desde el informe de revision) |
-| M12 | pendiente | (texto del hallazgo no incluido en el pedido: completar desde el informe de revision) |
+| Id  | Estado    | Descripcion                                                                                                                                                                                                                                                                                                                                                                                          |
+| --- | --------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| M8  | pendiente | Las alertas de pagos retenidos no llevan el id del pago y el `ErrorLog` agrupa por huella: el operador sabe el tenant pero no que pago devolver, y el panel del tenant muestra `approved` para un pago retenido. Propuesta: listado de retenidos en el backoffice (`tenantId`, `providerPaymentId`, monto; sin datos personales) y mostrar el pago retenido como "en revision" en el DTO del tenant. |
+| M10 | pendiente | Un reembolso o contracargo posterior solo alerta (`BillingPaymentReversed`): una configuracion pagada y luego contracargada deja el alta habilitada. Aceptado con alerta; opcionalmente marcar el cobro.                                                                                                                                                                                             |
+| M11 | pendiente | Bordes de calendario: en dias 29-31 y anos bisiestos `billingPeriodStart` se desvia unos 3 dias y el prorrateo queda algo menor (3-10 % de la diferencia); con un tenant al oeste de Argentina `cycleEnd(paidDay)` puede acortar el periodo 1 dia. Aceptado; mejora: calcular con el inicio real guardado.                                                                                           |
+| M12 | pendiente | El `type` del cuerpo del webhook no esta firmado (la firma cubre `data.id`, `request-id` y `ts`): quien capture una notificacion valida puede cambiarle el `type` durante 5 minutos. Dano minimo porque la consulta la hace nuestro token. Aceptado y documentado.                                                                                                                                   |
 
 ## Migraciones
 
