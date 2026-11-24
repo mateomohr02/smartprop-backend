@@ -235,6 +235,7 @@ describe("outbox · alertas globales (tenantId nulo) bajo contexto system (Postg
         ).rows.map((row) => `${row.tablename}.${row.policyname}`);
 
       expect(await policies()).toEqual([
+        "Charge.system_charge_lookup", // D43 (055): lectura puntual de Charge por id (posterior a la 010).
         "OutboxJob.system_null_select",
         "OutboxJob.system_null_update",
         "Subscription.system_provider_lookup",
@@ -258,6 +259,7 @@ describe("outbox · alertas globales (tenantId nulo) bajo contexto system (Postg
       await appClient.end();
       await migratorOrm.close();
       expect(await policies()).toEqual([
+        "Charge.system_charge_lookup",
         "OutboxJob.system_null_select",
         "OutboxJob.system_null_update",
         // M8-02 (D24): la lectura puntual de Subscription por id del proveedor es posterior a la 010 y vuelve con el `up`.
