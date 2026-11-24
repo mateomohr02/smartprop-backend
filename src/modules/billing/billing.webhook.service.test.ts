@@ -22,8 +22,11 @@ const payment: ProviderPayment = {
   approvedAt: "2026-11-11T12:00:00.000Z",
 };
 
+const NOW = "2026-11-11T12:10:00.000Z";
+
 function setup(options: { allowed?: boolean; result?: ApplyResult } = {}) {
   const provider = new FakeMercadoPagoClient();
+  const clock = new FakeClock(NOW);
   provider.setPayment(payment);
   const apply = vi
     .fn<PaymentsService["applyProviderPayment"]>()
@@ -37,10 +40,11 @@ function setup(options: { allowed?: boolean; result?: ApplyResult } = {}) {
   const service = createWebhookService({
     payments: { applyProviderPayment: apply },
     provider,
+    clock,
     limiter,
     config: { webhookReplayPerHour: 5 },
   });
-  return { service, provider, apply, consume };
+  return { service, provider, apply, consume, clock };
 }
 
 const body = (extra: Record<string, unknown> = {}) => ({
@@ -99,6 +103,7 @@ describe("servicio del webhook de Mercado Pago (SEC-03)", () => {
 
   it("el id del cuerpo debe coincidir con el de la URL firmada (sin distinguir mayusculas) o es 400", async () => {
     const { service, provider } = setup();
+    provider.setPayment({ ...payment, providerPaymentId: "PAY-1" });
     for (const urlId of ["otro", null]) {
       const error = await service.handle(body(), urlId).catch((e: unknown) => e);
       expect(error).toBeInstanceOf(CodedError);
@@ -106,6 +111,30 @@ describe("servicio del webhook de Mercado Pago (SEC-03)", () => {
     }
     await service.handle({ type: "payment", data: { id: "PAY-1" } }, "pay-1");
     expect(provider.calls).toHaveLength(1);
+  });
+
+  it("un pago que la API aun no devuelve (404) con una notificacion reciente se reintenta (503); pasada la ventana, unmatched", async () => {
+    const { service, clock } = setup();
+    const at = (isoUtc: string) => new Date(isoUtc);
+    const call = (signedAt: Date | null) =>
+      service.handle({ type: "payment", data: { id: "todavia-no" } }, "todavia-no", signedAt);
+    // El reloj es 12:10:00. Firmada hace 0, 1 y 2 min 59 s: se reintenta.
+    for (const signed of [
+      "2026-11-11T12:10:00.000Z",
+      "2026-11-11T12:09:00.000Z",
+      "2026-11-11T12:07:01.000Z",
+    ]) {
+      await expect(call(at(signed))).rejects.toBeInstanceOf(MercadoPagoUnavailableError);
+    }
+    // Sin `ts` se asume reciente.
+    await expect(call(null)).rejects.toBeInstanceOf(MercadoPagoUnavailableError);
+    // Exactamente 3 minutos y mas: ya no se reintenta.
+    expect(await call(at("2026-11-11T12:07:00.000Z"))).toEqual({ outcome: "unmatched" });
+    // El reloj inyectado mueve la ventana: una notificacion de hace 1 minuto pasa a ser vieja tras 2 minutos mas.
+    const signed = at("2026-11-11T12:09:00.000Z");
+    await expect(call(signed)).rejects.toBeInstanceOf(MercadoPagoUnavailableError);
+    clock.advance(2 * 60_000);
+    expect(await call(signed)).toEqual({ outcome: "unmatched" });
   });
 
   it("una repeticion que excede el tope se descarta SIN consultar a Mercado Pago ni aplicar", async () => {
@@ -119,10 +148,15 @@ describe("servicio del webhook de Mercado Pago (SEC-03)", () => {
     );
   });
 
-  it("un pago que la API no conoce es `unmatched`; la suscripcion se consulta pero no se aplica", async () => {
+  it("un pago que la API no conoce y cuya notificacion ya tiene mas de 3 minutos es `unmatched`; la suscripcion se consulta pero no se aplica", async () => {
     const { service, provider, apply } = setup();
+    const signedAt = new Date("2026-11-11T12:06:00.000Z"); // 4 minutos antes del reloj
     expect(
-      await service.handle({ type: "payment", data: { id: "desconocido" } }, "desconocido"),
+      await service.handle(
+        { type: "payment", data: { id: "desconocido" } },
+        "desconocido",
+        signedAt,
+      ),
     ).toEqual({
       outcome: "unmatched",
     });

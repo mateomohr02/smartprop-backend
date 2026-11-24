@@ -40,6 +40,13 @@ export interface SetupServiceDeps {
 
 const HOUR_MS = 3_600_000;
 
+const staleSetup = (): CodedError =>
+  new CodedError(
+    "La configuracion cambio mientras se procesaba el pedido: reintente",
+    409,
+    "CONFLICT",
+  );
+
 /** Ciclo con el que se registra un cobro de configuracion: el de contratacion por defecto (el ciclo real se elige en el alta). */
 const SETUP_CYCLE = DEFAULT_BILLING_CYCLE;
 
@@ -53,6 +60,9 @@ const SETUP_CYCLE = DEFAULT_BILLING_CYCLE;
  *    Si la configuracion ya esta pagada o bonificada, 409.
  *  - Bonificar deja el motivo SOLO en `Charge.waivedReason`; el `AuditLog` lleva la accion y los ids, nunca el texto libre.
  * Un tenant inexistente responde 404; uno dado de baja (`canceled`/`purged`), 409.
+ * Orden de locks: Tenant -> Charge de configuracion (`FOR UPDATE`). El webhook de un pago de configuracion bloquea solo ese
+ * `Charge`, asi que regenerar o bonificar espera a que el pago termine y despues ve el cobro ya `paid` (409): nunca se audita ni
+ * se crea nada sobre un cobro que se pago mientras tanto. Cada cambio de estado verifica que afecto una fila.
  */
 export function createSetupService(deps: SetupServiceDeps) {
   const { provider, clock, config, logger } = deps;
@@ -72,6 +82,23 @@ export function createSetupService(deps: SetupServiceDeps) {
     });
     if (!tenant) throw notFound();
     return tenant;
+  }
+
+  /**
+   * Los cobros de configuracion del tenant, con los PENDIENTES bloqueados (`FOR UPDATE`). El bloqueo va aparte de la lectura
+   * porque `SELECT ... FOR UPDATE` exige ademas la politica de UPDATE del superadmin, que solo ve los `pending`: un cobro ya
+   * `paid` o `waived` no volveria en esa consulta y pareceria que no hay configuracion cerrada. La lectura posterior (otra
+   * sentencia, READ COMMITTED) ve lo que un webhook confirmo mientras se esperaba el bloqueo.
+   */
+  async function lockedSetupCharges(tenantId: string): Promise<ChargeModel[]> {
+    const { transaction } = requireContext();
+    await ChargeModel.findAll({
+      where: { tenantId, kind: "setup", status: "pending" },
+      attributes: ["id", "tenantId"],
+      lock: transaction.LOCK.UPDATE,
+      transaction,
+    });
+    return ChargeModel.findAll({ where: { tenantId, kind: "setup" }, transaction });
   }
 
   function assertActive(tenant: TenantModel): void {
@@ -133,10 +160,7 @@ export function createSetupService(deps: SetupServiceDeps) {
         );
       }
 
-      const existing = await ChargeModel.findAll({
-        where: { tenantId, kind: "setup" },
-        transaction,
-      });
+      const existing = await lockedSetupCharges(tenantId);
       if (existing.some((row) => row.status === "paid" || row.status === "waived")) {
         throw new CodedError("La configuracion ya esta pagada o bonificada", 409, "CONFLICT");
       }
@@ -155,43 +179,51 @@ export function createSetupService(deps: SetupServiceDeps) {
       );
       // Generar otro cancela el anterior (el indice unico admite un solo `setup` pendiente).
       const previous = existing.filter((row) => row.status === "pending");
-      for (const row of previous) {
-        await ChargeModel.update(
-          { status: "canceled", canceledAt: now },
-          { where: { tenantId, id: row.id, status: "pending" }, transaction },
+      let row: ChargeModel;
+      try {
+        for (const old of previous) {
+          const [updated] = await ChargeModel.update(
+            { status: "canceled", canceledAt: now },
+            { where: { tenantId, id: old.id, status: "pending" }, transaction },
+          );
+          if (updated === 0) throw staleSetup();
+        }
+        row = await ChargeModel.create(
+          {
+            id: chargeId,
+            tenantId,
+            kind: "setup",
+            status: "pending",
+            planId: plan.id,
+            billingCycle: SETUP_CYCLE,
+            amount,
+            currency: "ARS",
+            priceVariant: body.variant,
+            providerPreferenceId: preference.providerPreferenceId,
+            checkoutUrl: preference.checkoutUrl,
+            expiresAt,
+            createdByUserId: actor.userId,
+            createdAt: now,
+          },
+          { transaction },
         );
+        await auditAdmin(actor, {
+          action: ADMIN_AUDIT_ACTIONS.setupChargeCreate,
+          entity: "Charge",
+          entityId: chargeId,
+          // Solo ids y etiquetas tecnicas: ni el monto ni el link.
+          after: {
+            affectedTenantId: tenantId,
+            kind: "setup",
+            variant: body.variant,
+            status: "pending",
+          },
+        });
+      } catch (error) {
+        // El guardado fallo (rollback): el link recien creado no debe poder pagarse.
+        await expireChargePreference({ provider, clock, logger }, preference.providerPreferenceId);
+        throw error;
       }
-      const row = await ChargeModel.create(
-        {
-          id: chargeId,
-          tenantId,
-          kind: "setup",
-          status: "pending",
-          planId: plan.id,
-          billingCycle: SETUP_CYCLE,
-          amount,
-          currency: "ARS",
-          priceVariant: body.variant,
-          providerPreferenceId: preference.providerPreferenceId,
-          checkoutUrl: preference.checkoutUrl,
-          expiresAt,
-          createdByUserId: actor.userId,
-          createdAt: now,
-        },
-        { transaction },
-      );
-      await auditAdmin(actor, {
-        action: ADMIN_AUDIT_ACTIONS.setupChargeCreate,
-        entity: "Charge",
-        entityId: chargeId,
-        // Solo ids y etiquetas tecnicas: ni el monto ni el link.
-        after: {
-          affectedTenantId: tenantId,
-          kind: "setup",
-          variant: body.variant,
-          status: "pending",
-        },
-      });
       // El link anterior se vence en Mercado Pago (mejor esfuerzo: el cobro ya esta cancelado en la base).
       for (const old of previous) {
         await expireChargePreference({ provider, clock, logger }, old.providerPreferenceId);
@@ -213,10 +245,7 @@ export function createSetupService(deps: SetupServiceDeps) {
       const { transaction } = requireContext();
       const now = clock.now();
 
-      const existing = await ChargeModel.findAll({
-        where: { tenantId, kind: "setup" },
-        transaction,
-      });
+      const existing = await lockedSetupCharges(tenantId);
       if (existing.some((row) => row.status === "paid" || row.status === "waived")) {
         throw new CodedError("La configuracion ya esta pagada o bonificada", 409, "CONFLICT");
       }
@@ -225,10 +254,12 @@ export function createSetupService(deps: SetupServiceDeps) {
       let planId: string;
       let toExpire: string | null = null;
       if (pending) {
-        await ChargeModel.update(
+        const [updated] = await ChargeModel.update(
           { status: "waived", waivedReason: body.reason },
           { where: { tenantId, id: pending.id, status: "pending" }, transaction },
         );
+        // Si el cobro ya no esta pendiente (se pago), no se bonifica ni se audita.
+        if (updated === 0) throw staleSetup();
         chargeId = pending.id;
         planId = pending.planId;
         toExpire = pending.providerPreferenceId;

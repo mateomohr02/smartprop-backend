@@ -1,6 +1,7 @@
 import {
   CheckoutRequestSchema,
   CreateSetupChargeRequestSchema,
+  parseMercadoPagoSignature,
   WaiveSetupRequestSchema,
   PaymentListQuerySchema,
   type CheckoutRequest,
@@ -60,6 +61,14 @@ const BILLING_ROLES: readonly UserRole[] = ["owner", "admin"];
 /** Un `ts` de la firma a mas de 5 minutos del reloj del servidor se rechaza (401), aunque el HMAC sea valido. */
 export const WEBHOOK_TS_TOLERANCE_SECONDS = 300;
 const MINUTE_MS = 60_000;
+
+/** Instante del `ts` de la firma (segundos o milisegundos desde epoch); ya verificada antes de llegar aqui. */
+function signedAtOf(header: string | undefined): Date | null {
+  const parsed = parseMercadoPagoSignature(header);
+  if (parsed === null) return null;
+  const value = Number(parsed.ts);
+  return Number.isFinite(value) ? new Date(parsed.ts.length >= 13 ? value : value * 1000) : null;
+}
 const HOUR_MS = 3_600_000;
 
 /**
@@ -124,7 +133,15 @@ export function registerBillingRoutes(registry: RouteRegistry, deps: BillingModu
     limit: DEFAULT_ADMIN_CONFIG.writePerMinute,
     windowMs: ADMIN_MINUTE_MS,
   };
-  const webhooks = createWebhookService({ payments, pending, provider, limiter, config, logger });
+  const webhooks = createWebhookService({
+    payments,
+    pending,
+    provider,
+    clock,
+    limiter,
+    config,
+    logger,
+  });
 
   const readLimits = sessionRateLimits(
     limiter,
@@ -290,6 +307,7 @@ export function registerBillingRoutes(registry: RouteRegistry, deps: BillingModu
           const result = await webhooks.handle(
             req.body,
             typeof dataId === "string" ? dataId : null,
+            signedAtOf(req.get("x-signature")),
           );
           sendResponse(res, 200, result);
         } catch (error) {

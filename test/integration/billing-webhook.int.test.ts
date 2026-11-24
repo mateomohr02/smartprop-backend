@@ -458,8 +458,23 @@ describe("webhook de Mercado Pago (M8-03, SEC-03, FUN-10)", () => {
       expect(outcome(await w.deliver(payment))).toBe("unmatched");
       const noSub = await w.paymentFor("a", { providerSubscriptionId: null });
       expect(outcome(await w.deliver(noSub))).toBe("unmatched");
-      expect(outcome(await w.webhook("999999"))).toBe("unmatched");
+      // Una notificacion firmada hace 4 minutos (dentro de la tolerancia de la firma, fuera de la ventana de reintento).
+      const fourMinutesAgo = String(Math.floor(w.h.clock.now().getTime() / 1000) - 240);
+      expect(outcome(await w.webhook("999999", { ts: fourMinutesAgo }))).toBe("unmatched");
       await expectUnchanged(before);
+    });
+
+    it("un pago que Mercado Pago aun no devuelve (404) con una notificacion RECIENTE responde 503 para que reintente; cuando Mercado Pago ya lo tiene, se aplica", async () => {
+      const before = await snapshots();
+      const fresh = await w.webhook("999999");
+      expect(fresh.status).toBe(503);
+      await expectUnchanged(before);
+      // Reintento: el pago ya se puede consultar y se aplica una sola vez.
+      const payment = await w.paymentFor("a");
+      await w.seedProviderSubscription("a", "2026-12-20");
+      const res = await w.deliver(payment);
+      expect(res.status).toBe(200);
+      expect(outcome(res)).toBe("applied");
     });
 
     it("el pago de la suscripcion de B solo cambia a B, y el de A solo a A", async () => {

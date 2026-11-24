@@ -16,6 +16,7 @@ import {
   type CheckoutRequest,
   type CheckoutResultDto,
 } from "@smartprop/shared";
+import { UniqueConstraintError } from "sequelize";
 import { ChargeModel } from "../../db/models/charge.model.js";
 import { SubscriptionModel } from "../../db/models/subscription.model.js";
 import { TenantModel } from "../../db/models/tenant.model.js";
@@ -39,7 +40,7 @@ import {
   providerUnavailable,
 } from "./billing.charges.js";
 import type { BillingConfig } from "./billing.config.js";
-import { subscriptionFieldsFor } from "./billing.plans.js";
+import { markProviderAmountSync, subscriptionFieldsFor } from "./billing.plans.js";
 
 export interface CheckoutServiceDeps {
   provider: MercadoPagoClient;
@@ -65,9 +66,12 @@ const conflict = (message: string): CodedError => new CodedError(message, 409, "
  *    48 h) o, si queda bajo `MIN_CHARGE_AMOUNT`, rige ya sin cobro; DOWNGRADE y CAMBIO DE CICLO = preaprobacion nueva que arranca
  *    el dia siguiente al fin del periodo pagado; UPGRADE + CAMBIO DE CICLO = 422 (un cambio por vez). Con un prorrateo o un
  *    cambio programado pendiente no se acepta otro (409): se cancela con `cancelPending`.
+ *  - Orden de locks (el mismo que usa el webhook y `cancelPending`; ver el README): Subscription -> Charge (prorrateo pendiente).
+ *    Ambos se bloquean ANTES de llamar a Mercado Pago: dos checkouts del mismo tenant se serializan y el segundo ve lo que dejo
+ *    el primero.
  *  - Mercado Pago se llama dentro de la transaccion del request (con tope de tiempo) y ANTES de guardar: si falla, nada se
- *    persiste; si falla el guardado, queda en Mercado Pago un link o una preaprobacion que nadie paga (y un pago a un cobro
- *    desconocido genera una alerta, ver `charge_unknown`).
+ *    persiste; si falla el guardado, el link o la preaprobacion recien creados se vencen o cancelan (mejor esfuerzo; un pago a un
+ *    cobro desconocido genera una alerta, ver `charge_unknown`).
  */
 export function createCheckoutService(deps: CheckoutServiceDeps) {
   const { provider, clock, config, logger } = deps;
@@ -83,6 +87,15 @@ export function createCheckoutService(deps: CheckoutServiceDeps) {
       ]);
     }
     return price.amount;
+  }
+
+  /** Cancela en Mercado Pago una preaprobacion recien creada cuyo guardado fallo (mejor esfuerzo: nadie la autorizo aun). */
+  async function cancelOrphanSubscription(providerSubscriptionId: string): Promise<void> {
+    try {
+      await provider.cancelSubscription(providerSubscriptionId);
+    } catch {
+      logger?.warn({}, "billing checkout: no se pudo cancelar la preaprobacion huerfana");
+    }
   }
 
   return {
@@ -129,6 +142,17 @@ export function createCheckoutService(deps: CheckoutServiceDeps) {
         lock: transaction.LOCK.UPDATE,
         transaction,
       });
+      // Orden de locks: Subscription -> Charge (prorrateo pendiente). Bloqueado ANTES de hablar con Mercado Pago.
+      const pendingCharge = sub
+        ? await ChargeModel.findOne({
+            where: { tenantId, kind: "proration", status: "pending" },
+            attributes: ["id", "tenantId", "expiresAt"],
+            lock: transaction.LOCK.UPDATE,
+            transaction,
+          })
+        : null;
+      const liveProration =
+        pendingCharge !== null && !(pendingCharge.expiresAt && pendingCharge.expiresAt <= now);
       const activated = sub !== null && sub.providerSubscriptionId !== null;
       const today = toDayKey(now, tenant.timezone);
 
@@ -144,17 +168,15 @@ export function createCheckoutService(deps: CheckoutServiceDeps) {
           tenant.status === "blocked" ||
           (periodEnd !== null && today > periodEnd);
 
-        if (!regularizing) {
+        if (regularizing) {
+          // Un cambio por vez tambien al regularizar (D43.5): un prorrateo vivo se cancela con `DELETE /billing/pending-change`
+          // antes de contratar una preaprobacion nueva (que puede cambiar de plan y dejaria el prorrateo desactualizado).
+          if (liveProration) {
+            throw conflict("Ya hay un cambio de plan pendiente: cancelelo antes de pedir otro");
+          }
+        } else {
           // Un cambio por vez (D43.5): con un prorrateo o un cambio programado en curso no se acepta otro.
-          const pendingCharge = await ChargeModel.findOne({
-            where: { tenantId, kind: "proration", status: "pending" },
-            attributes: ["id", "tenantId", "expiresAt"],
-            transaction,
-          });
-          if (
-            sub.pendingPlanId !== null ||
-            (pendingCharge && !(pendingCharge.expiresAt && pendingCharge.expiresAt <= now))
-          ) {
+          if (sub.pendingPlanId !== null || liveProration) {
             throw conflict("Ya hay un cambio de plan pendiente: cancelelo antes de pedir otro");
           }
           const kind = classifyPlanChange(
@@ -191,6 +213,7 @@ export function createCheckoutService(deps: CheckoutServiceDeps) {
             if (!isChargeableAmount(prorated)) {
               // Bajo el minimo cobrable: rige ya, sin cobro (D43.5). El monto de la preaprobacion se empuja a Mercado Pago
               // (`providerAmountTarget`, reintentable por el cron).
+              const previousPrice = sub.priceSnapshot;
               Object.assign(
                 sub,
                 subscriptionFieldsFor(plan, {
@@ -198,7 +221,7 @@ export function createCheckoutService(deps: CheckoutServiceDeps) {
                   amount: newCycleAmount,
                 }),
               );
-              sub.providerAmountTarget = newCycleAmount;
+              markProviderAmountSync(sub, { previousPrice, target: newCycleAmount, now });
               await sub.save({ transaction });
               return CheckoutResultDtoSchema.parse({ kind: "applied" });
             }
@@ -213,32 +236,41 @@ export function createCheckoutService(deps: CheckoutServiceDeps) {
                 expiresAt,
               },
             );
-            // Un prorrateo pendiente ya vencido que el cron aun no cerro se reemplaza (el indice unico admite uno solo).
-            if (pendingCharge) {
-              pendingCharge.status = "canceled";
-              pendingCharge.canceledAt = now;
-              await pendingCharge.save({ transaction });
+            try {
+              // Un prorrateo pendiente ya vencido que el cron aun no cerro se reemplaza (el indice unico admite uno solo).
+              if (pendingCharge) {
+                pendingCharge.status = "canceled";
+                pendingCharge.canceledAt = now;
+                await pendingCharge.save({ transaction });
+              }
+              await ChargeModel.create(
+                {
+                  id: chargeId,
+                  tenantId,
+                  kind: "proration",
+                  status: "pending",
+                  planId: plan.id,
+                  billingCycle: sub.billingCycle,
+                  amount: prorated,
+                  currency: "ARS",
+                  targetAmount: newCycleAmount,
+                  priceVariant: null,
+                  providerPreferenceId: preference.providerPreferenceId,
+                  checkoutUrl: preference.checkoutUrl,
+                  expiresAt,
+                  createdByUserId: session.userId,
+                  createdAt: now,
+                },
+                { transaction },
+              );
+            } catch (error) {
+              // El guardado fallo (la transaccion hace rollback): el link ya creado en Mercado Pago no debe poder pagarse.
+              await expireChargePreference(
+                { provider, clock, logger },
+                preference.providerPreferenceId,
+              );
+              throw error;
             }
-            await ChargeModel.create(
-              {
-                id: chargeId,
-                tenantId,
-                kind: "proration",
-                status: "pending",
-                planId: plan.id,
-                billingCycle: sub.billingCycle,
-                amount: prorated,
-                currency: "ARS",
-                targetAmount: newCycleAmount,
-                priceVariant: null,
-                providerPreferenceId: preference.providerPreferenceId,
-                checkoutUrl: preference.checkoutUrl,
-                expiresAt,
-                createdByUserId: session.userId,
-                createdAt: now,
-              },
-              { transaction },
-            );
             return CheckoutResultDtoSchema.parse({
               kind: "proration",
               provider: "mercadopago",
@@ -319,22 +351,32 @@ export function createCheckoutService(deps: CheckoutServiceDeps) {
       let replacedPending: string | null = null;
       if (!sub) {
         // Alta: sin features ni periodo hasta el primer pago aprobado (D24).
-        await SubscriptionModel.create(
-          {
-            id: subscriptionId,
-            tenantId,
-            ...subscriptionFieldsFor(plan, { billingCycle: cycle, amount }),
-            featuresSnapshot: buildFeaturesSnapshot(plan.slug, []),
-            status: "active",
-            currentPeriodEnd: null,
-            providerSubscriptionId: null,
-            pendingPlanId: plan.id,
-            pendingProviderSubscriptionId: created.providerSubscriptionId,
-            pendingPriceSnapshot: amount,
-            pendingBillingCycle: cycle,
-          },
-          { transaction },
-        );
+        try {
+          await SubscriptionModel.create(
+            {
+              id: subscriptionId,
+              tenantId,
+              ...subscriptionFieldsFor(plan, { billingCycle: cycle, amount }),
+              featuresSnapshot: buildFeaturesSnapshot(plan.slug, []),
+              status: "active",
+              currentPeriodEnd: null,
+              providerSubscriptionId: null,
+              pendingPlanId: plan.id,
+              pendingProviderSubscriptionId: created.providerSubscriptionId,
+              pendingPriceSnapshot: amount,
+              pendingBillingCycle: cycle,
+            },
+            { transaction },
+          );
+        } catch (error) {
+          // La preaprobacion recien creada queda huerfana: se cancela (mejor esfuerzo) y la transaccion hace rollback.
+          await cancelOrphanSubscription(created.providerSubscriptionId);
+          // Dos altas simultaneas del mismo tenant: la otra gano el `UNIQUE (tenantId)` (el INSERT esperó su commit).
+          if (error instanceof UniqueConstraintError) {
+            throw conflict("Ya hay una contratacion en curso: reintente en unos instantes");
+          }
+          throw error;
+        }
       } else {
         replacedPending = sub.pendingProviderSubscriptionId;
         if (!activated) {
@@ -348,7 +390,12 @@ export function createCheckoutService(deps: CheckoutServiceDeps) {
         // El precio y el ciclo de ESTE cambio quedan fijados ahora: es lo que se espera en su primer pago.
         sub.pendingPriceSnapshot = amount;
         sub.pendingBillingCycle = cycle;
-        await sub.save({ transaction });
+        try {
+          await sub.save({ transaction });
+        } catch (error) {
+          await cancelOrphanSubscription(created.providerSubscriptionId);
+          throw error;
+        }
       }
 
       // Un cambio pendiente anterior que nadie pago queda reemplazado: se cancela en el proveedor (mejor esfuerzo).
@@ -371,6 +418,12 @@ export function createCheckoutService(deps: CheckoutServiceDeps) {
       const { transaction } = requireContext();
       const now = clock.now();
 
+      // Orden de locks: Subscription -> Charge (el mismo del checkout y del webhook).
+      const sub = await SubscriptionModel.findOne({
+        where: { tenantId },
+        lock: transaction.LOCK.UPDATE,
+        transaction,
+      });
       const charge = await ChargeModel.findOne({
         where: { tenantId, kind: "proration", status: "pending" },
         lock: transaction.LOCK.UPDATE,
@@ -383,11 +436,6 @@ export function createCheckoutService(deps: CheckoutServiceDeps) {
         await expireChargePreference({ provider, clock, logger }, charge.providerPreferenceId);
         return { canceled: "proration" };
       }
-      const sub = await SubscriptionModel.findOne({
-        where: { tenantId },
-        lock: transaction.LOCK.UPDATE,
-        transaction,
-      });
       if (!sub || sub.pendingPlanId === null) throw notFound();
       const pendingProviderId = sub.pendingProviderSubscriptionId;
       sub.pendingPlanId = null;
