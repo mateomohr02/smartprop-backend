@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import type { ProviderPayment, ProviderSubscription } from "@smartprop/shared";
 import type { Express } from "express";
+import type { Client } from "pg";
 import request from "supertest";
 import type { AppDeps } from "../src/app.js";
 import {
@@ -80,6 +81,11 @@ export interface BillingWorld {
   billingAlerts(): Promise<Array<{ errorType: string; tenantId: string | null }>>;
   /** Cambia el precio MENSUAL de un plan: `Plan.priceAmount` y su `PlanPrice` mensual (el checkout lee este ultimo, D43.4). */
   setMonthlyPrice(slug: string, amount: number): Promise<void>;
+  /**
+   * Cuantas conexiones de la base esperan HOY un bloqueo (`pg_stat_activity`, `wait_event_type = 'Lock'`). Solo OBSERVA: `migrator`
+   * y `app` no ven el estado de las sesiones de otros roles, asi que se consulta con una conexion de superusuario.
+   */
+  blockedBackends(): Promise<number>;
   /** Vuelve a sembrar la base (y el proveedor falso) y recrea las sesiones. */
   reset(): Promise<void>;
   close(): Promise<void>;
@@ -118,10 +124,15 @@ export async function startBillingWorld(
   };
   await prepare();
 
+  /** Conexion de superusuario SOLO para observar `pg_stat_activity` (nunca para aserciones de aislamiento). */
+  let monitor: Client | null = null;
+  const monitorClient = async (): Promise<Client> => (monitor ??= await h.pg.connect("superuser"));
+
   /** Espera (consultando, sin esperas fijas) a que ninguna otra conexion tenga una sentencia o transaccion en curso. */
   const settle = async (): Promise<void> => {
+    const observer = await monitorClient();
     for (let attempt = 0; attempt < 100; attempt += 1) {
-      const { rows } = await h.migrator.query<{ n: number }>(
+      const { rows } = await observer.query<{ n: number }>(
         `SELECT count(*)::int AS n FROM pg_stat_activity
           WHERE datname = current_database() AND pid <> pg_backend_pid()
             AND backend_type = 'client backend' AND state <> 'idle'`,
@@ -300,6 +311,16 @@ export async function startBillingWorld(
         [slug, amount],
       );
     },
+    async blockedBackends() {
+      const { rows } = await (
+        await monitorClient()
+      ).query<{ n: number }>(
+        `SELECT count(*)::int AS n FROM pg_stat_activity
+          WHERE datname = current_database() AND pid <> pg_backend_pid()
+            AND wait_event_type = 'Lock'`,
+      );
+      return Number(rows[0]!.n);
+    },
     async reset() {
       // El TRUNCATE de la siembra toma bloqueos exclusivos: si algo del test anterior sigue corriendo en el servidor (p. ej. el
       // registro de un error 5xx que se escribe despues de responder), se espera a que termine en vez de interbloquear.
@@ -309,6 +330,7 @@ export async function startBillingWorld(
       await prepare();
     },
     async close() {
+      await monitor?.end().catch(() => undefined);
       await h.close();
     },
   };

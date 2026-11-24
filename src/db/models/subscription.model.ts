@@ -46,6 +46,8 @@ export class SubscriptionModel extends Model<
   declare providerAmountPrevious: CreationOptional<number | null>;
   /** Desde cuando esta puesta la marca `providerAmountTarget` (para alertar si no se sincroniza). */
   declare providerAmountTargetSince: CreationOptional<Date | null>;
+  /** Montos empujados a Mercado Pago con un PUT (o en vuelo) desde que esta puesta la marca: tambien pueden estar cobrandose. */
+  declare providerAmountPushed: CreationOptional<number[] | null>;
   /** D43.7: Mercado Pago informo la preaprobacion vigente como cancelada. */
   declare providerCancelledAt: CreationOptional<Date | null>;
   declare createdAt: CreationOptional<Date>;
@@ -72,6 +74,7 @@ export class SubscriptionModel extends Model<
         providerAmountTarget: { type: DataTypes.INTEGER, allowNull: true },
         providerAmountPrevious: { type: DataTypes.INTEGER, allowNull: true },
         providerAmountTargetSince: { type: DataTypes.DATE, allowNull: true },
+        providerAmountPushed: { type: DataTypes.ARRAY(DataTypes.INTEGER), allowNull: true },
         providerCancelledAt: { type: DataTypes.DATE, allowNull: true },
         createdAt: DataTypes.DATE,
         updatedAt: DataTypes.DATE,

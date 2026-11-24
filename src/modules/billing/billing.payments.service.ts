@@ -31,10 +31,15 @@ import {
 import type { Clock } from "../../shared/clock/index.js";
 import type { ErrorRecorder } from "../../shared/errorlog/index.js";
 import type { RunnerLogger } from "../../shared/outbox/index.js";
-import { requireContext, withTenantContext } from "../../shared/tenancy/index.js";
-import { createLifecycleService } from "./billing.lifecycle.service.js";
-import { AMOUNT_SYNC_STALE_HOURS } from "./billing.config.js";
 import {
+  requireContext,
+  withPaymentWriterContext,
+  withTenantContext,
+} from "../../shared/tenancy/index.js";
+import { createLifecycleService } from "./billing.lifecycle.service.js";
+import { AMOUNT_SYNC_STALE_HOURS, PROVIDER_AMOUNT_PREVIOUS_MAX_DAYS } from "./billing.config.js";
+import {
+  acceptablePreviousAmounts,
   clearProviderAmountSync,
   markProviderAmountSync,
   subscriptionFieldsFor,
@@ -231,11 +236,13 @@ export function createPaymentsService(deps: PaymentsServiceDeps) {
     const expectedAmount = isPending ? sub.pendingPriceSnapshot : sub.priceSnapshot;
     // Con la marca del monto activa (el PUT a Mercado Pago aun no se aplico) el monto ANTERIOR de la preaprobacion vigente
     // tambien es valido: Mercado Pago lo sigue cobrando. Sin marca, o en un cambio pendiente, no.
-    const previousAmount =
-      !isPending && sub.providerAmountTarget !== null ? sub.providerAmountPrevious : null;
+    // Vale el monto previo y todo lo que se empujo (incluso un PUT en vuelo cuando otro upgrade cambio el objetivo), hasta
+    // `PROVIDER_AMOUNT_PREVIOUS_MAX_DAYS` desde la marca: despues se retiene como `amount_mismatch` y alerta.
+    const previousAmounts = isPending
+      ? []
+      : acceptablePreviousAmounts(sub, clock.now(), PROVIDER_AMOUNT_PREVIOUS_MAX_DAYS);
     const amountMatches =
-      payment.amount === expectedAmount ||
-      (previousAmount !== null && payment.amount === previousAmount);
+      payment.amount === expectedAmount || previousAmounts.includes(payment.amount);
 
     const finalKey = paymentApplyIdempotencyKey(payment.providerPaymentId, payment.status);
     const where = { tenantId, provider: PROVIDER, providerPaymentId: payment.providerPaymentId };
@@ -556,7 +563,7 @@ export function createPaymentsService(deps: PaymentsServiceDeps) {
       }
       return { outcome: "unmatched", approved: false };
     }
-    const result = await withTenantContext(sequelize, ref.tenantId, () =>
+    const result = await withPaymentWriterContext(sequelize, ref.tenantId, () =>
       applyChargeInTenant({ tenantId: ref.tenantId, chargeId: ref.chargeId, payment }),
     );
     if (result.anomaly) await raise(result.anomaly, ref.tenantId);
@@ -638,6 +645,31 @@ export function createPaymentsService(deps: PaymentsServiceDeps) {
       }
       throw error;
     }
+    // Antes del PUT se deja constancia (durable) del monto que se empuja: si otro upgrade cambia el objetivo mientras el PUT esta
+    // en vuelo, Mercado Pago puede cobrar este monto y el pago se acepta (`acceptablePreviousAmounts`). Si la marca ya cambio, no
+    // se empuja un monto desactualizado: lo reintenta el cron con el objetivo vigente.
+    const recorded = await withTenantContext(sequelize, tenantId, async () => {
+      const { transaction } = requireContext();
+      const sub = await SubscriptionModel.findOne({
+        where: { tenantId, id: pending.id },
+        lock: transaction.LOCK.UPDATE,
+        transaction,
+      });
+      if (
+        !sub ||
+        sub.providerSubscriptionId !== pending.providerId ||
+        sub.providerAmountTarget !== pending.amount
+      ) {
+        return false;
+      }
+      const pushed = sub.providerAmountPushed ?? [];
+      if (!pushed.includes(pending.amount)) {
+        sub.providerAmountPushed = [...pushed, pending.amount];
+        await sub.save({ transaction });
+      }
+      return true;
+    });
+    if (!recorded) return false;
     try {
       await provider.updateSubscriptionAmount(pending.providerId, pending.amount, "ARS");
     } catch (error) {
@@ -659,6 +691,7 @@ export function createPaymentsService(deps: PaymentsServiceDeps) {
           providerAmountTarget: null,
           providerAmountPrevious: null,
           providerAmountTargetSince: null,
+          providerAmountPushed: null,
         },
         {
           where: {
@@ -714,7 +747,7 @@ export function createPaymentsService(deps: PaymentsServiceDeps) {
         if (nextPaymentDay === null) throw new MercadoPagoUnavailableError("sin proximo cobro");
       }
 
-      const result = await withTenantContext(sequelize, ref.tenantId, () =>
+      const result = await withPaymentWriterContext(sequelize, ref.tenantId, () =>
         applyInTenant({
           tenantId: ref.tenantId,
           subscriptionId: ref.subscriptionId,

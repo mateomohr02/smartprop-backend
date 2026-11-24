@@ -50,6 +50,8 @@ export class FakeMercadoPagoClient implements MercadoPagoClient {
    * vez). Sin gancho no espera nada.
    */
   beforeCreateSubscription: (() => Promise<void>) | null = null;
+  /** Gancho que `updateSubscriptionAmount` espera antes de responder (un PUT "en vuelo" en las pruebas de concurrencia). */
+  beforeUpdateSubscriptionAmount: (() => Promise<void>) | null = null;
   /** Si es un numero, `createPreference` rechaza el pedido si el monto es MENOR (el minimo de Mercado Pago). */
   preferenceMinimumAmount: number | null = null;
   /** Preferencias creadas, por id (`expired` = ya vencidas con `expirePreference`). */
@@ -159,6 +161,7 @@ export class FakeMercadoPagoClient implements MercadoPagoClient {
     this.updateAmountFails = false;
     this.updateAmountRejects = false;
     this.beforeCreateSubscription = null;
+    this.beforeUpdateSubscriptionAmount = null;
     this.preferenceMinimumAmount = null;
     this.paymentCounter = 0;
     this.preferenceCounter = 0;
@@ -237,19 +240,15 @@ export class FakeMercadoPagoClient implements MercadoPagoClient {
     return Promise.resolve();
   }
 
-  updateSubscriptionAmount(id: string, amount: number, _currency?: "ARS"): Promise<void> {
+  async updateSubscriptionAmount(id: string, amount: number, _currency?: "ARS"): Promise<void> {
     this.calls.push({ method: "updateSubscriptionAmount", id, amount });
-    try {
-      this.guard();
-      if (this.updateAmountFails) throw new MercadoPagoUnavailableError();
-      if (this.updateAmountRejects) throw new MercadoPagoRejectedError(400);
-    } catch (error) {
-      return Promise.reject(error as Error);
-    }
+    if (this.beforeUpdateSubscriptionAmount) await this.beforeUpdateSubscriptionAmount();
+    this.guard();
+    if (this.updateAmountFails) throw new MercadoPagoUnavailableError();
+    if (this.updateAmountRejects) throw new MercadoPagoRejectedError(400);
     this.amountUpdates.push({ id, amount });
     const current = this.subscriptions.get(id);
     if (current) this.subscriptions.set(id, { ...current, amount });
-    return Promise.resolve();
   }
 
   getPayment(id: string, kind: ProviderPaymentKind): Promise<ProviderPayment | null> {

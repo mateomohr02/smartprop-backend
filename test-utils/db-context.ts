@@ -11,6 +11,8 @@ export interface RawContext {
   providerSubscriptionId?: string;
   /** Solo `system` (D43): id de un `Charge` (`app.charge_id`). */
   chargeId?: string;
+  /** Solo contexto de tenant (D43, migracion 059): lo fija el codigo que aplica pagos (`app.payment_writer`). */
+  paymentWriter?: boolean;
 }
 
 /**
@@ -30,7 +32,8 @@ export async function inContext<T>(
         `SELECT set_config('app.tenant_id', $1, true), set_config('app.role', $2, true),
                 set_config('app.user_id', $3, true), set_config('app.audit_tenant_id', $4, true),
                 set_config('app.provider_subscription_id', $5, true),
-                set_config('app.charge_id', $6, true)`,
+                set_config('app.charge_id', $6, true),
+                set_config('app.payment_writer', $7, true)`,
         [
           ctx.tenantId ?? "",
           ctx.role ?? "",
@@ -38,6 +41,7 @@ export async function inContext<T>(
           ctx.auditTenantId ?? "",
           ctx.providerSubscriptionId ?? "",
           ctx.chargeId ?? "",
+          ctx.paymentWriter ? "on" : "",
         ],
       );
     }

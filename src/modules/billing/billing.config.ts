@@ -76,6 +76,13 @@ export function buildChargeBackUrls(backUrl: string): {
 export const AMOUNT_SYNC_STALE_HOURS = 24;
 
 /**
+ * Dias que, con la marca `providerAmountTarget` activa, siguen valiendo los montos que Mercado Pago todavia puede estar cobrando
+ * (el previo y los empujados): pasado ese tope un pago por uno de ellos se retiene como `amount_mismatch` y alerta. Cuenta desde
+ * `Subscription.providerAmountTargetSince`. Cubre un ciclo mensual completo mas margen: despues de eso hay que corregirlo a mano.
+ */
+export const PROVIDER_AMOUNT_PREVIOUS_MAX_DAYS = 14;
+
+/**
  * Minutos desde el `ts` firmado del webhook durante los que un pago que Mercado Pago aun no devuelve (404) se responde 503 para que
  * reintente (consistencia eventual: la notificacion puede llegar antes de que el pago se pueda consultar). Debe ser MENOR que la
  * tolerancia de la firma (`WEBHOOK_TS_TOLERANCE_SECONDS`, 5 min): una notificacion mas vieja ya se rechaza antes con 401, y asi el

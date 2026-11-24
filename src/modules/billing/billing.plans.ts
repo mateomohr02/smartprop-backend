@@ -69,8 +69,35 @@ export function toPlanDtoFromRow(plan: PlanRow, prices?: readonly PlanPriceDto[]
 
 type AmountSyncFields = Pick<
   SubscriptionModel,
-  "providerAmountTarget" | "providerAmountPrevious" | "providerAmountTargetSince"
+  | "providerAmountTarget"
+  | "providerAmountPrevious"
+  | "providerAmountTargetSince"
+  | "providerAmountPushed"
 >;
+
+/**
+ * Montos con que Mercado Pago PUEDE estar cobrando la preaprobacion vigente mientras la marca del monto esta activa y dentro del
+ * tope de `maxDays` (el que se cobraba antes de la marca y TODOS los que se empujaron con un PUT, incluso uno aun en vuelo cuando
+ * otro upgrade cambio el objetivo). Sin marca, fuera del tope o sin fecha: ninguno. No incluye `priceSnapshot`: lo suma quien llama.
+ */
+export function acceptablePreviousAmounts(
+  sub: Pick<
+    SubscriptionModel,
+    | "providerAmountTarget"
+    | "providerAmountPrevious"
+    | "providerAmountTargetSince"
+    | "providerAmountPushed"
+  >,
+  now: Date,
+  maxDays: number,
+): number[] {
+  if (sub.providerAmountTarget === null || sub.providerAmountTargetSince === null) return [];
+  if (now.getTime() - sub.providerAmountTargetSince.getTime() > maxDays * 86_400_000) return [];
+  return [
+    ...(sub.providerAmountPrevious === null ? [] : [sub.providerAmountPrevious]),
+    ...(sub.providerAmountPushed ?? []),
+  ];
+}
 
 /**
  * Pone la marca de sincronizacion del monto de la preaprobacion (D43.5, migracion 056) tras un upgrade: `target` es el monto
@@ -90,6 +117,8 @@ export function markProviderAmountSync(
   sub.providerAmountTargetSince =
     active && sub.providerAmountTargetSince !== null ? sub.providerAmountTargetSince : input.now;
   sub.providerAmountTarget = input.target;
+  // Lo ya empujado sigue siendo un monto que Mercado Pago puede cobrar: solo se vacia al nacer una marca nueva.
+  if (!active) sub.providerAmountPushed = null;
 }
 
 /** Limpia la marca (sincronizado, o la preaprobacion ya es otra y nacio con su monto). */
@@ -97,4 +126,5 @@ export function clearProviderAmountSync(sub: AmountSyncFields): void {
   sub.providerAmountTarget = null;
   sub.providerAmountPrevious = null;
   sub.providerAmountTargetSince = null;
+  sub.providerAmountPushed = null;
 }

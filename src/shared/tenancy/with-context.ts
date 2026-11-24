@@ -41,12 +41,14 @@ async function applyContext(
   context: Omit<TenancyContext, "transaction">,
   providerSubscriptionId: string | null,
   chargeId: string | null,
+  paymentWriter: boolean,
 ): Promise<void> {
   await sequelize.query(
     `SELECT set_config('app.tenant_id', $1, true), set_config('app.role', $2, true),
             set_config('app.user_id', $3, true), set_config('app.audit_tenant_id', $4, true),
             set_config('app.provider_subscription_id', $5, true),
-            set_config('app.charge_id', $6, true)`,
+            set_config('app.charge_id', $6, true),
+            set_config('app.payment_writer', $7, true)`,
     {
       bind: [
         context.tenantId ?? "",
@@ -55,6 +57,7 @@ async function applyContext(
         context.auditTenantId ?? "",
         providerSubscriptionId ?? "",
         chargeId ?? "",
+        paymentWriter ? "on" : "",
       ],
       type: QueryTypes.SELECT,
       transaction,
@@ -84,6 +87,12 @@ export interface ContextSpec {
    * (politica `system_charge_lookup`) para ubicar al tenant de un pago `chg:`; nada mas.
    */
   chargeId?: string;
+  /**
+   * Solo el contexto de `tenant` (D43, migracion 059): la transaccion la abre el codigo que APLICA pagos de Mercado Pago (webhook y
+   * cron), unico autorizado a insertar o modificar un `Payment`. Fija `app.payment_writer = 'on'`, que exigen las politicas de
+   * escritura de `Payment`. Un request del panel nunca lo fija. Ver `withPaymentWriterContext`.
+   */
+  paymentWriter?: boolean;
 }
 
 /**
@@ -122,6 +131,10 @@ export async function openContext(sequelize: Sequelize, spec: ContextSpec): Prom
     if (!isUuid(spec.chargeId)) throw new TenancyError("identificador invalido");
   }
 
+  if (spec.paymentWriter === true && kind !== "tenant") {
+    throw new TenancyError("paymentWriter es solo del contexto de tenant");
+  }
+
   const base = {
     kind,
     tenantId: spec.tenantId ?? null,
@@ -136,6 +149,7 @@ export async function openContext(sequelize: Sequelize, spec: ContextSpec): Prom
       base,
       spec.providerSubscriptionId ?? null,
       spec.chargeId ?? null,
+      spec.paymentWriter === true,
     );
   } catch (error) {
     await transaction.rollback().catch(() => undefined);
@@ -171,6 +185,20 @@ export function withTenantContext<T>(
   fn: (context: TenancyContext) => Promise<T>,
 ): Promise<T> {
   return run(sequelize, { kind: "tenant", tenantId }, fn);
+}
+
+/**
+ * Aplicacion de un pago de Mercado Pago (webhook y cron `billing-pending-poll`, D43): igual que `withTenantContext`, pero fija
+ * `app.payment_writer = 'on'`. Las politicas de `Payment` solo dejan INSERT y UPDATE con esa variable: un request de tenant (que abre
+ * su transaccion con `withTenantContext` o el middleware) no puede insertar ni modificar un pago, aunque su codigo tuviera un bug.
+ * Solo lo usa el modulo `billing` al aplicar un pago YA consultado a la API de Mercado Pago.
+ */
+export function withPaymentWriterContext<T>(
+  sequelize: Sequelize,
+  tenantId: string,
+  fn: (context: TenancyContext) => Promise<T>,
+): Promise<T> {
+  return run(sequelize, { kind: "tenant", tenantId, paymentWriter: true }, fn);
 }
 
 /** Job del worker que lista tenants (D20). Sin acceso a datos de ningun tenant. */

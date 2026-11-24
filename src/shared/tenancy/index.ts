@@ -13,6 +13,7 @@ export {
   openContext,
   withAuditTenant,
   withChargeLookupContext,
+  withPaymentWriterContext,
   withProviderLookupContext,
   withSuperadminContext,
   withSystemContext,

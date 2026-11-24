@@ -92,9 +92,10 @@ Llamadas a Mercado Pago: las que crean un link o una preaprobacion se hacen **co
 
 Tras un upgrade, `Subscription.providerAmountTarget` guarda el monto que la preaprobacion debe tener en Mercado Pago (no hay un job de outbox: es una marca durable que reintenta el cron `billing-pending-poll`; decision aprobada). Junto a ella (migracion 056) viven `providerAmountPrevious` (el monto con que se cobraba hasta ahora) y `providerAmountTargetSince` (desde cuando esta puesta). Reglas:
 
-- **Ventana del monto previo:** mientras la marca este activa, un pago `sub:` se acepta por `priceSnapshot` **o** por `providerAmountPrevious` (Mercado Pago sigue cobrando el viejo si el PUT no se aplico). Sin marca, o en un cambio pendiente, solo vale el monto esperado. Un tercer monto sigue siendo `amount_mismatch`.
+- **Ventana del monto previo:** mientras la marca este activa, un pago `sub:` se acepta por `priceSnapshot`, por `providerAmountPrevious` **o** por cualquiera de `providerAmountPushed` (migracion 058: cada monto que un `PUT /preapproval` empujo o estaba por empujar desde la marca; se registra de forma durable **antes** de llamar a Mercado Pago). Asi, con dos upgrades seguidos y el PUT del primero en vuelo, el cobro por el monto de ese PUT se acepta. Es el conjunto mas estricto posible: solo montos que Mercado Pago pudo haber cobrado. Sin marca, o en un cambio pendiente, solo vale el monto esperado. Un tercer monto sigue siendo `amount_mismatch`.
+- **Tope temporal:** pasados `PROVIDER_AMOUNT_PREVIOUS_MAX_DAYS` (14) desde `providerAmountTargetSince`, el previo y los empujados dejan de valer: el pago se registra **retenido** (`:held`, sin efectos) con la alerta `BillingAmountMismatch` (texto fijo). Sigue valiendo `priceSnapshot`.
 - **No se intenta el PUT** si `providerCancelledAt` esta puesto, o si `GET /preapproval/{id}` no devuelve `authorized` (pausada, cancelada, pendiente o desconocida): el cron lo reintenta cuando vuelva a estarlo. Un rechazo definitivo del PUT alerta en cada intento.
-- **Se limpia** (las tres columnas) al sincronizar, o cuando una preaprobacion nueva pasa a ser la vigente. Una segunda marca antes de sincronizar conserva el previo y la fecha mas viejos.
+- **Se limpia** (las cuatro columnas) al sincronizar, o cuando una preaprobacion nueva pasa a ser la vigente. Una segunda marca antes de sincronizar conserva el previo y la fecha mas viejos.
 
 ### Alertas de `ErrorLog` de facturacion (texto fijo, sin ids, montos ni datos del pagador)
 
@@ -108,6 +109,12 @@ Tras un upgrade, `Subscription.providerAmountTarget` guarda el monto que la prea
 ### Webhook: pago que Mercado Pago aun no devuelve
 
 Un `data.id` con firma valida cuyo `GET` da 404 responde **503** (Mercado Pago reintenta) mientras la notificacion firmada tenga menos de `WEBHOOK_PAYMENT_NOT_FOUND_RETRY_MINUTES` (3 min, con el `Clock` inyectado y el `ts` de la firma); despues, 200 `unmatched`. Es menor que la tolerancia de la firma (5 min) a proposito: una notificacion mas vieja ya se rechazo con 401.
+
+### `Payment` solo lo escribe quien aplica pagos (migracion 059)
+
+Las politicas de `Payment` dejan **SELECT** al contexto de tenant, pero **INSERT y UPDATE** exigen ademas `app.payment_writer = 'on'`, que fija unicamente `withPaymentWriterContext` (`shared/tenancy`), usado por `applyProviderPayment` (webhook y cron) al aplicar un pago ya consultado a la API de Mercado Pago. Un request del panel (middleware o `withTenantContext`) no puede insertar ni modificar un pago: ni `approved` ni `status`/`appliedKey`/`amount`. Test: `billing-charge.iso.test.ts`.
+
+**Limite (riesgo aceptado):** el webhook, el cron y el request usan el mismo rol de base de datos (`app`) y cualquier sentencia de la sesion puede fijar un GUC con `set_config`. La barrera frena un bug del codigo de un request y obliga a que escribir un pago sea deliberado; no frena a un atacante con ejecucion arbitraria de SQL como `app` (que igualmente podria fijar `app.tenant_id`). Separar el webhook en un rol de base de datos propio (otra credencial y otra conexion) queda como mejora futura.
 
 ### Defensa en la base (migracion 057)
 
