@@ -1,7 +1,11 @@
 import {
   CheckoutRequestSchema,
+  CreateSetupChargeRequestSchema,
+  WaiveSetupRequestSchema,
   PaymentListQuerySchema,
   type CheckoutRequest,
+  type CreateSetupChargeRequest,
+  type WaiveSetupRequest,
   type PaymentListQuery,
   type UserRole,
 } from "@smartprop/shared";
@@ -21,10 +25,19 @@ import type { RouteRegistry } from "../../shared/http/route-registry.js";
 import { sendResponse } from "../../shared/http/sendResponse.js";
 import type { RunnerLogger } from "../../shared/outbox/index.js";
 import type { RateLimiter } from "../../shared/ratelimit/index.js";
+import { requireUuidParam } from "../../shared/middlewares/requireUuidParam.js";
 import { catchAsync } from "../../shared/utils/catchAsync.js";
+import {
+  ADMIN_READ_SCOPE,
+  ADMIN_WRITE_SCOPE,
+  MINUTE_MS as ADMIN_MINUTE_MS,
+  DEFAULT_ADMIN_CONFIG,
+} from "../admin/admin.config.js";
 import { sessionRateLimits, validateQuery } from "../catalog/catalog.http.js";
 import { BILLING_SCOPES, resolveBillingConfig, type BillingConfig } from "./billing.config.js";
 import { createCheckoutService } from "./billing.checkout.service.js";
+import { createSetupService } from "./billing.setup.service.js";
+import { createPendingService } from "./billing.pending.service.js";
 import { createBillingPanelService } from "./billing.panel.service.js";
 import { createPaymentsService } from "./billing.payments.service.js";
 import { createWebhookService } from "./billing.webhook.service.js";
@@ -90,7 +103,28 @@ export function registerBillingRoutes(registry: RouteRegistry, deps: BillingModu
     errorLog: deps.errorLog,
     logger,
   });
-  const webhooks = createWebhookService({ payments, provider, limiter, config, logger });
+  const pending = createPendingService({
+    sequelize: deps.sequelize,
+    clock,
+    provider,
+    payments,
+    config,
+    errorLog: deps.errorLog,
+    logger,
+  });
+  const setup = createSetupService({ provider, clock, config, logger });
+  const idParam = requireUuidParam("id");
+  const adminRead = {
+    scope: ADMIN_READ_SCOPE,
+    limit: DEFAULT_ADMIN_CONFIG.readPerMinute,
+    windowMs: ADMIN_MINUTE_MS,
+  };
+  const adminCritical = {
+    scope: ADMIN_WRITE_SCOPE,
+    limit: DEFAULT_ADMIN_CONFIG.writePerMinute,
+    windowMs: ADMIN_MINUTE_MS,
+  };
+  const webhooks = createWebhookService({ payments, pending, provider, limiter, config, logger });
 
   const readLimits = sessionRateLimits(
     limiter,
@@ -173,6 +207,71 @@ export function registerBillingRoutes(registry: RouteRegistry, deps: BillingModu
       handler: catchAsync(async (req, res) => {
         const dto = await checkout.checkout(requireSession(res), req.body as CheckoutRequest);
         sendResponse(res, 201, dto);
+      }),
+    })
+    .defineRoute({
+      method: "get",
+      path: "/api/v1/billing/charges",
+      surface: "panel",
+      roles: BILLING_ROLES,
+      subscription: "exempt",
+      lists: "Charge",
+      middlewares: readLimits,
+      handler: catchAsync(async (_req, res) => {
+        sendResponse(res, 200, await panel.charges());
+      }),
+    })
+    .defineRoute({
+      method: "delete",
+      path: "/api/v1/billing/pending-change",
+      surface: "panel",
+      roles: BILLING_ROLES,
+      subscription: "exempt",
+      middlewares: checkoutLimits,
+      handler: catchAsync(async (_req, res) => {
+        sendResponse(res, 200, await checkout.cancelPending());
+      }),
+    })
+    .defineRoute({
+      method: "post",
+      path: "/api/v1/admin/tenants/:id/setup-charge",
+      surface: "admin",
+      rateLimit: adminCritical,
+      middlewares: [idParam],
+      body: CreateSetupChargeRequestSchema,
+      handler: catchAsync(async (req, res) => {
+        const dto = await setup.create(
+          requireSession(res),
+          String(req.params.id),
+          req.body as CreateSetupChargeRequest,
+        );
+        sendResponse(res, 201, dto, "Link de pago generado.");
+      }),
+    })
+    .defineRoute({
+      method: "post",
+      path: "/api/v1/admin/tenants/:id/setup-charge/waive",
+      surface: "admin",
+      rateLimit: adminCritical,
+      middlewares: [idParam],
+      body: WaiveSetupRequestSchema,
+      handler: catchAsync(async (req, res) => {
+        const dto = await setup.waive(
+          requireSession(res),
+          String(req.params.id),
+          req.body as WaiveSetupRequest,
+        );
+        sendResponse(res, 200, dto, "Configuracion bonificada.");
+      }),
+    })
+    .defineRoute({
+      method: "get",
+      path: "/api/v1/admin/tenants/:id/charges",
+      surface: "admin",
+      rateLimit: adminRead,
+      middlewares: [idParam],
+      handler: catchAsync(async (req, res) => {
+        sendResponse(res, 200, await setup.list(String(req.params.id)));
       }),
     })
     .defineRoute({

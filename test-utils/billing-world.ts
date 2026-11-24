@@ -9,7 +9,13 @@ import {
 } from "../src/integrations/mercadopago/index.js";
 import type { BillingConfig } from "../src/modules/billing/billing.config.js";
 import { createErrorLogService } from "../src/shared/errorlog/index.js";
-import { startAuthHarness, type AuthHarness } from "./auth-harness.js";
+import {
+  cookieHeader,
+  loginBody,
+  parseSetCookies,
+  startAuthHarness,
+  type AuthHarness,
+} from "./auth-harness.js";
 import {
   prepareInventoryWorld,
   type InventoryWorld,
@@ -60,6 +66,11 @@ export interface BillingWorld {
   webhook(dataId: string, options?: WebhookOptions): request.Test;
   /** Siembra el pago en el proveedor y entrega el webhook firmado (`payment`). */
   deliver(payment: ProviderPayment, options?: WebhookOptions): request.Test;
+  /** Superadmin con 2FA (backoffice): inicia sesion y deja el access token en `root`. */
+  root: string;
+  signInRoot(): Promise<string>;
+  /** Pedido al backoffice con el token del superadmin (`signInRoot` primero). */
+  admin(method: "get" | "post", url: string, body?: object): request.Test;
   tenantStatus(tenant: TenantKey): Promise<string>;
   setTenantStatus(tenant: TenantKey, status: string): Promise<void>;
   setPeriodEnd(tenant: TenantKey, day: string | null): Promise<void>;
@@ -67,6 +78,8 @@ export interface BillingWorld {
   payments(tenant: TenantKey): Promise<Array<Record<string, unknown>>>;
   /** Alertas del registro nativo de errores de facturacion (tipo y tenant, sin mensaje). */
   billingAlerts(): Promise<Array<{ errorType: string; tenantId: string | null }>>;
+  /** Cambia el precio MENSUAL de un plan: `Plan.priceAmount` y su `PlanPrice` mensual (el checkout lee este ultimo, D43.4). */
+  setMonthlyPrice(slug: string, amount: number): Promise<void>;
   /** Vuelve a sembrar la base (y el proveedor falso) y recrea las sesiones. */
   reset(): Promise<void>;
   close(): Promise<void>;
@@ -213,6 +226,25 @@ export async function startBillingWorld(
       provider.setPayment(payment);
       return world.webhook(payment.providerPaymentId, options);
     },
+    root: "",
+    async signInRoot() {
+      const first = await request(app).post("/api/v1/auth/login").send(loginBody(h.passwords.root));
+      const challenge = parseSetCookies(first).sp_2fa!.value;
+      const res = await request(app)
+        .post("/api/v1/auth/login/2fa")
+        .set("Cookie", cookieHeader({ challenge }))
+        .send({ code: h.totp() });
+      if (res.status !== 200) throw new Error(`el login del superadmin respondio ${res.status}`);
+      world.root = parseSetCookies(res).sp_access!.value;
+      return world.root;
+    },
+    admin(method, url, body) {
+      const agent = request(app);
+      const req = (method === "post" ? agent.post(url) : agent.get(url)).set({
+        Authorization: `Bearer ${world.root}`,
+      });
+      return method === "post" ? req.send(body ?? {}) : req;
+    },
     async tenantStatus(tenant) {
       return (
         await q<{ status: string }>(`SELECT "status" FROM "Tenant" WHERE "id" = $1`, [
@@ -245,6 +277,14 @@ export async function startBillingWorld(
     billingAlerts() {
       return q(
         `SELECT "errorType","tenantId" FROM "ErrorLog" WHERE "errorType" LIKE 'Billing%' ORDER BY "errorType"`,
+      );
+    },
+    async setMonthlyPrice(slug, amount) {
+      await q(`UPDATE "Plan" SET "priceAmount" = $2 WHERE "slug" = $1`, [slug, amount]);
+      await q(
+        `UPDATE "PlanPrice" SET "amount" = $2 WHERE "billingCycle" = 'monthly'
+            AND "planId" = (SELECT "id" FROM "Plan" WHERE "slug" = $1)`,
+        [slug, amount],
       );
     },
     async reset() {

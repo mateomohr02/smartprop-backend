@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
+  BILLING_CYCLES,
   PLAN_FEATURES,
   PLAN_NAMES,
   PLAN_SELLABLE_AT_LAUNCH,
@@ -9,7 +10,7 @@ import {
 } from "@smartprop/shared";
 import type { Client } from "pg";
 import { defaultSiteConfig } from "../src/db/seeds/data/default-site-config.js";
-import { TEST_PLAN_PRICES } from "../src/db/seeds/seed-plans.js";
+import { TEST_PLAN_PRICES, TEST_SETUP_PRICES, testCyclePrice } from "../src/db/seeds/seed-plans.js";
 
 export interface SeededTenant {
   id: string;
@@ -62,6 +63,9 @@ export interface SeededTenant {
    * activa con su snapshot, un pago aprobado y un add-on. Los ids del proveedor son UNICOS por tenant (marcadores de fuga).
    */
   planSlug: "premium" | "base";
+  /** D43: configuracion pagada sembrada (un `Charge` `setup` `paid` con su preferencia, unica por tenant). */
+  chargeId: string;
+  chargePreferenceId: string;
   subscriptionId: string;
   providerSubscriptionId: string;
   paymentId: string;
@@ -93,7 +97,8 @@ async function seedPlanCatalog(client: Client): Promise<SeededPlans> {
       client,
       `INSERT INTO "Plan" ("slug","name","features","priceAmount","isSellable")
        VALUES ($1,$2,$3::jsonb,$4,$5)
-       ON CONFLICT ("slug") DO UPDATE SET "name" = EXCLUDED."name" RETURNING "id"`,
+       ON CONFLICT ("slug") DO UPDATE SET "name" = EXCLUDED."name", "priceAmount" = EXCLUDED."priceAmount"
+       RETURNING "id"`,
       [
         slug,
         PLAN_NAMES[slug],
@@ -102,6 +107,20 @@ async function seedPlanCatalog(client: Client): Promise<SeededPlans> {
         PLAN_SELLABLE_AT_LAUNCH[slug],
       ],
     );
+  }
+  // D43: precios por ciclo y arancel de configuracion de PRUEBA (el mismo criterio que `seed-plans`).
+  for (const slug of PLAN_SLUGS) {
+    await client.query(
+      `UPDATE "Plan" SET "setupCallAmount" = $2, "setupListAmount" = $3 WHERE "slug" = $1`,
+      [slug, TEST_SETUP_PRICES[slug].call, TEST_SETUP_PRICES[slug].list],
+    );
+    for (const cycle of BILLING_CYCLES) {
+      await client.query(
+        `INSERT INTO "PlanPrice" ("planId","billingCycle","amount") VALUES ($1,$2,$3)
+         ON CONFLICT ("planId","billingCycle") DO UPDATE SET "amount" = EXCLUDED."amount"`,
+        [ids[slug], cycle, testCyclePrice(TEST_PLAN_PRICES[slug], cycle)],
+      );
+    }
   }
   return ids as SeededPlans;
 }
@@ -116,6 +135,8 @@ async function seedBilling(
   Pick<
     SeededTenant,
     | "planSlug"
+    | "chargeId"
+    | "chargePreferenceId"
     | "subscriptionId"
     | "providerSubscriptionId"
     | "paymentId"
@@ -147,6 +168,21 @@ async function seedBilling(
       paymentApplyIdempotencyKey(providerPaymentId, "approved"),
     ],
   );
+  // D43: la configuracion de este tenant ya esta pagada (unica por tenant: marcadores de fuga).
+  const chargePreferenceId = `pref-${key}-semilla`;
+  const chargeId = await id(
+    client,
+    `INSERT INTO "Charge" ("tenantId","kind","status","planId","billingCycle","amount","priceVariant",
+       "providerPreferenceId","checkoutUrl","expiresAt","paidAt")
+     VALUES ($1,'setup','paid',$2,'monthly',$3,'list',$4,$5,now() + interval '7 days',now()) RETURNING "id"`,
+    [
+      tenantId,
+      plans[planSlug],
+      TEST_SETUP_PRICES[planSlug].list,
+      chargePreferenceId,
+      `https://www.mercadopago.com.ar/checkout/v1/redirect?pref_id=${chargePreferenceId}`,
+    ],
+  );
   // Add-on sembrado: una clave reservada (sin verificacion en el MVP-A) distinta por tenant.
   const tenantFeatureKey = key === "a" ? "custom.priority" : "market.report";
   await client.query(
@@ -155,6 +191,8 @@ async function seedBilling(
   );
   return {
     planSlug,
+    chargeId,
+    chargePreferenceId,
     subscriptionId,
     providerSubscriptionId,
     paymentId,

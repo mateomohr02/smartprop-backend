@@ -11,6 +11,7 @@ import { CodedError } from "../../shared/http/errors.js";
 import type { RunnerLogger } from "../../shared/outbox/index.js";
 import type { RateLimiter } from "../../shared/ratelimit/index.js";
 import { BILLING_SCOPES, type BillingConfig } from "./billing.config.js";
+import type { PendingService } from "./billing.pending.service.js";
 import type { ApplyOutcome, PaymentsService } from "./billing.payments.service.js";
 
 /**
@@ -30,7 +31,9 @@ import type { ApplyOutcome, PaymentsService } from "./billing.payments.service.j
 export type WebhookOutcome = "ignored" | "replay" | ApplyOutcome;
 
 export interface WebhookServiceDeps {
-  payments: PaymentsService;
+  payments: Pick<PaymentsService, "applyProviderPayment">;
+  /** D43.7: estado de las preaprobaciones (cancelada por Mercado Pago, cambio pendiente). Sin el, solo se consulta. */
+  pending?: Pick<PendingService, "handlePreapproval"> | undefined;
   provider: MercadoPagoClient;
   limiter?: RateLimiter | undefined;
   config: Pick<BillingConfig, "webhookReplayPerHour">;
@@ -45,7 +48,7 @@ const KIND_BY_TYPE: Readonly<Partial<Record<PaymentEventType, ProviderPaymentKin
 const HOUR_MS = 3_600_000;
 
 export function createWebhookService(deps: WebhookServiceDeps) {
-  const { payments, provider, limiter, config, logger } = deps;
+  const { payments, pending, provider, limiter, config, logger } = deps;
   return {
     /**
      * `dataId` es el `data.id` de la URL que la firma cubre. Devuelve el resultado para la respuesta; lanza
@@ -75,9 +78,11 @@ export function createWebhookService(deps: WebhookServiceDeps) {
       }
 
       if (classified.type === "subscription_preapproval") {
-        // Cambio de estado de la suscripcion en Mercado Pago (autorizada, pausada, cancelada): se consulta pero no cambia
-        // ningun estado de SmartProp; un cobro que no llega lo resuelve el ciclo por tiempo (D24).
-        await provider.getSubscription(classified.dataId);
+        // Cambio de estado de la suscripcion en Mercado Pago (autorizada, pausada, cancelada): se CONSULTA (el cuerpo no es la
+        // fuente). Una baja descarta el cambio pendiente o marca la suscripcion vigente (D43.7); NUNCA cambia `Tenant.status`:
+        // un cobro que no llega lo resuelve el ciclo por tiempo (D24).
+        const remote = await provider.getSubscription(classified.dataId);
+        if (remote !== null) await pending?.handlePreapproval(remote);
         return { outcome: "ignored" };
       }
 

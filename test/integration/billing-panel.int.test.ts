@@ -1,6 +1,6 @@
 import {
   BillingSubscriptionResponseSchema,
-  CheckoutResponseSchema,
+  CheckoutResultResponseSchema,
   PaymentListResponseSchema,
   PLAN_FEATURES,
   PlanListResponseSchema,
@@ -214,87 +214,95 @@ describe("panel de facturacion (M8-03)", () => {
   });
 
   describe("POST /billing/checkout", () => {
-    it("upgrade (B: Base -> Premium): crea la suscripcion en el proveedor con el precio de la BASE y deja el cambio pendiente hasta el primer pago", async () => {
+    it("upgrade (B: Base -> Premium, D43.5): cobra el PRORRATEO con un pago unico (Checkout Pro) y NO cambia el plan hasta que se acredita", async () => {
       const res = await checkout("ownerB", { planSlug: "premium" }).expect(201);
-      const dto = CheckoutResponseSchema.parse(res.body).data!;
-      expect(dto.provider).toBe("mercadopago");
-      expect(dto.checkoutUrl.startsWith("https://")).toBe(true);
-
-      expect(w.provider.created).toHaveLength(1);
-      const created = w.provider.created[0]!;
-      const sub = await w.subscription("b");
-      const [owner] = await w.q<{ email: string }>(`SELECT "email" FROM "User" WHERE "id" = $1`, [
-        w.w.userId.ownerB,
-      ]);
-      expect(created).toMatchObject({
-        amount: TEST_PLAN_PRICES.premium,
+      const dto = CheckoutResultResponseSchema.parse(res.body).data!;
+      if (dto.kind !== "proration") throw new Error("se esperaba un prorrateo");
+      // Periodo 2026-10-21..2026-11-20 (31 dias), hoy 2026-11-11 (Cordoba): quedan 10. (222200 - 111100) * 10 / 31 = 35838,7 -> 35839.
+      expect(dto.amount).toBe(35_839);
+      expect(dto.currency).toBe("ARS");
+      expect(dto.checkoutUrl.startsWith("https://www.mercadopago.com.ar/")).toBe(true);
+      // No se crea ninguna preaprobacion: el upgrade es un pago unico.
+      expect(w.provider.created).toEqual([]);
+      const preference = [...w.provider.preferences.values()][0]!.input;
+      expect(preference).toMatchObject({
+        externalReference: `chg:${dto.chargeId}`,
+        amount: 35_839,
         currency: "ARS",
-        externalReference: `sub:${String(sub.id)}`,
-        startsAt: null,
-        payerEmail: owner!.email,
-        reason: "SmartProp Premium",
+        idempotencyKey: `chg:${dto.chargeId}`,
       });
-      // La referencia lleva la suscripcion, jamas el tenant.
-      expect(created.externalReference).not.toContain(w.tenantId.b);
-      // Pendiente: el plan, las features y el precio vigentes NO cambian hasta confirmar el pago (D24).
+      expect(preference.expiresAt.toISOString()).toBe("2026-11-13T12:00:00.000Z");
+      // La referencia lleva el cobro, jamas el tenant.
+      expect(preference.externalReference).not.toContain(w.tenantId.b);
+      const sub = await w.subscription("b");
       expect(sub).toMatchObject({
-        pendingPlanId: w.h.seed.plans.premium,
-        pendingProviderSubscriptionId: "fake-preapproval-1",
         planId: w.h.seed.plans.base,
         priceSnapshot: TEST_PLAN_PRICES.base,
-        providerSubscriptionId: w.h.seed.b.providerSubscriptionId,
+        pendingPlanId: null,
+        providerAmountTarget: null,
       });
       expect(await featuresOf("b")).toEqual([...PLAN_FEATURES.base]);
-    });
-
-    it("al confirmarse el primer pago de la suscripcion nueva rige el plan: snapshot regrabado, precio nuevo y la anterior se cancela", async () => {
-      await checkout("ownerB", { planSlug: "premium" }).expect(201);
-      w.provider.setSubscription({
-        ...w.provider.subscription("fake-preapproval-1")!,
-        status: "authorized",
-        nextPaymentDay: "2026-12-11",
-      });
-      const payment = await w.paymentFor("b", {
-        providerSubscriptionId: "fake-preapproval-1",
-        amount: TEST_PLAN_PRICES.premium,
-      });
-      const res = await w.deliver(payment);
-      expect(res.body.data.outcome).toBe("applied");
-      const sub = await w.subscription("b");
-      expect(sub).toMatchObject({
+      const [charge] = await w.q(`SELECT * FROM "Charge" WHERE "id" = $1`, [dto.chargeId]);
+      expect(charge).toMatchObject({
+        tenantId: w.tenantId.b,
+        kind: "proration",
+        status: "pending",
+        amount: 35_839,
+        targetAmount: TEST_PLAN_PRICES.premium,
         planId: w.h.seed.plans.premium,
-        priceSnapshot: TEST_PLAN_PRICES.premium,
-        providerSubscriptionId: "fake-preapproval-1",
-        pendingPlanId: null,
-        pendingProviderSubscriptionId: null,
-        status: "active",
-        currentPeriodEnd: "2026-12-10",
+        billingCycle: "monthly",
       });
-      expect(await featuresOf("b")).toEqual([...PLAN_FEATURES.premium]);
-      expect(w.provider.callsTo("cancelSubscription")).toEqual([
-        { method: "cancelSubscription", id: w.h.seed.b.providerSubscriptionId },
-      ]);
-      // El cambio se ve en el panel.
-      const dto = BillingSubscriptionResponseSchema.parse(
-        (await w.get("ownerB", "/api/v1/billing/subscription").expect(200)).body,
-      ).data!;
-      expect(dto.plan.slug).toBe("premium");
     });
 
-    it("el pago de la suscripcion nueva con OTRO monto no cambia el plan (el precio lo fija la API)", async () => {
-      await checkout("ownerB", { planSlug: "premium" }).expect(201);
+    it("al confirmarse el primer pago de la suscripcion nueva (cambio programado) rige el plan: snapshot regrabado, precio nuevo y la anterior se cancela", async () => {
+      await checkout("ownerA", { planSlug: "base" }).expect(201);
       w.provider.setSubscription({
         ...w.provider.subscription("fake-preapproval-1")!,
         status: "authorized",
         nextPaymentDay: "2026-12-11",
       });
-      const payment = await w.paymentFor("b", {
+      const payment = await w.paymentFor("a", {
         providerSubscriptionId: "fake-preapproval-1",
         amount: TEST_PLAN_PRICES.base,
       });
+      const res = await w.deliver(payment);
+      expect(res.body.data.outcome).toBe("applied");
+      const sub = await w.subscription("a");
+      expect(sub).toMatchObject({
+        planId: w.h.seed.plans.base,
+        priceSnapshot: TEST_PLAN_PRICES.base,
+        providerSubscriptionId: "fake-preapproval-1",
+        pendingPlanId: null,
+        pendingProviderSubscriptionId: null,
+        pendingBillingCycle: null,
+        status: "active",
+        currentPeriodEnd: "2026-12-10",
+      });
+      expect(await featuresOf("a")).toEqual([...PLAN_FEATURES.base]);
+      expect(w.provider.callsTo("cancelSubscription")).toEqual([
+        { method: "cancelSubscription", id: w.h.seed.a.providerSubscriptionId },
+      ]);
+      // El cambio se ve en el panel.
+      const dto = BillingSubscriptionResponseSchema.parse(
+        (await w.get("ownerA", "/api/v1/billing/subscription").expect(200)).body,
+      ).data!;
+      expect(dto.plan.slug).toBe("base");
+    });
+
+    it("el pago de la suscripcion nueva con OTRO monto no cambia el plan (el precio lo fija la API)", async () => {
+      await checkout("ownerA", { planSlug: "base" }).expect(201);
+      w.provider.setSubscription({
+        ...w.provider.subscription("fake-preapproval-1")!,
+        status: "authorized",
+        nextPaymentDay: "2026-12-11",
+      });
+      const payment = await w.paymentFor("a", {
+        providerSubscriptionId: "fake-preapproval-1",
+        amount: TEST_PLAN_PRICES.premium,
+      });
       expect((await w.deliver(payment)).body.data.outcome).toBe("anomaly");
-      expect(await featuresOf("b")).toEqual([...PLAN_FEATURES.base]);
-      expect((await w.subscription("b")).planId).toBe(w.h.seed.plans.base);
+      expect(await featuresOf("a")).toEqual([...PLAN_FEATURES.premium]);
+      expect((await w.subscription("a")).planId).toBe(w.h.seed.plans.premium);
     });
 
     it("downgrade (A: Premium -> Base): la suscripcion nueva empieza el dia siguiente al fin del periodo pagado", async () => {
@@ -407,6 +415,9 @@ describe("panel de facturacion (M8-03)", () => {
       expect(res.body.errors).toEqual([expect.objectContaining({ field: "planSlug" })]);
       // M9: el codigo distingue un plan que existe y no se vende de uno que no existe.
       expect(res.body.code).toBe("PLAN_NOT_SELLABLE");
+      await w.q(
+        `DELETE FROM "PlanPrice" WHERE "planId" = (SELECT "id" FROM "Plan" WHERE "slug" = 'full')`,
+      );
       await w.q(`DELETE FROM "Plan" WHERE "slug" = 'full'`);
       try {
         const gone = await checkout("ownerB", { planSlug: "full" }).expect(422);
@@ -416,13 +427,11 @@ describe("panel de facturacion (M8-03)", () => {
         await w.reset();
       }
       await checkout("ownerB", { planSlug: "full" }).expect(422);
-      await w.q(`UPDATE "Plan" SET "priceAmount" = 0 WHERE "slug" = 'premium'`);
+      await w.setMonthlyPrice("premium", 0);
       try {
         await checkout("ownerB", { planSlug: "premium" }).expect(422);
       } finally {
-        await w.q(`UPDATE "Plan" SET "priceAmount" = $1 WHERE "slug" = 'premium'`, [
-          TEST_PLAN_PRICES.premium,
-        ]);
+        await w.setMonthlyPrice("premium", TEST_PLAN_PRICES.premium);
       }
       expect(w.provider.calls).toEqual([]);
     });
@@ -442,11 +451,11 @@ describe("panel de facturacion (M8-03)", () => {
     it("regularizar un pago vencido (P8): con el tenant en past_due o blocked se admite el checkout del plan ACTUAL, con el precio vigente del servidor, y el pago aprobado reactiva", async () => {
       // Un cambio de lista: el monto sale del `Plan` de hoy, no del `priceSnapshot` viejo de la suscripcion.
       const newPrice = TEST_PLAN_PRICES.premium + 1_500;
-      await w.q(`UPDATE "Plan" SET "priceAmount" = $1 WHERE "slug" = 'premium'`, [newPrice]);
+      await w.setMonthlyPrice("premium", newPrice);
       try {
         for (const status of ["past_due", "blocked"] as const) {
           await w.reset();
-          await w.q(`UPDATE "Plan" SET "priceAmount" = $1 WHERE "slug" = 'premium'`, [newPrice]);
+          await w.setMonthlyPrice("premium", newPrice);
           await w.setTenantStatus("a", status);
           await w.setPeriodEnd("a", "2026-11-10");
           const before = (await w.subscription("a")).priceSnapshot;
@@ -486,9 +495,7 @@ describe("panel de facturacion (M8-03)", () => {
           });
         }
       } finally {
-        await w.q(`UPDATE "Plan" SET "priceAmount" = $1 WHERE "slug" = 'premium'`, [
-          TEST_PLAN_PRICES.premium,
-        ]);
+        await w.setMonthlyPrice("premium", TEST_PLAN_PRICES.premium);
       }
     });
 
@@ -510,7 +517,7 @@ describe("panel de facturacion (M8-03)", () => {
             const beforeOther = await snapshotTenant(w.h.migrator, w.tenantId[other]);
             // El precio sale del `Plan` de hoy: se cambia para distinguirlo de cualquier valor viejo o del cuerpo.
             const price = TEST_PLAN_PRICES[planSlug] + 777;
-            await w.q(`UPDATE "Plan" SET "priceAmount" = $1 WHERE "slug" = $2`, [price, planSlug]);
+            await w.setMonthlyPrice(planSlug, price);
             try {
               // Un precio en el cuerpo se rechaza: nunca decide el monto.
               await checkout(owner, { planSlug, price: 1 }).expect(422);
@@ -554,10 +561,7 @@ describe("panel de facturacion (M8-03)", () => {
                 diffSnapshots(beforeOther, await snapshotTenant(w.h.migrator, w.tenantId[other])),
               ).toEqual([]);
             } finally {
-              await w.q(`UPDATE "Plan" SET "priceAmount" = $1 WHERE "slug" = $2`, [
-                TEST_PLAN_PRICES[planSlug],
-                planSlug,
-              ]);
+              await w.setMonthlyPrice(planSlug, TEST_PLAN_PRICES[planSlug]);
             }
           });
         }
@@ -606,23 +610,33 @@ describe("panel de facturacion (M8-03)", () => {
       expect(down.body.message).toBe("Servicio no disponible");
       w.provider.unavailable = false;
 
-      const spy = vi.spyOn(w.provider, "createSubscription").mockResolvedValue({
-        providerSubscriptionId: "x-1",
-        checkoutUrl: "http://www.mercadopago.test/x",
+      // Un link que no es https (o que no es de Mercado Pago) no se guarda ni se usa: ni en un prorrateo ni en una preaprobacion.
+      const spy = vi.spyOn(w.provider, "createPreference").mockResolvedValue({
+        providerPreferenceId: "x-1",
+        checkoutUrl: "http://www.mercadopago.com.ar/x",
+      });
+      const spyEvil = vi.spyOn(w.provider, "createSubscription").mockResolvedValue({
+        providerSubscriptionId: "x-2",
+        checkoutUrl: "https://evil.example.com/pay",
       });
       try {
         expect((await checkout("ownerB", { planSlug: "premium" })).status).toBe(503);
+        await w.setTenantStatus("b", "past_due");
+        expect((await checkout("ownerB", { planSlug: "premium" })).status).toBe(503);
       } finally {
         spy.mockRestore();
+        spyEvil.mockRestore();
       }
+      await w.setTenantStatus("b", "active");
       // El unico cambio permitido: el registro del 5xx en `ErrorLog` (sin datos personales).
       const changed = diffSnapshots(before, await snapshotTenant(w.h.migrator, w.tenantId.b));
       expect(changed.filter((table) => !table.startsWith("ErrorLog"))).toEqual([]);
     });
 
     it("limita las altas por hora (por tenant y por usuario): la siguiente es 429", async () => {
+      // Vencido, cada checkout regulariza y reemplaza al anterior (con la suscripcion al dia, un cambio por vez daria 409).
+      await w.setTenantStatus("b", "past_due");
       for (let i = 0; i < 4; i += 1) {
-        // Alterna el plan para no chocar con "ya tiene ese plan" (el cambio es solo pendiente).
         await checkout("ownerB", { planSlug: "premium" }).expect(201);
       }
       const limited = await checkout("ownerB", { planSlug: "premium" });

@@ -28,6 +28,8 @@ const cloudProd = {
   // Mercado Pago (M8-03): token y secreto del webhook de prueba, armados en runtime.
   MP_ACCESS_TOKEN: ["TEST", "m".repeat(24)].join("-"),
   MP_WEBHOOK_SECRET: ["wh", "w".repeat(24)].join("-"),
+  // D43.8: la URL del webhook es obligatoria en produccion.
+  MP_NOTIFICATION_URL: "https://api.smartbusiness.ar/api/v1/webhooks/mercadopago",
 };
 
 describe("loadEnv", () => {
@@ -271,6 +273,7 @@ describe("loadEnv", () => {
           ...cloudOnly,
           MP_ACCESS_TOKEN: cloud.MP_ACCESS_TOKEN,
           MP_WEBHOOK_SECRET: cloud.MP_WEBHOOK_SECRET,
+          MP_NOTIFICATION_URL: cloud.MP_NOTIFICATION_URL,
         };
         expect(() => requireSecurityEnv(loadEnv(real))).toThrow(
           /TURNSTILE_SECRET_KEY.*obligatoria/,
@@ -954,7 +957,12 @@ describe("loadEnv · Mercado Pago (M8-03): credenciales reales o cliente falso s
   const token = cloudProd.MP_ACCESS_TOKEN;
   const secret = cloudProd.MP_WEBHOOK_SECRET;
   // Cloudinary y Turnstile reales (con base remota no hay falsos), sin Mercado Pago.
-  const { MP_ACCESS_TOKEN: _t, MP_WEBHOOK_SECRET: _w, ...cloudWithoutMp } = cloudProd;
+  const {
+    MP_ACCESS_TOKEN: _t,
+    MP_WEBHOOK_SECRET: _w,
+    MP_NOTIFICATION_URL: _n,
+    ...cloudWithoutMp
+  } = cloudProd;
   const prod = {
     ...valid,
     ...secretsOnly,
@@ -975,12 +983,14 @@ describe("loadEnv · Mercado Pago (M8-03): credenciales reales o cliente falso s
         MP_WEBHOOK_SECRET_PREVIOUS: ["wh", "p".repeat(24)].join("-"),
         MP_API_BASE_URL: "http://127.0.0.1:9/mp",
         BILLING_BACK_URL: "https://smartbusiness.ar/smartprop/panel/billing",
+        MP_NOTIFICATION_URL: "https://api.smartbusiness.ar/api/v1/webhooks/mercadopago",
       }),
     ).mercadoPago;
     expect(mp).toEqual({
       credentials: { accessToken: token, apiBaseUrl: "http://127.0.0.1:9/mp" },
       webhookSecrets: [secret, ["wh", "p".repeat(24)].join("-")],
       backUrl: "https://smartbusiness.ar/smartprop/panel/billing",
+      notificationUrl: "https://api.smartbusiness.ar/api/v1/webhooks/mercadopago",
     });
   });
 
@@ -1026,6 +1036,32 @@ describe("loadEnv · Mercado Pago (M8-03): credenciales reales o cliente falso s
       /MP_WEBHOOK_SECRET.*obligatoria/,
     );
     expect(() => loadEnv({ ...prod, MERCADOPAGO: "fake" })).toThrow(/MERCADOPAGO.*produccion/);
+  });
+
+  it("D43.8 · MP_NOTIFICATION_URL: obligatoria y https en produccion; opcional fuera de ella", () => {
+    const { MP_NOTIFICATION_URL: _url, ...withoutUrl } = prod;
+    expect(() => requireSecurityEnv(loadEnv(withoutUrl))).toThrow(
+      /MP_NOTIFICATION_URL.*obligatoria/,
+    );
+    expect(() =>
+      loadEnv({ ...prod, MP_NOTIFICATION_URL: "http://api.smartbusiness.ar/webhook" }),
+    ).toThrow(/MP_NOTIFICATION_URL.*https/);
+    expect(() => loadEnv({ ...prod, MP_NOTIFICATION_URL: "no es una url" })).toThrow(
+      /MP_NOTIFICATION_URL/,
+    );
+    // Fuera de produccion no se exige y, sin ella, no se entrega.
+    expect(
+      requireSecurityEnv(loadEnv({ ...base, MERCADOPAGO: "fake" })).mercadoPago.notificationUrl,
+    ).toBe(undefined);
+    expect(
+      requireSecurityEnv(
+        loadEnv({
+          ...base,
+          MERCADOPAGO: "fake",
+          MP_NOTIFICATION_URL: "https://api.smartbusiness.ar/api/v1/webhooks/mercadopago",
+        }),
+      ).mercadoPago.notificationUrl,
+    ).toBe("https://api.smartbusiness.ar/api/v1/webhooks/mercadopago");
   });
 
   it("en produccion el token solo apunta a https://api.mercadopago.com y la URL de retorno es https", () => {

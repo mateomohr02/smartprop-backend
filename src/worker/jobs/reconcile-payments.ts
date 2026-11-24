@@ -1,5 +1,10 @@
-import { buildMercadoPagoExternalReference, type ProviderPayment } from "@smartprop/shared";
+import {
+  buildMercadoPagoChargeReference,
+  buildMercadoPagoExternalReference,
+  type ProviderPayment,
+} from "@smartprop/shared";
 import type { Sequelize } from "sequelize";
+import { ChargeModel } from "../../db/models/charge.model.js";
 import { PaymentModel } from "../../db/models/payment.model.js";
 import { SubscriptionModel } from "../../db/models/subscription.model.js";
 import { TenantModel } from "../../db/models/tenant.model.js";
@@ -88,14 +93,24 @@ export async function reconcilePayments(
           where: { tenantId },
           attributes: ["id", "tenantId", "providerSubscriptionId", "pendingProviderSubscriptionId"],
         });
-        if (!sub || (!sub.providerSubscriptionId && !sub.pendingProviderSubscriptionId))
-          return null;
+        // D43: los cobros unicos (`chg:`) de la ventana que NO se cerraron por un pago (`pending`, `expired`, `canceled`): un
+        // pago aprobado sobre uno vencido o cancelado tambien se informa. Los `paid` y `waived` ya no cobran.
+        const charges = (
+          await ChargeModel.findAll({
+            where: { tenantId, status: ["pending", "expired", "canceled"] },
+            attributes: ["id", "tenantId", "createdAt"],
+          })
+        ).filter((charge) => charge.createdAt >= since);
+        const hasSubscription =
+          !!sub && (!!sub.providerSubscriptionId || !!sub.pendingProviderSubscriptionId);
+        if (!hasSubscription && charges.length === 0) return null;
         const rows = await PaymentModel.findAll({
           where: { tenantId },
           attributes: ["tenantId", "providerPaymentId", "createdAt"],
         });
         return {
-          subscriptionId: sub.id,
+          subscriptionId: hasSubscription ? sub!.id : null,
+          chargeIds: charges.map((charge) => charge.id),
           paymentIds: new Set(
             rows.filter((row) => row.createdAt >= since).map((row) => row.providerPaymentId),
           ),
@@ -104,10 +119,23 @@ export async function reconcilePayments(
       if (known === null) continue;
 
       // 2. El proveedor, sin transaccion abierta.
-      const remote = await provider.searchPayments({
-        externalReference: buildMercadoPagoExternalReference(known.subscriptionId),
-        since,
-      });
+      const remote: ProviderPayment[] = [];
+      if (known.subscriptionId !== null) {
+        remote.push(
+          ...(await provider.searchPayments({
+            externalReference: buildMercadoPagoExternalReference(known.subscriptionId),
+            since,
+          })),
+        );
+      }
+      for (const chargeId of known.chargeIds) {
+        remote.push(
+          ...(await provider.searchPayments({
+            externalReference: buildMercadoPagoChargeReference(chargeId),
+            since,
+          })),
+        );
+      }
       summary.providerPayments += remote.length;
       const remoteIds = new Set(
         remote.map((payment: ProviderPayment) => payment.providerPaymentId),

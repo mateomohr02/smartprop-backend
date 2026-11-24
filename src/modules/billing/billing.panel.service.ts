@@ -7,17 +7,25 @@ import {
   type DayKey,
   type PlanSlug,
   BillingSubscriptionDtoSchema,
+  ChargeListDtoSchema,
   PaymentListDtoSchema,
   PlanListDtoSchema,
   toBillingAccessDto,
   type BillingSubscriptionDto,
+  type ChargeDto,
+  type ChargeListDto,
   type PaymentDto,
+  type PlanPriceDto,
+  type SetupInfoDto,
   type PaymentListDto,
   type PaymentListQuery,
   type PlanListDto,
 } from "@smartprop/shared";
 import type { Sequelize } from "sequelize";
 import type { PaymentModel } from "../../db/models/payment.model.js";
+import type { PlanModel } from "../../db/models/plan.model.js";
+import { ChargeModel } from "../../db/models/charge.model.js";
+import { createPlanPriceRepository } from "../../db/repositories/plan-price.repository.js";
 import { createPaymentListRepository } from "../../db/repositories/payment-list.repository.js";
 import { SubscriptionModel } from "../../db/models/subscription.model.js";
 import { TenantModel } from "../../db/models/tenant.model.js";
@@ -25,6 +33,7 @@ import { createPlanRepository } from "../../db/repositories/plan.repository.js";
 import type { Clock } from "../../shared/clock/index.js";
 import { notFound, validationError } from "../../shared/http/errors.js";
 import { requireContext, requireTenantId } from "../../shared/tenancy/index.js";
+import { planSlugById, toChargeDto } from "./billing.charges.js";
 import { toPlanDtoFromRow } from "./billing.plans.js";
 
 /** Tope de pagina del historial de pagos: acota el OFFSET (mismo valor que leads, publicaciones y notas). */
@@ -62,6 +71,43 @@ export function createBillingPanelService(deps: BillingPanelServiceDeps) {
   const { clock } = deps;
   const plans = createPlanRepository();
   const paymentList = createPaymentListRepository(deps.sequelize);
+  const planPrices = createPlanPriceRepository();
+
+  /** Precios por ciclo de cada plan (D43.4), listos para el DTO. */
+  async function pricesByPlan(planIds: readonly string[]): Promise<Map<string, PlanPriceDto[]>> {
+    const out = new Map<string, PlanPriceDto[]>();
+    for (const row of await planPrices.listForPlans(planIds)) {
+      const list = out.get(row.planId) ?? [];
+      list.push({ billingCycle: row.billingCycle, amount: row.amount, currency: row.currency });
+      out.set(row.planId, list);
+    }
+    return out;
+  }
+
+  /** Cobros del tenant, el mas nuevo primero, como DTO (el link solo sale si el cobro esta pendiente Y vigente). */
+  async function chargeDtos(allPlans: readonly PlanModel[]): Promise<ChargeDto[]> {
+    const rows = await ChargeModel.findAll({
+      where: { tenantId: requireTenantId() },
+      order: [["createdAt", "DESC"]],
+      transaction: requireContext().transaction,
+    });
+    const slugs = planSlugById(allPlans);
+    const now = clock.now();
+    return rows.flatMap((row) => {
+      const slug = slugs.get(row.planId);
+      return slug ? [toChargeDto(row, slug, now)] : [];
+    });
+  }
+
+  /** Estado de la configuracion (D43.3): pagada o bonificada, con un link pendiente, o todavia sin link. */
+  function setupInfo(charges: readonly ChargeDto[]): SetupInfoDto {
+    const setups = charges.filter((charge) => charge.kind === "setup");
+    const closed = setups.find((charge) => charge.status === "paid" || charge.status === "waived");
+    if (closed) return { status: closed.status === "paid" ? "paid" : "waived", charge: closed };
+    const pending = setups.find((charge) => charge.status === "pending");
+    if (pending) return { status: "pending", charge: pending };
+    return { status: "required" };
+  }
 
   return {
     /**
@@ -89,21 +135,27 @@ export function createBillingPanelService(deps: BillingPanelServiceDeps) {
       // que cobra ya (upgrade, o cualquier cambio con la suscripcion vencida) no esta programado: va en null.
       let pendingPlanSlug: PlanSlug | null = null;
       let pendingStartsAt: DayKey | null = null;
+      let pendingBillingCycle: BillingSubscriptionDto["billingCycle"] | null = null;
       if (sub.pendingPlanId && periodEnd) {
         const pending = all.find((plan) => plan.id === sub.pendingPlanId);
         const first = addDays(periodEnd, 1);
+        const cycle = sub.pendingBillingCycle ?? sub.billingCycle;
+        // Programado = rige al fin del periodo pagado: un downgrade (D24) o un cambio de periodo (D43.5).
         if (
           pending &&
-          comparePlans(pending.slug, current.slug) < 0 &&
+          (comparePlans(pending.slug, current.slug) < 0 || cycle !== sub.billingCycle) &&
           first > toDayKey(clock.now(), tenant.timezone)
         ) {
           pendingPlanSlug = pending.slug;
           pendingStartsAt = first;
+          pendingBillingCycle = cycle;
         }
       }
+      const priceMap = await pricesByPlan(all.map((plan) => plan.id));
+      const charges = await chargeDtos(all);
       const charging = tenant.status === "active" || tenant.status === "provisioning";
       const dto: BillingSubscriptionDto = {
-        plan: toPlanDtoFromRow(current),
+        plan: toPlanDtoFromRow(current, priceMap.get(current.id)),
         status: sub.status,
         tenantStatus: tenant.status,
         access: toBillingAccessDto(tenant.status),
@@ -121,10 +173,16 @@ export function createBillingPanelService(deps: BillingPanelServiceDeps) {
         notices: buildBillingNotices({ status: tenant.status, currentPeriodEnd: periodEnd }),
         availablePlans: all
           .filter((plan) => plan.isSellable && plan.slug !== current.slug)
-          .map(toPlanDtoFromRow),
+          .map((plan) => toPlanDtoFromRow(plan, priceMap.get(plan.id))),
         timezone: tenant.timezone,
         pendingPlanSlug,
         pendingStartsAt,
+        pendingBillingCycle,
+        setup: setupInfo(charges),
+        // Prorrateos en curso (D43.5): pendientes, con su link mientras no venza.
+        pendingCharges: charges.filter(
+          (charge) => charge.kind === "proration" && charge.status === "pending",
+        ),
       };
       return BillingSubscriptionDtoSchema.parse(dto);
     },
@@ -160,10 +218,24 @@ export function createBillingPanelService(deps: BillingPanelServiceDeps) {
       });
     },
 
-    /** Catalogo de planes con su precio y si se venden (los de Pro y Full son "proximamente"). */
+    /**
+     * Catalogo de planes con su precio mensual, sus precios por ciclo (D43.4), el arancel de configuracion (D43.2) y si se
+     * venden (los de Pro y Full son "proximamente").
+     */
     async plans(): Promise<PlanListDto> {
       const all = await plans.listAll();
-      return PlanListDtoSchema.parse({ items: all.map(toPlanDtoFromRow) });
+      const priceMap = await pricesByPlan(all.map((plan) => plan.id));
+      return PlanListDtoSchema.parse({
+        items: all.map((plan) => toPlanDtoFromRow(plan, priceMap.get(plan.id))),
+      });
+    },
+
+    /**
+     * Cobros del tenant (configuracion y prorrateos), el mas nuevo primero. Es lo que muestra P8 mientras todavia no hay
+     * suscripcion (`GET /billing/subscription` es 404): ahi esta el link de la configuracion y su estado.
+     */
+    async charges(): Promise<ChargeListDto> {
+      return ChargeListDtoSchema.parse({ items: await chargeDtos(await plans.listAll()) });
     },
   };
 }

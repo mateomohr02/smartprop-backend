@@ -236,6 +236,12 @@ const EnvSchema = z.object({
   MERCADOPAGO: z.enum(["fake"]).optional(),
   BILLING_BACK_URL: z.url().optional(),
   /**
+   * D43.8: `notification_url` que llevan las preferencias y preaprobaciones (URL publica de `POST /api/v1/webhooks/mercadopago`).
+   * Obligatoria y https en produccion; en desarrollo es opcional (Mercado Pago no puede llamar a localhost): sin ella no se manda
+   * y el cron `billing-pending-poll` consulta los cobros pendientes.
+   */
+  MP_NOTIFICATION_URL: z.url().optional(),
+  /**
    * Inicio de sesion con Google (D28). Las tres juntas o ninguna: sin ellas la ruta de inicio responde 404 y el panel no
    * muestra el boton. El humano crea las credenciales en Google Cloud; viajan solo por variables de entorno (nunca en el
    * repo ni en un log). `GOOGLE_REDIRECT_URI` es la URL de `GET /api/v1/auth/google/callback` registrada en Google (https
@@ -388,6 +394,11 @@ export function loadEnv(source: Record<string, string | undefined> = process.env
         "Configuracion de entorno invalida: BILLING_BACK_URL: en produccion debe ser https",
       );
     }
+    if (env.MP_NOTIFICATION_URL && !env.MP_NOTIFICATION_URL.startsWith("https://")) {
+      throw new EnvError(
+        "Configuracion de entorno invalida: MP_NOTIFICATION_URL: en produccion debe ser https",
+      );
+    }
   }
   if (env.NODE_ENV === "production") {
     if (env.MEDIA_STORAGE) {
@@ -526,6 +537,8 @@ export interface MercadoPagoEnv {
   credentials: Pick<MercadoPagoSettings, "accessToken" | "apiBaseUrl"> | undefined;
   webhookSecrets: string[];
   backUrl: string | undefined;
+  /** `MP_NOTIFICATION_URL` (D43.8). */
+  notificationUrl: string | undefined;
 }
 
 export interface CloudinarySettings {
@@ -703,6 +716,12 @@ export function requireSecurityEnv(env: Env): SecurityEnv {
       "Configuracion de entorno invalida: MP_WEBHOOK_SECRET: obligatoria para arrancar la API en produccion",
     );
   }
+  // D43.8: sin una URL de notificacion publica las preferencias y preaprobaciones no avisan: en produccion es obligatoria.
+  if (env.NODE_ENV === "production" && !env.MP_NOTIFICATION_URL) {
+    throw new EnvError(
+      "Configuracion de entorno invalida: MP_NOTIFICATION_URL: obligatoria para arrancar la API en produccion",
+    );
+  }
   const secrets = (current: string | undefined, previous: string | undefined): string[] =>
     [current, previous].filter((value): value is string => !!value);
   return {
@@ -725,6 +744,7 @@ export function requireSecurityEnv(env: Env): SecurityEnv {
         : undefined,
       webhookSecrets: secrets(env.MP_WEBHOOK_SECRET, env.MP_WEBHOOK_SECRET_PREVIOUS),
       backUrl: env.BILLING_BACK_URL,
+      notificationUrl: env.MP_NOTIFICATION_URL,
     },
     google: googleLoginEnv(env),
   };
@@ -852,6 +872,11 @@ const WorkerEnvSchema = z
     BILLING_RECONCILE_LOOKBACK_DAYS: PositiveInt(40),
     /** Cada cuanto corre el ciclo de vida por suscripcion (L11, M8-04) y la retencion de exportaciones (ms; por defecto 15 minutos). */
     WORKER_BILLING_LIFECYCLE_INTERVAL_MS: PositiveInt(900_000),
+    /**
+     * Cada cuanto corre `billing-pending-poll` (D43.6; ms; por defecto 10 minutos = `PENDING_POLL_INTERVAL_MINUTES`): consulta los
+     * cobros y preaprobaciones pendientes, vence los links y reintenta la actualizacion del monto de la preaprobacion.
+     */
+    WORKER_BILLING_PENDING_POLL_INTERVAL_MS: PositiveInt(600_000),
   })
   .refine((env) => env.WORKER_BACKOFF_MAX_MS >= env.WORKER_BACKOFF_BASE_MS, {
     message: "WORKER_BACKOFF_MAX_MS debe ser >= WORKER_BACKOFF_BASE_MS",

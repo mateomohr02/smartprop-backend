@@ -1,19 +1,26 @@
 import {
   addDays,
+  addMonthsToDay,
+  BILLING_CYCLE_MONTHS,
   checkReactivation,
+  comparePlans,
   daysSinceOverdue,
   lifecycleEventForPayment,
   paymentApplyIdempotencyKey,
+  parseMercadoPagoAnyReference,
   parseMercadoPagoExternalReference,
   toDayKey,
+  type BillingCycle,
   type DayKey,
   type ProviderPayment,
 } from "@smartprop/shared";
 import type { Sequelize } from "sequelize";
+import { ChargeModel } from "../../db/models/charge.model.js";
 import { PaymentModel } from "../../db/models/payment.model.js";
 import { PlanModel } from "../../db/models/plan.model.js";
 import { SubscriptionModel } from "../../db/models/subscription.model.js";
 import { TenantModel } from "../../db/models/tenant.model.js";
+import { createChargeLookupRepository } from "../../db/repositories/charge-lookup.repository.js";
 import { createSubscriptionLookupRepository } from "../../db/repositories/subscription-lookup.repository.js";
 import { createTenantStatusRepository } from "../../db/repositories/tenant-status.repository.js";
 import type { MercadoPagoClient } from "../../integrations/mercadopago/index.js";
@@ -59,6 +66,10 @@ export type ApplyOutcome =
   | "anomaly";
 
 export type BillingAnomaly =
+  | "charge_unknown"
+  | "charge_amount_mismatch"
+  | "charge_closed"
+  | "charge_stale"
   | "reference_mismatch"
   | "subscription_ambiguous"
   | "amount_mismatch"
@@ -76,6 +87,26 @@ export interface ApplyResult {
 
 /** Texto FIJO de cada alerta (ErrorLog): sin ids de pago, montos ni datos del pagador. */
 const ANOMALY_MESSAGES: Readonly<Record<BillingAnomaly, { type: string; message: string }>> = {
+  charge_unknown: {
+    type: "BillingChargeUnknown",
+    message:
+      "Un pago aprobado nombra un cobro que no existe: no se aplico nada; revisar en Mercado Pago y devolver si corresponde",
+  },
+  charge_amount_mismatch: {
+    type: "BillingChargeAmountMismatch",
+    message:
+      "Un pago aprobado de un cobro tiene un monto o una moneda distintos a los del cobro: se registro sin aplicar; revisar y devolver si corresponde",
+  },
+  charge_closed: {
+    type: "BillingChargeClosed",
+    message:
+      "Un pago aprobado llego a un cobro vencido, cancelado, bonificado o ya pagado: se registro sin aplicar; devolver el pago a mano",
+  },
+  charge_stale: {
+    type: "BillingChargeStale",
+    message:
+      "Un pago aprobado de un prorrateo ya no se puede aplicar (cambio el plan, el ciclo o la suscripcion): se registro sin aplicar; devolver el pago a mano",
+  },
   reference_mismatch: {
     type: "BillingReferenceMismatch",
     message:
@@ -124,6 +155,7 @@ const PROVIDER = "mercadopago" as const;
 export function createPaymentsService(deps: PaymentsServiceDeps) {
   const { sequelize, clock, provider, errorLog, logger } = deps;
   const lookup = createSubscriptionLookupRepository(sequelize);
+  const chargeLookup = createChargeLookupRepository(sequelize);
   const tenantStatus = createTenantStatusRepository(sequelize);
   const lifecycle = createLifecycleService({ sequelize, clock });
 
@@ -257,16 +289,27 @@ export function createPaymentsService(deps: PaymentsServiceDeps) {
     // Efectos de un pago aprobado: periodo cubierto, suscripcion activa y, si era un alta o un cambio de plan, el plan nuevo
     // con su snapshot regrabado (D24: alta y upgrade rigen al confirmarse el pago; el downgrade, cuando cobra el fin del periodo).
     const cancelProviderIds: string[] = [];
+    // D43.4: el ciclo del cambio pendiente (el vigente si el pendiente no lo trae: filas anteriores a D43).
+    const cycle: BillingCycle =
+      isPending && pendingPlan ? (sub.pendingBillingCycle ?? sub.billingCycle) : sub.billingCycle;
     if (isPending && pendingPlan) {
       const previous = sub.providerSubscriptionId;
-      Object.assign(sub, subscriptionFieldsFor(pendingPlan), {
-        // El precio que rige es el que fijo el checkout.
-        priceSnapshot: sub.pendingPriceSnapshot!,
-      });
+      Object.assign(
+        sub,
+        // El precio y el ciclo que rigen son los que fijo el checkout.
+        subscriptionFieldsFor(pendingPlan, {
+          billingCycle: cycle,
+          amount: sub.pendingPriceSnapshot!,
+        }),
+      );
       sub.providerSubscriptionId = sub.pendingProviderSubscriptionId;
       sub.pendingPlanId = null;
       sub.pendingProviderSubscriptionId = null;
       sub.pendingPriceSnapshot = null;
+      sub.pendingBillingCycle = null;
+      // La preaprobacion nueva ya nacio con su monto: no hay nada que sincronizar ni cancelacion que informar.
+      sub.providerAmountTarget = null;
+      sub.providerCancelledAt = null;
       if (previous && previous !== sub.providerSubscriptionId) cancelProviderIds.push(previous);
     }
     sub.status = "active";
@@ -274,7 +317,7 @@ export function createPaymentsService(deps: PaymentsServiceDeps) {
     // el proximo cobro que informa Mercado Pago ya sea posterior (un pago viejo recuperado tarde no cubre el ciclo actual).
     // Tambien nunca pasa del dia anterior al proximo cobro, y nunca retrocede.
     const paidDay = toDayKey(paidAt(payment), tenant.timezone);
-    const end = minDay(addDays(nextPaymentDay, -1), monthlyCycleEnd(paidDay));
+    const end = minDay(addDays(nextPaymentDay, -1), cycleEnd(paidDay, BILLING_CYCLE_MONTHS[cycle]));
     sub.currentPeriodEnd =
       sub.currentPeriodEnd !== null && sub.currentPeriodEnd > end ? sub.currentPeriodEnd : end;
     await sub.save({ transaction });
@@ -286,13 +329,260 @@ export function createPaymentsService(deps: PaymentsServiceDeps) {
     };
   }
 
+  /**
+   * Aplica un pago de un `Charge` (D43.1, D43.6) dentro de la transaccion de SU tenant, con el cobro bloqueado (`FOR UPDATE`).
+   * El tenant sale del cobro (lectura puntual de `system`), nunca del pago. Reglas, en orden:
+   *  - Solo `approved` cambia estados; el resto solo se registra.
+   *  - Un aprobado exige: monto y moneda IGUALES (exacto) a los del cobro; cobro `pending` y no vencido al momento en que se
+   *    inicio el pago (un ticket pagado antes del vencimiento y acreditado despues si vale); tenant no cancelado ni purgado; y, en
+   *    un prorrateo, que la suscripcion siga siendo la misma (mismo ciclo, plan actual inferior al del cobro). Si algo falla el
+   *    pago queda REGISTRADO y retenido (`:held`), sin efectos, y se avisa al equipo (devolucion manual).
+   *  - Idempotencia: `Payment` unico por (proveedor, pago) con la clave del ultimo estado aplicado.
+   */
+  async function applyChargeInTenant(input: {
+    tenantId: string;
+    chargeId: string;
+    payment: ProviderPayment;
+  }): Promise<TenantApplyResult & { amountSync: boolean }> {
+    const { tenantId, chargeId, payment } = input;
+    const { transaction } = requireContext();
+    const none = {
+      approved: false,
+      coveredThrough: null,
+      cancelProviderIds: [] as string[],
+      amountSync: false,
+    };
+    const tenant = await TenantModel.findOne({
+      where: { id: tenantId },
+      attributes: ["id", "status", "timezone"],
+      transaction,
+    });
+    const charge = await ChargeModel.findOne({
+      where: { tenantId, id: chargeId },
+      lock: transaction.LOCK.UPDATE,
+      transaction,
+    });
+    if (!tenant || !charge) return { ...none, outcome: "unmatched" };
+
+    const finalKey = paymentApplyIdempotencyKey(payment.providerPaymentId, payment.status);
+    const where = { tenantId, provider: PROVIDER, providerPaymentId: payment.providerPaymentId };
+    let row = await PaymentModel.findOne({ where, transaction });
+    // Un pago de OTRO cobro o de una suscripcion con el mismo id del proveedor: conflicto, sin efectos.
+    if (row && row.chargeId !== charge.id) {
+      return { ...none, outcome: "anomaly", anomaly: "payment_conflict" };
+    }
+    if (row && row.appliedKey === finalKey) {
+      return { ...none, outcome: "duplicate", approved: payment.status === "approved" };
+    }
+
+    let held: BillingAnomaly | null = null;
+    // Ventana del vencimiento: el pago se INICIO antes de vencer el link (un ticket offline puede acreditarse despues).
+    const startedInTime =
+      charge.expiresAt !== null &&
+      new Date(payment.createdAt).getTime() <= charge.expiresAt.getTime();
+    let sub: SubscriptionModel | null = null;
+    if (payment.status === "approved") {
+      if (payment.amount !== charge.amount || payment.currency !== charge.currency) {
+        held = "charge_amount_mismatch";
+      } else if (charge.status !== "pending" || !startedInTime) {
+        held = "charge_closed";
+      } else if (tenant.status === "canceled" || tenant.status === "purged") {
+        held = "inactive_tenant";
+      } else if (charge.kind === "proration") {
+        sub = await SubscriptionModel.findOne({
+          where: { tenantId },
+          lock: transaction.LOCK.UPDATE,
+          transaction,
+        });
+        const current = sub
+          ? await PlanModel.findOne({ where: { id: sub.planId }, transaction })
+          : null;
+        const target = await PlanModel.findOne({ where: { id: charge.planId }, transaction });
+        if (
+          !sub ||
+          sub.providerSubscriptionId === null ||
+          sub.billingCycle !== charge.billingCycle ||
+          charge.targetAmount === null ||
+          !current ||
+          !target ||
+          comparePlans(target.slug, current.slug) <= 0
+        ) {
+          held = "charge_stale";
+        }
+      }
+    }
+    const key = held ? `${finalKey}:held` : finalKey;
+    let isNewState = false;
+    if (row) {
+      if (row.appliedKey !== key) {
+        row.status = payment.status;
+        row.appliedKey = key;
+        row.paidAt = payment.status === "approved" ? paidAt(payment) : row.paidAt;
+        await row.save({ transaction });
+        isNewState = true;
+      }
+    } else {
+      await PaymentModel.bulkCreate(
+        [
+          {
+            tenantId,
+            subscriptionId: null,
+            chargeId: charge.id,
+            provider: PROVIDER,
+            providerPaymentId: payment.providerPaymentId,
+            status: payment.status,
+            amount: payment.amount,
+            currency: payment.currency,
+            appliedKey: key,
+            paidAt: payment.status === "approved" ? paidAt(payment) : null,
+            createdAt: new Date(payment.createdAt),
+          },
+        ],
+        { ignoreDuplicates: true, returning: false, transaction },
+      );
+      row = await PaymentModel.findOne({ where, transaction });
+      if (!row) return { ...none, outcome: "anomaly", anomaly: "payment_conflict" };
+      isNewState = true;
+    }
+
+    if (payment.status !== "approved") {
+      return { ...none, outcome: isNewState ? "applied" : "duplicate" };
+    }
+    if (held) return { ...none, outcome: "anomaly", anomaly: held };
+    if (!isNewState) return { ...none, outcome: "duplicate", approved: true };
+
+    // Efectos de un pago aprobado y valido: el cobro pasa a `paid`; un prorrateo cambia el plan en el acto.
+    charge.status = "paid";
+    charge.paidAt = paidAt(payment);
+    await charge.save({ transaction });
+    let amountSync = false;
+    if (charge.kind === "proration" && sub && charge.targetAmount !== null) {
+      const target = await PlanModel.findOne({ where: { id: charge.planId }, transaction });
+      if (!target) return { ...none, outcome: "anomaly", anomaly: "charge_stale" };
+      // Mismo ciclo, plan nuevo: el precio que rige es el que fijo el link (`targetAmount`), no el de la lista de hoy.
+      Object.assign(
+        sub,
+        subscriptionFieldsFor(target, {
+          billingCycle: charge.billingCycle,
+          amount: charge.targetAmount,
+        }),
+      );
+      sub.providerAmountTarget = charge.targetAmount;
+      await sub.save({ transaction });
+      amountSync = true;
+    }
+    return { ...none, outcome: "applied", approved: true, amountSync };
+  }
+
+  /** Pago de un `Charge` (`external_reference` `chg:<id>`): ubica el tenant por el cobro, no por el pago. */
+  async function applyChargePayment(
+    payment: ProviderPayment,
+    chargeId: string,
+  ): Promise<ApplyResult> {
+    // Un pago de un cobro unico no pertenece a ninguna preaprobacion: si trae una, la referencia y el pago se contradicen.
+    if (payment.providerSubscriptionId !== null) {
+      await raise("reference_mismatch", undefined);
+      return { outcome: "anomaly", approved: false, anomaly: "reference_mismatch" };
+    }
+    const ref = await chargeLookup.findById(chargeId);
+    if (ref === null) {
+      // Plata aprobada sin cobro conocido (p. ej. fallo el commit tras crear la preferencia): se avisa al equipo.
+      if (payment.status === "approved") {
+        await raise("charge_unknown", undefined);
+        return { outcome: "anomaly", approved: false, anomaly: "charge_unknown" };
+      }
+      return { outcome: "unmatched", approved: false };
+    }
+    const result = await withTenantContext(sequelize, ref.tenantId, () =>
+      applyChargeInTenant({ tenantId: ref.tenantId, chargeId: ref.chargeId, payment }),
+    );
+    if (result.anomaly) await raise(result.anomaly, ref.tenantId);
+    // El monto de la preaprobacion se actualiza FUERA de la transaccion (llamada externa); si falla, el cron lo reintenta
+    // (`Subscription.providerAmountTarget` sigue puesto) y es idempotente.
+    if (result.amountSync) {
+      await syncProviderAmount(ref.tenantId).catch(() => {
+        logger?.warn({}, "billing: no se pudo actualizar el monto en el proveedor (se reintenta)");
+      });
+    }
+    return {
+      outcome: result.outcome,
+      approved: result.approved,
+      tenantId: ref.tenantId,
+      ...(result.anomaly ? { anomaly: result.anomaly } : {}),
+    };
+  }
+
+  /**
+   * D43.5: empuja a Mercado Pago el monto nuevo de la preaprobacion tras un upgrade. `Subscription.providerAmountTarget` no nulo
+   * = pendiente. Idempotente (el mismo monto se puede mandar N veces) y reintentable: el cron `billing-pending-poll` lo repite.
+   * Devuelve `true` si quedo sincronizado (o no habia nada). Un rechazo definitivo se avisa al equipo con un texto fijo.
+   */
+  async function syncProviderAmount(tenantId: string): Promise<boolean> {
+    const pending = await withTenantContext(sequelize, tenantId, async () => {
+      const sub = await SubscriptionModel.findOne({
+        where: { tenantId },
+        attributes: [
+          "id",
+          "tenantId",
+          "providerSubscriptionId",
+          "providerAmountTarget",
+          "currency",
+        ],
+        transaction: requireContext().transaction,
+      });
+      if (!sub || sub.providerAmountTarget === null || sub.providerSubscriptionId === null) {
+        return null;
+      }
+      return {
+        id: sub.id,
+        providerId: sub.providerSubscriptionId,
+        amount: sub.providerAmountTarget,
+      };
+    });
+    if (pending === null) return true;
+    try {
+      await provider.updateSubscriptionAmount(pending.providerId, pending.amount, "ARS");
+    } catch (error) {
+      if (error instanceof MercadoPagoUnavailableError) return false;
+      await errorLog?.recordError({
+        source: "api",
+        errorType: "BillingProviderAmountSyncRejected",
+        message:
+          "Mercado Pago rechazo actualizar el monto de una preaprobacion tras un upgrade: corregirlo a mano para no cobrar el monto viejo",
+        route: "billing:provider-amount-sync",
+        tenantId,
+      });
+      return false;
+    }
+    // Solo se limpia si nadie lo cambio mientras tanto (otro upgrade, otra preaprobacion).
+    await withTenantContext(sequelize, tenantId, async () => {
+      await SubscriptionModel.update(
+        { providerAmountTarget: null },
+        {
+          where: {
+            tenantId,
+            id: pending.id,
+            providerSubscriptionId: pending.providerId,
+            providerAmountTarget: pending.amount,
+          },
+          transaction: requireContext().transaction,
+        },
+      );
+    });
+    return true;
+  }
+
   return {
+    syncProviderAmount,
     /**
      * Aplica un pago consultado a la API de Mercado Pago. Lanza `MercadoPagoUnavailableError` si Mercado Pago no
      * responde (el webhook devuelve 503 y se reintenta). Nunca lanza por un dato raro del pago: lo reporta como
      * `unmatched` o `anomaly` sin cambiar estados.
      */
     async applyProviderPayment(payment: ProviderPayment): Promise<ApplyResult> {
+      // D43: un pago de un cobro unico (`chg:`) sigue su propio camino; el resto, el de la suscripcion (`sub:`).
+      const reference = parseMercadoPagoAnyReference(payment.externalReference);
+      if (reference?.kind === "charge") return applyChargePayment(payment, reference.id);
       const providerSubscriptionId = payment.providerSubscriptionId;
       if (providerSubscriptionId === null) return { outcome: "unmatched", approved: false };
       const ref = await lookup.findByProviderSubscriptionId(providerSubscriptionId);
@@ -397,10 +687,15 @@ const minDay = (a: DayKey, b: DayKey): DayKey => (a < b ? a : b);
  * ultimo del mes siguiente). `2026-11-11` -> `2026-12-10`.
  */
 export function monthlyCycleEnd(day: DayKey): DayKey {
-  const [y, m, d] = day.split("-").map(Number) as [number, number, number];
-  const lastOfNext = new Date(Date.UTC(y, m + 1, 0)).getUTCDate();
-  const next = new Date(Date.UTC(y, m, Math.min(d, lastOfNext)));
-  return addDays(next.toISOString().slice(0, 10), -1);
+  return cycleEnd(day, 1);
+}
+
+/**
+ * Ultimo dia de un ciclo de `months` meses que arranca en `day` (D43.4): el mismo dia `months` meses despues menos uno (el
+ * dia 31 se ajusta al ultimo del mes). `cycleEnd("2026-11-11", 3)` -> `2027-02-10`.
+ */
+export function cycleEnd(day: DayKey, months: number): DayKey {
+  return addDays(addMonthsToDay(day, months), -1);
 }
 
 function paidAt(payment: ProviderPayment): Date {

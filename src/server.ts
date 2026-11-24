@@ -221,9 +221,12 @@ function main(): void {
         // Sin credenciales solo con NODE_ENV=test o MERCADOPAGO=fake y base local (`requireSecurityEnv`): cliente falso.
         provider: createMercadoPagoClient(secrets.mercadoPago.credentials),
         webhookSecrets: secrets.mercadoPago.webhookSecrets,
-        ...(secrets.mercadoPago.backUrl
-          ? { config: { backUrl: secrets.mercadoPago.backUrl } }
-          : {}),
+        config: {
+          ...(secrets.mercadoPago.backUrl ? { backUrl: secrets.mercadoPago.backUrl } : {}),
+          ...(secrets.mercadoPago.notificationUrl
+            ? { notificationUrl: secrets.mercadoPago.notificationUrl }
+            : {}),
+        },
       },
       invitationTtlDays: env.INVITATION_TTL_DAYS,
       siteSignatureToleranceSeconds: env.SITE_SIGNATURE_TOLERANCE_SECONDS,

@@ -629,35 +629,36 @@ describe("webhook de Mercado Pago (M8-03, SEC-03, FUN-10)", () => {
     });
 
     it("el monto esperado de un alta o cambio de plan es el FIJADO en el checkout, no el Plan.priceAmount vigente al cobrar", async () => {
-      await w.post("ownerB", "/api/v1/billing/checkout", { planSlug: "premium" }).expect(201);
+      // D43: un cambio de plan programado (A: Premium -> Base, rige al fin del periodo) es lo que deja un cambio pendiente.
+      await w.post("ownerA", "/api/v1/billing/checkout", { planSlug: "base" }).expect(201);
       const [pend] = await w.q<{ pendingPriceSnapshot: number }>(
         `SELECT "pendingPriceSnapshot" FROM "Subscription" WHERE "tenantId" = $1`,
-        [w.tenantId.b],
+        [w.tenantId.a],
       );
-      expect(pend!.pendingPriceSnapshot).toBe(222_200);
+      expect(pend!.pendingPriceSnapshot).toBe(111_100);
       // La lista de precios cambia despues del checkout.
-      await w.q(`UPDATE "Plan" SET "priceAmount" = 999000 WHERE "slug" = 'premium'`);
+      await w.setMonthlyPrice("base", 999_000);
       w.provider.setSubscription({
         ...w.provider.subscription("fake-preapproval-1")!,
         status: "authorized",
         nextPaymentDay: "2026-12-11",
       });
       // Un pago al precio NUEVO de lista no coincide con el que se fijo: anomalia, sin efectos.
-      const wrong = await w.paymentFor("b", {
+      const wrong = await w.paymentFor("a", {
         providerSubscriptionId: "fake-preapproval-1",
         amount: 999_000,
       });
       expect(outcome(await w.deliver(wrong))).toBe("anomaly");
-      expect((await w.subscription("b")).planId).toBe(w.h.seed.plans.base);
+      expect((await w.subscription("a")).planId).toBe(w.h.seed.plans.premium);
       // El pago al precio fijado se acepta y ese es el precio que rige.
-      const right = await w.paymentFor("b", {
+      const right = await w.paymentFor("a", {
         providerSubscriptionId: "fake-preapproval-1",
-        amount: 222_200,
+        amount: 111_100,
       });
       expect(outcome(await w.deliver(right))).toBe("applied");
-      expect(await w.subscription("b")).toMatchObject({
-        planId: w.h.seed.plans.premium,
-        priceSnapshot: 222_200,
+      expect(await w.subscription("a")).toMatchObject({
+        planId: w.h.seed.plans.base,
+        priceSnapshot: 111_100,
         pendingPriceSnapshot: null,
       });
     });

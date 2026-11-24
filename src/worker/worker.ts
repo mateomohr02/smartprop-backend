@@ -24,6 +24,7 @@ import { anonymizeCommercialInquiries } from "./jobs/anonymize-commercial-inquir
 import { checkMetricPartitionHorizon } from "./jobs/check-metric-partition-horizon.js";
 import { reassignMergedNeighborhoods } from "./jobs/reassign-neighborhoods.js";
 import { runBillingLifecycle } from "./jobs/billing-lifecycle.js";
+import { runBillingPendingPoll } from "./jobs/billing-pending-poll.js";
 import { reconcilePayments } from "./jobs/reconcile-payments.js";
 import { summarizeMetrics } from "./jobs/summarize-metrics.js";
 import { sweepMediaOrphans } from "./jobs/sweep-media-orphans.js";
@@ -278,6 +279,35 @@ async function main(): Promise<void> {
         );
         if (summary.repaired > 0 || summary.unmatched > 0 || summary.tenantErrors > 0)
           logger.info(summary, "billing reconcile pass");
+      },
+      { locker, logger },
+    ),
+  );
+  // D43.6: consulta los cobros y preaprobaciones pendientes (aprobacion demorada, webhooks perdidos), vence los links vencidos y
+  // reintenta el monto de la preaprobacion tras un upgrade. Idempotente; un solo worker lo corre (advisory lock).
+  tasks.push(
+    cronTask(
+      "billing-pending-poll",
+      env.WORKER_BILLING_PENDING_POLL_INTERVAL_MS,
+      clock,
+      async (now) => {
+        const summary = await runBillingPendingPoll(
+          {
+            sequelize,
+            provider: mercadoPago,
+            errorLog,
+            logger,
+            lookbackDays: env.BILLING_RECONCILE_LOOKBACK_DAYS,
+          },
+          now,
+        );
+        if (
+          summary.applied > 0 ||
+          summary.expired > 0 ||
+          summary.preapprovalsCleared > 0 ||
+          summary.tenantErrors > 0
+        )
+          logger.info(summary, "billing pending poll pass");
       },
       { locker, logger },
     ),

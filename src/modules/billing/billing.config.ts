@@ -5,6 +5,13 @@
 export interface BillingConfig {
   /** Direccion (https) a la que vuelve el pagador tras autorizar el pago en Mercado Pago. */
   backUrl: string;
+  /**
+   * `notification_url` de las preferencias y preaprobaciones (D43.8). `null` = no se manda (desarrollo sin URL publica; el cron
+   * de pendientes consulta los cobros). En produccion el arranque exige que este configurada.
+   */
+  notificationUrl: string | null;
+  /** Dias que un cobro vencido con un pago `pending` en Mercado Pago (ticket offline) sigue esperando antes de vencer del todo. */
+  pendingPaymentGraceDays: number;
   /** Alta o cambio de plan por hora: por inmobiliaria y por usuario de la SESION. */
   checkoutPerTenantPerHour: number;
   checkoutPerUserPerHour: number;
@@ -20,6 +27,8 @@ export interface BillingConfig {
 
 export const DEFAULT_BILLING_CONFIG: BillingConfig = {
   backUrl: "https://smartbusiness.ar/smartprop/panel/billing",
+  notificationUrl: null,
+  pendingPaymentGraceDays: 14,
   checkoutPerTenantPerHour: 10,
   checkoutPerUserPerHour: 5,
   readPerTenantPerMinute: 120,
@@ -41,3 +50,20 @@ export const BILLING_SCOPES = {
   readTenant: "billing:read:tenant",
   readUser: "billing:read:user",
 } as const;
+
+/**
+ * Las tres direcciones de retorno de un link de pago (D43.1): la base de `BILLING_BACK_URL` con `?resultado=...`.
+ * `exito` (aprobado), `pendiente` (en acreditacion) y `fallido`. Ni ids ni datos del pagador viajan en la URL.
+ */
+export function buildChargeBackUrls(backUrl: string): {
+  success: string;
+  pending: string;
+  failure: string;
+} {
+  const build = (result: string): string => {
+    const url = new URL(backUrl);
+    url.searchParams.set("resultado", result);
+    return url.toString();
+  };
+  return { success: build("exito"), pending: build("pendiente"), failure: build("fallido") };
+}
