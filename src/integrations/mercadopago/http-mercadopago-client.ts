@@ -1,10 +1,14 @@
 import {
   decimalAmountToMinorUnits,
+  MercadoPagoCheckoutUrlSchema,
   normalizeMercadoPagoPaymentStatus,
+  MAX_BILLING_AMOUNT,
   ProviderIdSchema,
   ProviderPaymentSchema,
+  ProviderPreferenceSchema,
   ProviderSubscriptionSchema,
   type ProviderPayment,
+  type ProviderPreference,
   type ProviderSubscription,
   type ProviderSubscriptionStatus,
 } from "@smartprop/shared";
@@ -12,6 +16,7 @@ import { z } from "zod";
 import {
   MercadoPagoRejectedError,
   MercadoPagoUnavailableError,
+  type CreateProviderPreferenceInput,
   type CreateProviderSubscriptionInput,
   type CreatedProviderSubscription,
   type MercadoPagoClient,
@@ -31,6 +36,37 @@ export interface HttpMercadoPagoOptions {
   timeoutMs?: number;
   /** Solo pruebas: reemplaza `fetch`. */
   fetchImpl?: typeof fetch;
+}
+
+/**
+ * Monto en la unidad minima (entero de centavos) -> numero decimal de la API de Mercado Pago, SIN aritmetica de punto flotante
+ * acumulada: se arma el texto exacto `<pesos>.<centavos con 2 digitos>` desde enteros y se parsea una sola vez. El resultado es el
+ * doble mas cercano al decimal, y `JSON.stringify` lo imprime con la representacion mas corta que vuelve al mismo valor
+ * (`111100` -> `1111`, `111150` -> `1111.5`, `1` -> `0.01`): nunca un `1111.4999999`. Lanza si no es un entero entre 0 y el tope.
+ */
+export function minorUnitsToDecimal(amount: number): number {
+  if (!Number.isSafeInteger(amount) || amount < 0 || amount > MAX_BILLING_AMOUNT) {
+    throw new RangeError("El monto debe ser un entero en la unidad minima");
+  }
+  const whole = Math.trunc(amount / 100);
+  const cents = amount - whole * 100;
+  return Number(`${String(whole)}.${String(cents).padStart(2, "0")}`);
+}
+
+/** Fecha en el formato de las preferencias de Mercado Pago: ISO con milisegundos y desplazamiento explicito (UTC). */
+export function toPreferenceDate(date: Date): string {
+  return date.toISOString().replace("Z", "+00:00");
+}
+
+/**
+ * PUNTO UNICO de validacion de los links que devuelve Mercado Pago (`init_point`): https, sin usuario, clave ni puerto, y host
+ * de Mercado Pago (`MercadoPagoCheckoutUrlSchema` de `@smartprop/shared`). Un link que no cumple NO se devuelve ni se guarda:
+ * se trata como respuesta inutilizable (`MercadoPagoUnavailableError`). Nunca se usa `sandbox_init_point`.
+ */
+function checkoutUrlOrThrow(value: string): string {
+  const parsed = MercadoPagoCheckoutUrlSchema.safeParse(value);
+  if (!parsed.success) throw new MercadoPagoUnavailableError();
+  return parsed.data;
 }
 
 /**
@@ -112,11 +148,13 @@ export class HttpMercadoPagoClient implements MercadoPagoClient {
         payer_email: input.payerEmail,
         back_url: input.backUrl,
         status: "pending",
+        ...(input.notificationUrl ? { notification_url: input.notificationUrl } : {}),
         auto_recurring: {
-          frequency: 1,
+          // Frecuencia del ciclo contratado (D43.4): 1, 3, 6 o 12 meses.
+          frequency: input.frequencyMonths ?? 1,
           frequency_type: "months",
-          // Entero en centavos -> decimal de la API (siempre con 2 decimales exactos).
-          transaction_amount: input.amount / 100,
+          // Entero en centavos -> decimal de la API (2 decimales exactos, sin acumular punto flotante).
+          transaction_amount: minorUnitsToDecimal(input.amount),
           currency_id: input.currency,
           ...(input.startsAt ? { start_date: input.startsAt.toISOString() } : {}),
         },
@@ -124,7 +162,72 @@ export class HttpMercadoPagoClient implements MercadoPagoClient {
     });
     const parsed = CreatedSchema.safeParse(body);
     if (!parsed.success) throw new MercadoPagoUnavailableError();
-    return { providerSubscriptionId: parsed.data.id, checkoutUrl: parsed.data.init_point };
+    return {
+      providerSubscriptionId: parsed.data.id,
+      checkoutUrl: checkoutUrlOrThrow(parsed.data.init_point),
+    };
+  }
+
+  async createPreference(input: CreateProviderPreferenceInput): Promise<ProviderPreference> {
+    const successIsHttps = input.backUrls.success.startsWith("https://");
+    const body = await this.request("POST", "/checkout/preferences", {
+      idempotencyKey: input.idempotencyKey,
+      // Sin `binary_mode`: Checkout Pro admite medios offline y pagos pendientes o en proceso (D43.6).
+      body: {
+        items: [
+          {
+            title: input.title,
+            quantity: 1,
+            unit_price: minorUnitsToDecimal(input.amount),
+            currency_id: input.currency,
+          },
+        ],
+        external_reference: input.externalReference,
+        back_urls: input.backUrls,
+        // `auto_return` exige `back_urls.success` https: con otra cosa no se manda.
+        ...(successIsHttps ? { auto_return: "approved" } : {}),
+        ...(input.notificationUrl ? { notification_url: input.notificationUrl } : {}),
+        ...(input.payerEmail ? { payer: { email: input.payerEmail } } : {}),
+        ...(input.statementDescriptor ? { statement_descriptor: input.statementDescriptor } : {}),
+        expires: true,
+        expiration_date_from: toPreferenceDate(input.validFrom),
+        expiration_date_to: toPreferenceDate(input.expiresAt),
+        // El ticket de los medios offline vence a lo sumo con el link.
+        date_of_expiration: toPreferenceDate(input.expiresAt),
+      },
+    });
+    const parsed = PreferenceCreatedSchema.safeParse(body);
+    if (!parsed.success) throw new MercadoPagoUnavailableError();
+    // SOLO `init_point` (nunca `sandbox_init_point`): las credenciales de prueba tambien devuelven `init_point`.
+    const result = ProviderPreferenceSchema.safeParse({
+      providerPreferenceId: parsed.data.id,
+      checkoutUrl: parsed.data.init_point,
+    });
+    if (!result.success) throw new MercadoPagoUnavailableError();
+    return result.data;
+  }
+
+  async expirePreference(id: string, at: Date): Promise<void> {
+    if (!PROVIDER_ID.safeParse(id).success) return;
+    await this.request("PUT", `/checkout/preferences/${encodeURIComponent(id)}`, {
+      body: { expires: true, expiration_date_to: toPreferenceDate(at) },
+    });
+  }
+
+  async updateSubscriptionAmount(id: string, amount: number, currency: "ARS"): Promise<void> {
+    if (!PROVIDER_ID.safeParse(id).success) {
+      throw new MercadoPagoRejectedError(400);
+    }
+    const body = await this.request("PUT", `/preapproval/${encodeURIComponent(id)}`, {
+      body: {
+        auto_recurring: {
+          transaction_amount: minorUnitsToDecimal(amount),
+          currency_id: currency,
+        },
+      },
+    });
+    // 404 = la preaprobacion ya no existe en Mercado Pago: no hay nada que actualizar, y reintentar no ayuda.
+    if (body === null) throw new MercadoPagoRejectedError(404);
   }
 
   async getPayment(id: string, kind: ProviderPaymentKind): Promise<ProviderPayment | null> {
@@ -178,7 +281,11 @@ export class HttpMercadoPagoClient implements MercadoPagoClient {
 
 const PROVIDER_ID = z.string().regex(/^[A-Za-z0-9_-]{1,64}$/);
 
-const CreatedSchema = z.object({ id: ProviderIdSchema, init_point: z.url() });
+const CreatedSchema = z.object({ id: ProviderIdSchema, init_point: z.string().max(2048) });
+const PreferenceCreatedSchema = z.object({
+  id: ProviderIdSchema,
+  init_point: z.string().max(2048),
+});
 const SearchSchema = z.object({ results: z.array(z.unknown()).max(500) });
 
 const optionalId = z.union([z.string(), z.number()]).nullish();

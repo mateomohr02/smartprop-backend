@@ -1,4 +1,4 @@
-import type { ProviderPayment, ProviderSubscription } from "@smartprop/shared";
+import type { ProviderPayment, ProviderPreference, ProviderSubscription } from "@smartprop/shared";
 
 /**
  * Cobro con Mercado Pago (F06, D7, D24) detras de una interfaz: la API nunca llama a Mercado Pago desde otro lugar.
@@ -32,6 +32,13 @@ export interface CreateProviderSubscriptionInput {
   backUrl: string;
   /** Primer cobro en esta fecha (downgrade: fin del periodo pagado); `null` = ahora. */
   startsAt: Date | null;
+  /**
+   * Frecuencia de cobro en meses (`BILLING_CYCLE_MONTHS`: 1, 3, 6 o 12; D43.4). Sin ella, mensual (1), como antes.
+   * Viaja como `auto_recurring.frequency` con `frequency_type: months`.
+   */
+  frequencyMonths?: 1 | 3 | 6 | 12;
+  /** `notification_url` de la preaprobacion (D43.8); `null`/ausente = no se manda (desarrollo sin URL publica). */
+  notificationUrl?: string | null;
   /** Reintentar el mismo pedido no crea otra suscripcion en Mercado Pago. */
   idempotencyKey: string;
 }
@@ -42,8 +49,33 @@ export interface CreatedProviderSubscription {
   checkoutUrl: string;
 }
 
+/** Preferencia de Checkout Pro para un pago unico (D43.1). */
+export interface CreateProviderPreferenceInput {
+  /** `chg:<chargeId>` (`buildMercadoPagoChargeReference`): nunca el tenant. */
+  externalReference: string;
+  /** Texto del item que ve el pagador (nombre del plan o de la configuracion). */
+  title: string;
+  /** Monto en la unidad minima de ARS (entero). Lo fija la API desde `Plan`/`PlanPrice`, nunca el cliente. */
+  amount: number;
+  currency: "ARS";
+  /** Email del pagador si se conoce (opcional). Solo viaja a Mercado Pago. */
+  payerEmail?: string | null;
+  /** A donde vuelve el pagador (https; `auto_return` solo si `success` es https). */
+  backUrls: { success: string; pending: string; failure: string };
+  /** `notification_url` de la preferencia (D43.8); `null`/ausente = no se manda. */
+  notificationUrl?: string | null;
+  /** Desde cuando es valido el link (el reloj inyectado). */
+  validFrom: Date;
+  /** Vencimiento del link; el del ticket de medios offline (`date_of_expiration`) nunca lo supera. */
+  expiresAt: Date;
+  /** Descriptor del resumen de la tarjeta (opcional, hasta 22 caracteres). */
+  statementDescriptor?: string | null;
+  /** Reintentar el mismo pedido no crea otra preferencia (`X-Idempotency-Key`). */
+  idempotencyKey: string;
+}
+
 export interface SearchProviderPaymentsInput {
-  /** `sub:<subscriptionId>`. */
+  /** `sub:<subscriptionId>` o `chg:<chargeId>`. */
   externalReference: string;
   /** Pagos creados desde este instante. */
   since: Date;
@@ -51,6 +83,12 @@ export interface SearchProviderPaymentsInput {
 
 export interface MercadoPagoClient {
   createSubscription(input: CreateProviderSubscriptionInput): Promise<CreatedProviderSubscription>;
+  /** `POST /checkout/preferences`: devuelve el `init_point` (nunca el `sandbox_init_point`). */
+  createPreference(input: CreateProviderPreferenceInput): Promise<ProviderPreference>;
+  /** Vence el link de una preferencia en `at` (`PUT /checkout/preferences/{id}`). Una preferencia inexistente no es un error. */
+  expirePreference(id: string, at: Date): Promise<void>;
+  /** `PUT /preapproval/{id}` con el monto nuevo de cada cobro (unidad minima de ARS, D43.5). Idempotente. */
+  updateSubscriptionAmount(id: string, amount: number, currency: "ARS"): Promise<void>;
   getPayment(id: string, kind: ProviderPaymentKind): Promise<ProviderPayment | null>;
   getSubscription(id: string): Promise<ProviderSubscription | null>;
   cancelSubscription(id: string): Promise<void>;

@@ -11,6 +11,7 @@ export {
 export {
   MercadoPagoRejectedError,
   MercadoPagoUnavailableError,
+  type CreateProviderPreferenceInput,
   type CreateProviderSubscriptionInput,
   type CreatedProviderSubscription,
   type MercadoPagoClient,

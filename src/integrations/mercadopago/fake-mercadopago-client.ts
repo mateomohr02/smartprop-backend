@@ -1,6 +1,13 @@
-import type { ProviderPayment, ProviderSubscription } from "@smartprop/shared";
+import type {
+  PaymentStatus,
+  ProviderPayment,
+  ProviderPreference,
+  ProviderSubscription,
+} from "@smartprop/shared";
 import {
+  MercadoPagoRejectedError,
   MercadoPagoUnavailableError,
+  type CreateProviderPreferenceInput,
   type CreateProviderSubscriptionInput,
   type CreatedProviderSubscription,
   type MercadoPagoClient,
@@ -10,6 +17,9 @@ import {
 
 export type FakeMercadoPagoCall =
   | { method: "createSubscription"; input: CreateProviderSubscriptionInput }
+  | { method: "createPreference"; input: CreateProviderPreferenceInput }
+  | { method: "expirePreference"; id: string; at: Date }
+  | { method: "updateSubscriptionAmount"; id: string; amount: number }
   | { method: "getPayment"; id: string; kind: ProviderPaymentKind }
   | { method: "getSubscription"; id: string }
   | { method: "cancelSubscription"; id: string }
@@ -29,6 +39,21 @@ export class FakeMercadoPagoClient implements MercadoPagoClient {
   unavailable = false;
   /** Si es `true`, `cancelSubscription` falla (el resto sigue funcionando). */
   cancelFails = false;
+  /** Si es `true`, `expirePreference` falla (el resto sigue funcionando). */
+  expireFails = false;
+  /** Si es `true`, `updateSubscriptionAmount` falla de forma transitoria (el resto sigue funcionando). */
+  updateAmountFails = false;
+  /** Si es un numero, `createPreference` rechaza el pedido si el monto es MENOR (el minimo de Mercado Pago). */
+  preferenceMinimumAmount: number | null = null;
+  /** Preferencias creadas, por id (`expired` = ya vencidas con `expirePreference`). */
+  readonly preferences = new Map<
+    string,
+    { input: CreateProviderPreferenceInput; expired: boolean }
+  >();
+  /** Montos enviados a `updateSubscriptionAmount`, en orden. */
+  readonly amountUpdates: Array<{ id: string; amount: number }> = [];
+  private paymentCounter = 0;
+  private preferenceCounter = 0;
   /** Pago devuelto por `getPayment`, por tipo e id. */
   private readonly payments = new Map<string, ProviderPayment>();
   private readonly subscriptions = new Map<string, ProviderSubscription>();
@@ -48,6 +73,64 @@ export class FakeMercadoPagoClient implements MercadoPagoClient {
     this.payments.set(this.key(kind, dataId), payment);
   }
 
+  /**
+   * Simula que alguien paga una preferencia (por su `external_reference`, `chg:<id>`): crea el pago en el proveedor con el estado
+   * dado (por defecto `pending`: un ticket de Rapipago o un pago en proceso) y lo deja listo para que `getPayment` y
+   * `searchPayments` lo devuelvan. `amount` por defecto es el de la preferencia. Devuelve el pago.
+   */
+  payPreference(
+    externalReference: string,
+    options: {
+      status?: PaymentStatus;
+      amount?: number;
+      currency?: "ARS";
+      providerPaymentId?: string;
+      createdAt?: Date;
+    } = {},
+  ): ProviderPayment {
+    const preference = [...this.preferences.values()].find(
+      (p) => p.input.externalReference === externalReference,
+    );
+    this.paymentCounter += 1;
+    const status = options.status ?? "pending";
+    const createdAt = (options.createdAt ?? new Date()).toISOString();
+    const payment: ProviderPayment = {
+      providerPaymentId: options.providerPaymentId ?? `fake-payment-${String(this.paymentCounter)}`,
+      status,
+      amount: options.amount ?? preference?.input.amount ?? 0,
+      currency: options.currency ?? "ARS",
+      externalReference,
+      providerSubscriptionId: null,
+      createdAt,
+      approvedAt: status === "approved" ? createdAt : null,
+    };
+    this.setPayment(payment);
+    return payment;
+  }
+
+  /**
+   * Cambia el estado de un pago del proveedor (aprobacion demorada: un pago `pending` que se aprueba despues). `approvedAt`
+   * al aprobar; lo ve la siguiente consulta, no una anterior. Lanza si el pago no existe (error de la prueba).
+   */
+  setPaymentStatus(providerPaymentId: string, status: PaymentStatus, at: Date = new Date()): void {
+    let found = false;
+    for (const [key, payment] of this.payments) {
+      if (payment.providerPaymentId !== providerPaymentId) continue;
+      found = true;
+      this.payments.set(key, {
+        ...payment,
+        status,
+        approvedAt: status === "approved" ? at.toISOString() : payment.approvedAt,
+      });
+    }
+    if (!found) throw new Error("Pago desconocido en el proveedor falso");
+  }
+
+  /** Atajo: aprueba un pago pendiente (`setPaymentStatus(..., "approved")`). */
+  approveLater(providerPaymentId: string, at: Date = new Date()): void {
+    this.setPaymentStatus(providerPaymentId, "approved", at);
+  }
+
   setSubscription(subscription: ProviderSubscription): void {
     this.subscriptions.set(subscription.providerSubscriptionId, subscription);
   }
@@ -63,6 +146,13 @@ export class FakeMercadoPagoClient implements MercadoPagoClient {
   reset(): void {
     this.calls.length = 0;
     this.created.length = 0;
+    this.preferences.clear();
+    this.amountUpdates.length = 0;
+    this.expireFails = false;
+    this.updateAmountFails = false;
+    this.preferenceMinimumAmount = null;
+    this.paymentCounter = 0;
+    this.preferenceCounter = 0;
     this.payments.clear();
     this.subscriptions.clear();
     this.unavailable = false;
@@ -94,8 +184,63 @@ export class FakeMercadoPagoClient implements MercadoPagoClient {
     });
     return Promise.resolve({
       providerSubscriptionId,
-      checkoutUrl: `https://www.mercadopago.test/subscriptions/checkout?preapproval_id=${providerSubscriptionId}`,
+      checkoutUrl: `https://www.mercadopago.com.ar/subscriptions/checkout?preapproval_id=${providerSubscriptionId}`,
     });
+  }
+
+  createPreference(input: CreateProviderPreferenceInput): Promise<ProviderPreference> {
+    this.calls.push({ method: "createPreference", input });
+    try {
+      this.guard();
+      if (this.preferenceMinimumAmount !== null && input.amount < this.preferenceMinimumAmount) {
+        throw new MercadoPagoRejectedError(400);
+      }
+    } catch (error) {
+      return Promise.reject(error as Error);
+    }
+    // La misma clave de idempotencia devuelve la misma preferencia (como el proveedor real).
+    for (const [id, existing] of this.preferences) {
+      if (existing.input.idempotencyKey === input.idempotencyKey) {
+        return Promise.resolve({
+          providerPreferenceId: id,
+          checkoutUrl: `https://www.mercadopago.com.ar/checkout/v1/redirect?pref_id=${id}`,
+        });
+      }
+    }
+    this.preferenceCounter += 1;
+    const providerPreferenceId = `fake-pref-${String(this.preferenceCounter)}`;
+    this.preferences.set(providerPreferenceId, { input, expired: false });
+    return Promise.resolve({
+      providerPreferenceId,
+      checkoutUrl: `https://www.mercadopago.com.ar/checkout/v1/redirect?pref_id=${providerPreferenceId}`,
+    });
+  }
+
+  expirePreference(id: string, at: Date): Promise<void> {
+    this.calls.push({ method: "expirePreference", id, at });
+    try {
+      this.guard();
+      if (this.expireFails) throw new MercadoPagoUnavailableError();
+    } catch (error) {
+      return Promise.reject(error as Error);
+    }
+    const current = this.preferences.get(id);
+    if (current) this.preferences.set(id, { ...current, expired: true });
+    return Promise.resolve();
+  }
+
+  updateSubscriptionAmount(id: string, amount: number): Promise<void> {
+    this.calls.push({ method: "updateSubscriptionAmount", id, amount });
+    try {
+      this.guard();
+      if (this.updateAmountFails) throw new MercadoPagoUnavailableError();
+    } catch (error) {
+      return Promise.reject(error as Error);
+    }
+    this.amountUpdates.push({ id, amount });
+    const current = this.subscriptions.get(id);
+    if (current) this.subscriptions.set(id, { ...current, amount });
+    return Promise.resolve();
   }
 
   getPayment(id: string, kind: ProviderPaymentKind): Promise<ProviderPayment | null> {
