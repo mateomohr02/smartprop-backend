@@ -9,7 +9,6 @@ import {
   checkoutBillingCycle,
   classifyPlanChange,
   computeProration,
-  featuresFromSnapshot,
   isChargeableAmount,
   PRORATION_LINK_TTL_HOURS,
   toDayKey,
@@ -41,7 +40,11 @@ import {
   providerUnavailable,
 } from "./billing.charges.js";
 import type { BillingConfig } from "./billing.config.js";
-import { markProviderAmountSync, subscriptionFieldsFor } from "./billing.plans.js";
+import {
+  isUnpaidAltaSnapshot,
+  markProviderAmountSync,
+  subscriptionFieldsFor,
+} from "./billing.plans.js";
 
 export interface CheckoutServiceDeps {
   provider: MercadoPagoClient;
@@ -399,9 +402,9 @@ export function createCheckoutService(deps: CheckoutServiceDeps) {
         }
       } else {
         replacedPending = sub.pendingProviderSubscriptionId;
-        if (!activated && featuresFromSnapshot(sub.featuresSnapshot).length === 0) {
-          // Un alta que nunca se cobro y todavia no habilita nada: la fila se apunta al plan elegido ahora (sin features hasta
-          // pagar). No hay nada que perder.
+        if (!activated && isUnpaidAltaSnapshot(sub.featuresSnapshot)) {
+          // «Fila sin features» = «alta sin pagar» (D24; `isUnpaidAltaSnapshot`): la fila se apunta al plan elegido ahora (sin
+          // features hasta pagar). No hay nada que perder; un plan sin features cae aca tambien, y es inocuo.
           Object.assign(sub, subscriptionFieldsFor(plan, { billingCycle: cycle, amount }), {
             featuresSnapshot: buildFeaturesSnapshot(plan.slug, []),
           });

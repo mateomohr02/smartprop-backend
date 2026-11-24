@@ -27,6 +27,17 @@ export function snapshotFor(plan: Pick<PlanRow, "slug" | "features">): FeaturesS
 }
 
 /**
+ * ¿La fila es un alta que nunca se pago? Convencion de D24: el alta se crea SIN features hasta el primer pago aprobado
+ * (`featuresSnapshot.features` vacio) y el webhook regraba el snapshot del plan pagado. Una fila que habilita features
+ * (por ejemplo una inmobiliaria bonificada, D45) NO es un alta sin pagar: el checkout no la reapunta ni le quita nada.
+ * Un plan que no tuviera features cae del lado de «alta sin pagar»: es inocuo (reapuntar una fila que no habilita nada no
+ * quita nada a nadie).
+ */
+export function isUnpaidAltaSnapshot(featuresSnapshot: unknown): boolean {
+  return featuresFromSnapshot(featuresSnapshot).length === 0;
+}
+
+/**
  * Campos de `Subscription` que dependen del plan: se (re)graban al contratar y al cambiar de plan. Con `price` (D43.4) el
  * precio y el ciclo son los del `PlanPrice` elegido; sin el, los de `Plan` (mensual, como antes).
  */

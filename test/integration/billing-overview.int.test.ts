@@ -221,6 +221,59 @@ describe("GET /billing/overview (D45)", () => {
       expect((await overview("ownerA")).complimentary).toBe(false);
     });
 
+    /** Bonificada Premium que inicia un checkout de Base: devuelve la preaprobacion pendiente lista para cobrar. */
+    const startBaseCheckout = async () => {
+      await unconfirmedSubscription("a");
+      await w.post("ownerA", "/api/v1/billing/checkout", { planSlug: "base" }).expect(201);
+      const sub = await w.subscription("a");
+      const pendingId = String(sub.pendingProviderSubscriptionId);
+      w.provider.setSubscription({
+        ...w.provider.subscription(pendingId)!,
+        status: "authorized",
+        nextPaymentDay: "2026-12-11",
+      });
+      return { sub, pendingId };
+    };
+
+    it("un pago con el monto de la fila (Premium) en vez del pendiente (Base): amount_mismatch, sin efectos", async () => {
+      const { sub: before, pendingId } = await startBaseCheckout();
+      expect(Number(before.pendingPriceSnapshot)).not.toBe(Number(before.priceSnapshot));
+      const res = await w.deliver(
+        await w.paymentFor("a", {
+          providerSubscriptionId: pendingId,
+          amount: Number(before.priceSnapshot),
+        }),
+      );
+      expect(res.body.data.outcome).toBe("anomaly");
+      expect(await w.subscription("a")).toEqual(before);
+      expect((await w.subscription("a")).providerSubscriptionId).toBeNull();
+      expect((await w.billingAlerts()).map((alert) => alert.errorType)).toEqual([
+        "BillingAmountMismatch",
+      ]);
+    });
+
+    it("la lista de precios cambia entre el checkout y el pago: vale el precio fijado en el checkout (pendingPriceSnapshot)", async () => {
+      const { sub: before, pendingId } = await startBaseCheckout();
+      const fixed = Number(before.pendingPriceSnapshot);
+      await w.setMonthlyPrice("base", fixed + 5_000);
+      // Con el precio NUEVO de la lista, el pago se retiene: el que rige es el que se fijo al iniciar el checkout.
+      const wrong = await w.deliver(
+        await w.paymentFor("a", { providerSubscriptionId: pendingId, amount: fixed + 5_000 }),
+      );
+      expect(wrong.body.data.outcome).toBe("anomaly");
+      expect((await w.subscription("a")).providerSubscriptionId).toBeNull();
+      // Con el fijado, se aplica y la fila queda con ese precio.
+      const ok = await w.deliver(
+        await w.paymentFor("a", { providerSubscriptionId: pendingId, amount: fixed }),
+      );
+      expect(ok.body.data.outcome).toBe("applied");
+      expect(await w.subscription("a")).toMatchObject({
+        providerSubscriptionId: pendingId,
+        priceSnapshot: fixed,
+        planId: w.h.seed.plans.base,
+      });
+    });
+
     it("el alta normal (sin fila previa) sigue igual: fila sin features hasta el primer pago, y un segundo intento la apunta al plan nuevo", async () => {
       await withoutSubscription("b");
       await w.post("ownerB", "/api/v1/billing/checkout", { planSlug: "base" }).expect(201);

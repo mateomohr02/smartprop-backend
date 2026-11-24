@@ -2,8 +2,11 @@ import { describe, expect, it } from "vitest";
 import {
   acceptablePreviousAmounts,
   clearProviderAmountSync,
+  isUnpaidAltaSnapshot,
   markProviderAmountSync,
+  snapshotFor,
 } from "./billing.plans.js";
+import { buildFeaturesSnapshot } from "@smartprop/shared";
 
 const fresh = () => ({
   providerAmountTarget: null as number | null,
@@ -74,5 +77,25 @@ describe("marca de sincronizacion del monto de la preaprobacion (D43.5)", () => 
     expect(acceptablePreviousAmounts({ ...sub, providerAmountPushed: null }, at(1), 14)).toEqual([
       111_100,
     ]);
+  });
+});
+
+describe("«fila sin features» = «alta sin pagar» (D24, D45)", () => {
+  it("el alta nace con snapshot vacio: es un alta sin pagar y el checkout puede reapuntarla", () => {
+    expect(isUnpaidAltaSnapshot(buildFeaturesSnapshot("premium", []))).toBe(true);
+  });
+
+  it("una fila que habilita features (bonificada o ya pagada) no lo es: el checkout no la toca", () => {
+    expect(isUnpaidAltaSnapshot(snapshotFor({ slug: "base", features: ["blog"] }))).toBe(false);
+    expect(isUnpaidAltaSnapshot(buildFeaturesSnapshot("premium", ["blog", "i18n"]))).toBe(false);
+  });
+
+  it("un plan sin features cae del lado de alta sin pagar (inocuo: no habilita nada que perder)", () => {
+    expect(isUnpaidAltaSnapshot(snapshotFor({ slug: "base", features: [] }))).toBe(true);
+  });
+
+  it("falla cerrado: un snapshot ilegible o con claves desconocidas no habilita nada, asi que cuenta como sin features", () => {
+    expect(isUnpaidAltaSnapshot(null)).toBe(true);
+    expect(isUnpaidAltaSnapshot({ features: ["no-existe"] })).toBe(true);
   });
 });
