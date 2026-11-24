@@ -832,6 +832,30 @@ const WorkerEnvSchema = z
       )
       .pipe(z.array(z.email()).max(50).optional()),
     /**
+     * Modo de entrega de emails. `live` (por defecto, tambien en produccion): se envia a quien corresponda por el
+     * proveedor real. `allowlist` (staging): proveedor REAL pero solo a las direcciones de `EMAIL_ALLOWLIST`; cualquier
+     * otro destinatario se DESCARTA (no se envia a ningun lado) y se registra sin la direccion. A diferencia de D30
+     * (`EMAIL_ALLOWED_RECIPIENTS`, solo base local, desvia a un envio local), funciona con NODE_ENV=production y base remota.
+     */
+    EMAIL_DELIVERY_MODE: z.enum(["live", "allowlist"]).optional(),
+    /** Direcciones permitidas del modo `allowlist` (coma, minusculas, sin repetidas, max. 50). Obligatoria y no vacia en ese modo. */
+    EMAIL_ALLOWLIST: z
+      .string()
+      .optional()
+      .transform((value) =>
+        value === undefined
+          ? undefined
+          : [
+              ...new Set(
+                value
+                  .split(",")
+                  .map((address) => address.trim().toLowerCase())
+                  .filter((address) => address.length > 0),
+              ),
+            ],
+      )
+      .pipe(z.array(z.email()).max(50).optional()),
+    /**
      * D30 · SOLO fuera de produccion: raiz de un endpoint compatible con Resend que recibe lo desviado por
      * `EMAIL_ALLOWED_RECIPIENTS` (el fake de Resend del servidor de fakes, que lo reenvia a Mailpit). Sin ella se usa el
      * envio falso en memoria.
@@ -889,6 +913,42 @@ const WorkerEnvSchema = z
   .refine((env) => env.REVALIDATE_TIMEOUT_MS < env.WORKER_LEASE_MS, {
     message: "REVALIDATE_TIMEOUT_MS debe ser menor que WORKER_LEASE_MS",
     path: ["REVALIDATE_TIMEOUT_MS"],
+  })
+  .superRefine((env, ctx) => {
+    // Modo de entrega de emails (staging). La lista y el modo se declaran juntos: una lista suelta no se ignora en silencio.
+    const allowlist = env.EMAIL_ALLOWLIST ?? [];
+    if (env.EMAIL_DELIVERY_MODE === "allowlist") {
+      if (allowlist.length === 0) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["EMAIL_ALLOWLIST"],
+          message:
+            "EMAIL_DELIVERY_MODE=allowlist requiere EMAIL_ALLOWLIST con al menos una direccion",
+        });
+      }
+      if (!env.RESEND_API_KEY || env.EMAIL_SENDER === "fake") {
+        ctx.addIssue({
+          code: "custom",
+          path: ["EMAIL_DELIVERY_MODE"],
+          message:
+            "allowlist usa el proveedor real: requiere RESEND_API_KEY y no admite EMAIL_SENDER=fake",
+        });
+      }
+      if (env.EMAIL_ALLOWED_RECIPIENTS !== undefined || env.EMAIL_LOCAL_BASE_URL) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["EMAIL_DELIVERY_MODE"],
+          message:
+            "allowlist no se combina con EMAIL_ALLOWED_RECIPIENTS ni EMAIL_LOCAL_BASE_URL (D30)",
+        });
+      }
+    } else if (allowlist.length > 0) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["EMAIL_ALLOWLIST"],
+        message: "solo se admite con EMAIL_DELIVERY_MODE=allowlist",
+      });
+    }
   })
   .superRefine((env, ctx) => {
     // D30: el desvio de emails es solo de pruebas locales. Como los demas fakes, exige una base de datos local: un

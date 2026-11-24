@@ -8,6 +8,8 @@ export {
   type EmailSendErrorCode,
 } from "./email-sender.js";
 export { FakeEmailSender, type SentEmail } from "./fake-email-sender.js";
+export { AllowlistEmailSender, type AllowlistEmailSenderOptions } from "./allowlist-sender.js";
+export { currentEmailJob, runWithEmailJob, type EmailJobContext } from "./job-context.js";
 export {
   RecipientRoutingEmailSender,
   type RecipientRoutingOptions,

@@ -243,6 +243,80 @@ describe("loadWorkerEnv · emails (M5-03)", () => {
     });
   });
 
+  describe("EMAIL_DELIVERY_MODE (staging)", () => {
+    const staging = {
+      ...prod,
+      DATABASE_URL: "postgresql://u:p@db.ejemplo.com:5432/db",
+      EMAIL_DELIVERY_MODE: "allowlist",
+      EMAIL_ALLOWLIST: " Uno@Example.com, dos@example.com ,,uno@example.com",
+    };
+
+    it("sin modo no cambia nada: produccion y desarrollo siguen como antes", () => {
+      expect(loadWorkerEnv(prod).EMAIL_DELIVERY_MODE).toBeUndefined();
+      expect(
+        loadWorkerEnv({ ...prod, EMAIL_DELIVERY_MODE: "live" }).EMAIL_ALLOWLIST,
+      ).toBeUndefined();
+      expect(loadWorkerEnv(base).EMAIL_DELIVERY_MODE).toBeUndefined();
+    });
+
+    it("allowlist funciona con NODE_ENV=production y base no local; la lista queda en minusculas y sin repetidas", () => {
+      const env = loadWorkerEnv(staging);
+      expect(env.EMAIL_DELIVERY_MODE).toBe("allowlist");
+      expect(env.EMAIL_ALLOWLIST).toEqual(["uno@example.com", "dos@example.com"]);
+    });
+
+    it("allowlist con la lista vacia o ausente falla al arrancar", () => {
+      expect(() => loadWorkerEnv({ ...staging, EMAIL_ALLOWLIST: "" })).toThrow(/EMAIL_ALLOWLIST/);
+      expect(() => loadWorkerEnv({ ...staging, EMAIL_ALLOWLIST: " , " })).toThrow(
+        /EMAIL_ALLOWLIST/,
+      );
+      const { EMAIL_ALLOWLIST: _omit, ...withoutList } = staging;
+      expect(() => loadWorkerEnv(withoutList)).toThrow(/EMAIL_ALLOWLIST/);
+    });
+
+    it("rechaza una direccion invalida sin repetirla en el mensaje", () => {
+      const bad = "no-es-un-email";
+      let message = "";
+      try {
+        loadWorkerEnv({ ...staging, EMAIL_ALLOWLIST: `ok@example.com,${bad}` });
+      } catch (error) {
+        message = (error as Error).message;
+      }
+      expect(message).toMatch(/EMAIL_ALLOWLIST/);
+      expect(message).not.toContain(bad);
+    });
+
+    it("la lista sin el modo allowlist falla (no se ignora en silencio)", () => {
+      expect(() => loadWorkerEnv({ ...prod, EMAIL_ALLOWLIST: "uno@example.com" })).toThrow(
+        /EMAIL_ALLOWLIST.*allowlist/,
+      );
+      expect(() =>
+        loadWorkerEnv({ ...prod, EMAIL_DELIVERY_MODE: "live", EMAIL_ALLOWLIST: "uno@example.com" }),
+      ).toThrow(/EMAIL_ALLOWLIST/);
+    });
+
+    it("allowlist exige el proveedor real y no se mezcla con D30", () => {
+      const { RESEND_API_KEY: _key, ...withoutKey } = staging;
+      expect(() => loadWorkerEnv({ ...withoutKey, NODE_ENV: "test" })).toThrow(/RESEND_API_KEY/);
+      expect(() => loadWorkerEnv({ ...staging, NODE_ENV: "test", EMAIL_SENDER: "fake" })).toThrow(
+        /EMAIL_DELIVERY_MODE/,
+      );
+      expect(() =>
+        loadWorkerEnv({
+          ...staging,
+          NODE_ENV: "test",
+          EMAIL_ALLOWED_RECIPIENTS: "uno@example.com",
+        }),
+      ).toThrow(/EMAIL_DELIVERY_MODE/);
+    });
+
+    it("un modo desconocido falla", () => {
+      expect(() => loadWorkerEnv({ ...staging, EMAIL_DELIVERY_MODE: "todo" })).toThrow(
+        /EMAIL_DELIVERY_MODE/,
+      );
+    });
+  });
+
   it("el tope de confirmaciones y el timeout se configuran y deben ser validos", () => {
     expect(
       loadWorkerEnv({ ...base, LEAD_CONFIRMATION_PER_TENANT_PER_HOUR: "5" })

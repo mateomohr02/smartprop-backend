@@ -2,6 +2,8 @@ import { pino } from "pino";
 import { EnvError, loadWorkerEnv, type WorkerEnv } from "../config/env.js";
 import { CloudinaryStorage } from "../integrations/cloudinary/index.js";
 import {
+  AllowlistEmailSender,
+  currentEmailJob,
   FakeEmailSender,
   RecipientRoutingEmailSender,
   ResendEmailSender,
@@ -93,7 +95,24 @@ async function main(): Promise<void> {
       ...(env.RESEND_API_BASE_URL ? { baseUrl: env.RESEND_API_BASE_URL } : {}),
       timeoutMs: env.EMAIL_TIMEOUT_MS,
     });
-    if (env.EMAIL_ALLOWED_RECIPIENTS === undefined) {
+    if (env.EMAIL_DELIVERY_MODE === "allowlist") {
+      // Staging: Resend real pero solo a la lista; el resto se descarta. El log lleva id y tipo del job, nunca direcciones.
+      const allowed = env.EMAIL_ALLOWLIST ?? [];
+      sender = new AllowlistEmailSender({
+        real,
+        allowed,
+        onDropped: (count) => {
+          logger.info(
+            { ...currentEmailJob(), dropped: count },
+            "email descartado: destinatario fuera de la lista",
+          );
+        },
+      });
+      logger.warn(
+        { allowlisted: allowed.length },
+        "EMAIL_DELIVERY_MODE=allowlist: solo esas direcciones reciben emails; el resto se descarta",
+      );
+    } else if (env.EMAIL_ALLOWED_RECIPIENTS === undefined) {
       sender = real;
     } else {
       // D30 (solo fuera de produccion: `loadWorkerEnv` rechaza la lista en produccion). Lo que no esta en la lista va al

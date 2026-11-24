@@ -1,6 +1,6 @@
 import type { Sequelize } from "sequelize";
 import type { HandlerRegistry } from "../../shared/outbox/index.js";
-import type { EmailSender } from "../../integrations/email/index.js";
+import { runWithEmailJob, type EmailSender } from "../../integrations/email/index.js";
 import { createAdminAlertHandler, type AdminAlertLogger } from "./admin-alert.handler.js";
 import { BillingEmailPayloadSchema } from "@smartprop/shared";
 import { createBillingEmailHandler } from "./billing-email.handler.js";
@@ -67,12 +67,21 @@ export function registerEmailHandlers(registry: HandlerRegistry, deps: EmailHand
     ...(deps.authTokenTtlMs !== undefined ? { tokenTtlMs: deps.authTokenTtlMs } : {}),
     ...(deps.logoCloudName ? { logoCloudName: deps.logoCloudName } : {}),
   });
-  registry.register("email", (job) => {
-    if (AuthEmailPayloadSchema.safeParse(job.payload).success) return authEmail(job);
-    return BillingEmailPayloadSchema.safeParse(job.payload).success
-      ? billingEmail(job)
-      : leadEmail(job);
+  const adminAlert = createAdminAlertHandler({
+    sequelize: deps.sequelize,
+    sender: deps.sender,
+    logger: deps.logger,
+    fromAddress: deps.fallbackFromAddress,
+    recipients: deps.adminAlertRecipients,
   });
+  registry.register("email", (job) =>
+    runWithEmailJob({ jobId: job.id, type: job.type }, () => {
+      if (AuthEmailPayloadSchema.safeParse(job.payload).success) return authEmail(job);
+      return BillingEmailPayloadSchema.safeParse(job.payload).success
+        ? billingEmail(job)
+        : leadEmail(job);
+    }),
+  );
   if (deps.exportStorage) {
     registry.register(
       "export",
@@ -84,14 +93,7 @@ export function registerEmailHandlers(registry: HandlerRegistry, deps: EmailHand
       }),
     );
   }
-  registry.register(
-    "admin_alert",
-    createAdminAlertHandler({
-      sequelize: deps.sequelize,
-      sender: deps.sender,
-      logger: deps.logger,
-      fromAddress: deps.fallbackFromAddress,
-      recipients: deps.adminAlertRecipients,
-    }),
+  registry.register("admin_alert", (job) =>
+    runWithEmailJob({ jobId: job.id, type: job.type }, () => adminAlert(job)),
   );
 }
