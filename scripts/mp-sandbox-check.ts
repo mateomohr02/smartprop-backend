@@ -78,6 +78,71 @@ async function step<T>(name: string, run: () => Promise<T>): Promise<T | null> {
   }
 }
 
+/** Enmascara emails, tokens e ids largos de un texto de error de Mercado Pago antes de imprimirlo. */
+function maskProviderText(value: unknown): string {
+  return (typeof value === "string" ? value : "")
+    .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+/g, "<email>")
+    .replace(/\b(?:APP_USR|TEST)-[\w-]+/g, "<token>")
+    .replace(/\b\d{6,}\b/g, "<id>")
+    .slice(0, 300);
+}
+
+/**
+ * Diagnostico de un rechazo: repite el POST crudo e imprime solo `message`, `error` y los `cause` (codigo y
+ * descripcion) de Mercado Pago, enmascarados. Nunca el token, el cuerpo completo ni la URL. Si el reintento crea
+ * el recurso, lo cancela.
+ */
+async function explainRejection(
+  baseUrl: string,
+  token: string,
+  path: string,
+  body: Record<string, unknown>,
+): Promise<void> {
+  try {
+    const response = await fetch(`${baseUrl}${path}`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+        "X-Idempotency-Key": randomUUID(),
+      },
+      body: JSON.stringify(body),
+      redirect: "error",
+      signal: AbortSignal.timeout(10_000),
+    });
+    const parsed = (await response.json().catch(() => ({}))) as {
+      id?: unknown;
+      message?: unknown;
+      error?: unknown;
+      cause?: unknown;
+    };
+    if (response.ok) {
+      console.warn(`  diagnostico: el reintento fue aceptado (HTTP ${String(response.status)})`);
+      if (typeof parsed.id === "string") {
+        await fetch(`${baseUrl}${path}/${encodeURIComponent(parsed.id)}`, {
+          method: "PUT",
+          headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+          body: JSON.stringify({ status: "cancelled" }),
+          signal: AbortSignal.timeout(10_000),
+        }).catch(() => undefined);
+      }
+      return;
+    }
+    console.warn(`  diagnostico: HTTP ${String(response.status)}`);
+    console.warn(`  message: ${maskProviderText(parsed.message)}`);
+    console.warn(`  error: ${maskProviderText(parsed.error)}`);
+    const causes = Array.isArray(parsed.cause) ? (parsed.cause as unknown[]) : [];
+    for (const cause of causes.slice(0, 5)) {
+      const c = (cause ?? {}) as { code?: unknown; description?: unknown };
+      console.warn(
+        `  cause: ${maskProviderText(String(c.code ?? ""))} ${maskProviderText(c.description)}`,
+      );
+    }
+  } catch {
+    console.warn("  diagnostico: no se pudo repetir el pedido");
+  }
+}
+
 /** Nombres de los campos que faltan en un GET crudo (solo claves, nunca valores). */
 async function missingFields(
   baseUrl: string,
@@ -247,6 +312,35 @@ async function main(): Promise<void> {
         idempotencyKey: subscriptionReference,
       }),
     );
+    if (!created) {
+      // Formas posibles del email de la cuenta compradora de prueba: la configurada y la que Mercado Pago asigna
+      // a los usuarios de prueba (`test_user_<id>@testuser.com`). Se informa cual acepta, sin mostrar la direccion.
+      const buyerId = env.MP_TEST_BUYER_USER_ID?.trim();
+      const candidates: [string, string][] = [["email configurado", buyerEmail]];
+      if (buyerId)
+        candidates.push(["test_user_<id>@testuser.com", `test_user_${buyerId}@testuser.com`]);
+      const backs: [string, string][] = [
+        ["back_url de ejemplo", BACK],
+        ["back_url de staging", "https://staging.smartbusiness.ar/smartprop/panel/billing"],
+      ];
+      for (const [label, email] of candidates)
+        for (const [backLabel, back] of backs) {
+          console.warn(`  probando payer_email: ${label}, ${backLabel}`);
+          await explainRejection(baseUrl, token, "/preapproval", {
+            reason: "SmartProp - verificacion del sandbox",
+            external_reference: buildMercadoPagoExternalReference(randomUUID()),
+            payer_email: email,
+            back_url: back,
+            status: "pending",
+            auto_recurring: {
+              frequency: 1,
+              frequency_type: "months",
+              transaction_amount: AMOUNT / 100,
+              currency_id: "ARS",
+            },
+          });
+        }
+    }
     if (created) {
       const id = created.providerSubscriptionId;
       await step(
