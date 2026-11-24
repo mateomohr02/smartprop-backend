@@ -178,6 +178,72 @@ describe("HttpMercadoPagoClient (fetch inyectado: nunca llama a Mercado Pago)", 
     expect(await statusOf({ status: "pending", transaction_amount_refunded: 5 })).toBe("pending");
   });
 
+  describe("MP_COLLECTOR_ID: cuenta vendedora y tipo de operacion (M7)", () => {
+    const withPolicy = (fetchImpl: typeof fetch, onPolicyReject = vi.fn()) => ({
+      onPolicyReject,
+      http: new HttpMercadoPagoClient({
+        accessToken: "TEST-token-falso",
+        fetchImpl,
+        collectorId: "5550001",
+        onPolicyReject,
+      }),
+    });
+    const owned = { ...rawPayment, collector_id: 5550001, operation_type: "regular_payment" };
+
+    it("un pago de la cuenta vendedora y de un tipo valido se acepta (regular_payment y recurring_payment)", async () => {
+      for (const operation_type of ["regular_payment", "recurring_payment"]) {
+        const { http, onPolicyReject } = withPolicy(
+          vi.fn().mockResolvedValue(json({ ...owned, operation_type })),
+        );
+        expect((await http.getPayment("1", "payment"))?.status).toBe("approved");
+        expect(onPolicyReject).not.toHaveBeenCalled();
+      }
+    });
+
+    it("de otra cuenta, sin collector_id, o de otro tipo de operacion: no se aplica (null) y avisa con el motivo", async () => {
+      const cases: Array<[Record<string, unknown>, string]> = [
+        [{ collector_id: 999 }, "collector"],
+        [{ collector_id: null }, "collector"],
+        [{ operation_type: "money_transfer" }, "operation_type"],
+        [{ operation_type: null }, "operation_type"],
+      ];
+      for (const [patch, reason] of cases) {
+        const { http, onPolicyReject } = withPolicy(
+          vi.fn().mockResolvedValue(json({ ...owned, ...patch })),
+        );
+        expect(await http.getPayment("1", "payment"), JSON.stringify(patch)).toBeNull();
+        expect(onPolicyReject).toHaveBeenCalledExactlyOnceWith(reason);
+      }
+    });
+
+    it("la busqueda descarta los pagos ajenos y conserva los propios", async () => {
+      const search = vi.fn().mockResolvedValue(
+        json({
+          results: [
+            { ...owned, id: 1 },
+            { ...owned, id: 2, collector_id: 777 },
+            { ...owned, id: 3, operation_type: "payout" },
+          ],
+        }),
+      );
+      const { http, onPolicyReject } = withPolicy(search);
+      const found = await http.searchPayments({
+        externalReference: "sub:11111111-1111-4111-8111-111111111111",
+        since: new Date("2026-11-01T00:00:00.000Z"),
+      });
+      expect(found.map((p) => p.providerPaymentId)).toEqual(["1"]);
+      expect(onPolicyReject).toHaveBeenCalledTimes(2);
+    });
+
+    it("sin MP_COLLECTOR_ID no se exige nada (como antes)", async () => {
+      const found = await client(vi.fn().mockResolvedValue(json(rawPayment))).getPayment(
+        "1",
+        "payment",
+      );
+      expect(found?.status).toBe("approved");
+    });
+  });
+
   it("un pago en otra moneda, con monto con mas de 2 decimales o ilegible es null (no se aplica nada)", async () => {
     const get = async (patch: Record<string, unknown>) =>
       client(vi.fn().mockResolvedValue(json({ ...rawPayment, ...patch }))).getPayment(

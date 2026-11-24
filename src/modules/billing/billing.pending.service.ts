@@ -55,6 +55,34 @@ export function createPendingService(deps: PendingServiceDeps) {
   const { sequelize, clock, provider, payments, config, errorLog, logger } = deps;
   const lookup = createSubscriptionLookupRepository(sequelize);
 
+  /**
+   * D43.5 (H3): un cambio programado (downgrade o cambio de periodo) crea una preaprobacion NUEVA que cobra el dia siguiente al
+   * fin del periodo pagado, y la vigente seguiria viva y podria cobrar ese mismo dia (doble cobro). Cuando la nueva queda
+   * `authorized` se cancela la vigente en Mercado Pago. La vigencia del periodo ya pagado no cambia: es por tiempo (D24.3). Mejor
+   * esfuerzo e idempotente: se consulta antes (una vigente ya cancelada no se vuelve a cancelar) y, si falla, el cron
+   * `billing-pending-poll` lo reintenta en cada pasada mientras el cambio siga pendiente; el fallo avisa al equipo (texto fijo).
+   * NO se fija `end_date` en la vigente al programar el cambio: si el titular nunca autoriza la nueva, la vigente dejaria de cobrar
+   * y la inmobiliaria quedaria sin facturacion; ademas el soporte de `auto_recurring.end_date` en `PUT /preapproval` esta sin
+   * verificar contra el sandbox.
+   */
+  async function cancelSupersededCurrent(tenantId: string, currentProviderId: string) {
+    try {
+      const remote = await provider.getSubscription(currentProviderId);
+      if (remote === null || remote.status === "cancelled") return;
+      await provider.cancelSubscription(currentProviderId);
+    } catch {
+      logger?.warn({}, "billing: no se pudo cancelar la preaprobacion vigente reemplazada");
+      await errorLog?.recordError({
+        source: "api",
+        errorType: "BillingSupersededCancelFailed",
+        message:
+          "No se pudo cancelar en Mercado Pago la preaprobacion vigente tras autorizarse la del cambio programado: se reintenta en cada pasada del cron; si persiste, cancelarla a mano para no cobrar doble",
+        route: "billing:preapproval-webhook",
+        tenantId,
+      });
+    }
+  }
+
   async function clearPending(tenantId: string, subscriptionId: string, providerId: string) {
     return withTenantContext(sequelize, tenantId, async () => {
       const [updated] = await SubscriptionModel.update(
@@ -94,7 +122,7 @@ export function createPendingService(deps: PendingServiceDeps) {
         });
         const sub = await SubscriptionModel.findOne({
           where: { tenantId },
-          attributes: ["id", "tenantId", "pendingProviderSubscriptionId"],
+          attributes: ["id", "tenantId", "providerSubscriptionId", "pendingProviderSubscriptionId"],
           transaction,
         });
         return {
@@ -106,6 +134,7 @@ export function createPendingService(deps: PendingServiceDeps) {
           })),
           subscriptionId: sub?.id ?? null,
           pendingProviderId: sub?.pendingProviderSubscriptionId ?? null,
+          currentProviderId: sub?.providerSubscriptionId ?? null,
         };
       });
 
@@ -150,6 +179,9 @@ export function createPendingService(deps: PendingServiceDeps) {
             summary.preapprovalsCleared += 1;
           }
         } else if (remote.status === "authorized") {
+          if (state.currentProviderId && state.currentProviderId !== state.pendingProviderId) {
+            await cancelSupersededCurrent(tenantId, state.currentProviderId);
+          }
           const since = new Date(now.getTime() - config.reconcileLookbackDays * DAY_MS);
           const found = await provider.searchPayments({
             externalReference: buildMercadoPagoExternalReference(state.subscriptionId),
@@ -177,7 +209,7 @@ export function createPendingService(deps: PendingServiceDeps) {
      */
     async handlePreapproval(
       remote: ProviderSubscription,
-    ): Promise<"ignored" | "cleared" | "marked" | "unmarked"> {
+    ): Promise<"ignored" | "cleared" | "marked" | "unmarked" | "superseded"> {
       const ref = await lookup.findByProviderSubscriptionId(remote.providerSubscriptionId);
       if (ref === null || ref === "ambiguous") return "ignored";
       if (remote.externalReference !== buildMercadoPagoExternalReference(ref.subscriptionId)) {
@@ -188,6 +220,7 @@ export function createPendingService(deps: PendingServiceDeps) {
         return "ignored";
       }
       const providerId = remote.providerSubscriptionId;
+      let supersededId: string | null = null;
       const outcome = await withTenantContext(sequelize, ref.tenantId, async () => {
         const { transaction } = requireContext();
         const sub = await SubscriptionModel.findOne({
@@ -196,6 +229,16 @@ export function createPendingService(deps: PendingServiceDeps) {
           transaction,
         });
         if (!sub) return "ignored" as const;
+        if (
+          remote.status === "authorized" &&
+          sub.pendingProviderSubscriptionId === providerId &&
+          sub.providerSubscriptionId !== null &&
+          sub.providerSubscriptionId !== providerId
+        ) {
+          // La preaprobacion del cambio programado quedo autorizada: la vigente se cancela (fuera de la transaccion).
+          supersededId = sub.providerSubscriptionId;
+          return "superseded" as const;
+        }
         if (remote.status === "cancelled") {
           if (sub.pendingProviderSubscriptionId === providerId) {
             sub.pendingPlanId = null;
@@ -223,6 +266,9 @@ export function createPendingService(deps: PendingServiceDeps) {
         }
         return "ignored" as const;
       });
+      if (outcome === "superseded" && supersededId !== null) {
+        await cancelSupersededCurrent(ref.tenantId, supersededId);
+      }
       if (outcome === "marked") {
         await errorLog?.recordError({
           source: "api",

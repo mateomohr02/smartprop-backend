@@ -89,6 +89,13 @@ function main(): void {
     alertIntervalMs: env.ERROR_ALERT_INTERVAL_MS,
   });
 
+  if (env.NODE_ENV === "production" && secrets.mercadoPago.credentials?.collectorId === undefined) {
+    logger.warn(
+      {},
+      "MP_COLLECTOR_ID sin configurar: no se verifica la cuenta vendedora ni el tipo de operacion de los pagos de Mercado Pago",
+    );
+  }
+
   const googleProvider = createGoogleOAuthProvider(secrets.google, clock);
   if (!googleProvider) logger.info("Inicio de sesion con Google sin configurar: desactivado");
 
@@ -219,7 +226,20 @@ function main(): void {
       exports: { storage: createExportStorage(secrets.cloudinary) },
       billing: {
         // Sin credenciales solo con NODE_ENV=test o MERCADOPAGO=fake y base local (`requireSecurityEnv`): cliente falso.
-        provider: createMercadoPagoClient(secrets.mercadoPago.credentials),
+        provider: createMercadoPagoClient(secrets.mercadoPago.credentials, {
+          // Un pago descartado por `MP_COLLECTOR_ID` avisa al equipo (texto fijo, sin datos del pago).
+          onPolicyReject: () => {
+            void errorLog
+              .recordError({
+                source: "api",
+                errorType: "BillingPaymentForeign",
+                message:
+                  "Mercado Pago informo un pago de otra cuenta vendedora o de un tipo de operacion que no es un cobro: no se aplico; revisar",
+                route: "billing:payment-policy",
+              })
+              .catch(() => undefined);
+          },
+        }),
         webhookSecrets: secrets.mercadoPago.webhookSecrets,
         config: {
           ...(secrets.mercadoPago.backUrl ? { backUrl: secrets.mercadoPago.backUrl } : {}),

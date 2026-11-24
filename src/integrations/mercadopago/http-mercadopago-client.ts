@@ -36,7 +36,22 @@ export interface HttpMercadoPagoOptions {
   timeoutMs?: number;
   /** Solo pruebas: reemplaza `fetch`. */
   fetchImpl?: typeof fetch;
+  /**
+   * `MP_COLLECTOR_ID`: el id de la cuenta vendedora de SmartProp. Si se define, un pago de `/v1/payments` (consulta y busqueda) solo
+   * se acepta si su `collector_id` es ese Y su `operation_type` es `regular_payment` o `recurring_payment`; cualquier otro (la
+   * cuenta de otro vendedor, una transferencia, un retiro) se descarta como si no existiera y se avisa con `onPolicyReject`.
+   * No alcanza a `/authorized_payments`, cuyo cuerpo no trae esos campos.
+   */
+  collectorId?: string;
+  /** Aviso (sin datos del pago) de un pago descartado por `collectorId`; lo usa el cableado para alertar al equipo. */
+  onPolicyReject?: (reason: "collector" | "operation_type") => void;
 }
+
+/** Tipos de operacion de un cobro de SmartProp en `/v1/payments`: un pago comun del checkout y un cobro de la preaprobacion. */
+export const VALID_OPERATION_TYPES: ReadonlySet<string> = new Set([
+  "regular_payment",
+  "recurring_payment",
+]);
 
 /**
  * Monto en la unidad minima (entero de centavos) -> numero decimal de la API de Mercado Pago, SIN aritmetica de punto flotante
@@ -86,6 +101,7 @@ export class HttpMercadoPagoClient implements MercadoPagoClient {
   private readonly baseUrl: string;
   private readonly timeoutMs: number;
   private readonly fetchImpl: typeof fetch;
+  private readonly policy: PaymentPolicy;
 
   constructor(options: HttpMercadoPagoOptions) {
     if (options.accessToken.length === 0) throw new Error("Mercado Pago: falta el access token");
@@ -93,6 +109,10 @@ export class HttpMercadoPagoClient implements MercadoPagoClient {
     this.baseUrl = (options.baseUrl ?? MERCADOPAGO_API_URL).replace(/\/+$/, "");
     this.timeoutMs = options.timeoutMs ?? 8_000;
     this.fetchImpl = options.fetchImpl ?? fetch;
+    this.policy = {
+      ...(options.collectorId ? { collectorId: options.collectorId } : {}),
+      ...(options.onPolicyReject ? { onReject: options.onPolicyReject } : {}),
+    };
   }
 
   private async request(
@@ -238,7 +258,7 @@ export class HttpMercadoPagoClient implements MercadoPagoClient {
         : `/authorized_payments/${encodeURIComponent(id)}`;
     const body = await this.request("GET", path);
     if (body === null) return null;
-    return kind === "payment" ? toProviderPayment(body) : toAuthorizedPayment(body);
+    return kind === "payment" ? toProviderPayment(body, this.policy) : toAuthorizedPayment(body);
   }
 
   async getSubscription(id: string): Promise<ProviderSubscription | null> {
@@ -268,7 +288,7 @@ export class HttpMercadoPagoClient implements MercadoPagoClient {
     if (!parsed.success) throw new MercadoPagoUnavailableError();
     const out: ProviderPayment[] = [];
     for (const item of parsed.data.results) {
-      const payment = toProviderPayment(item);
+      const payment = toProviderPayment(item, this.policy);
       if (payment) out.push(payment);
     }
     return out;
@@ -290,8 +310,15 @@ const SearchSchema = z.object({ results: z.array(z.unknown()).max(500) });
 
 const optionalId = z.union([z.string(), z.number()]).nullish();
 
+interface PaymentPolicy {
+  collectorId?: string;
+  onReject?: (reason: "collector" | "operation_type") => void;
+}
+
 const RawPaymentSchema = z.object({
   id: z.union([z.string(), z.number()]),
+  collector_id: optionalId,
+  operation_type: z.string().nullish(),
   status: z.string(),
   transaction_amount: z.number(),
   /** Lo devuelto al pagador (reembolso parcial o total): un `approved` con esto > 0 ya no es plata cobrada completa. */
@@ -343,10 +370,20 @@ const iso = (value: string | null | undefined): string | null => {
 const idOrNull = (value: string | number | null | undefined): string | null =>
   value === null || value === undefined ? null : String(value);
 
-function toProviderPayment(raw: unknown): ProviderPayment | null {
+function toProviderPayment(raw: unknown, policy: PaymentPolicy = {}): ProviderPayment | null {
   const parsed = RawPaymentSchema.safeParse(raw);
   if (!parsed.success) return null;
   const p = parsed.data;
+  if (policy.collectorId !== undefined) {
+    if (idOrNull(p.collector_id) !== policy.collectorId) {
+      policy.onReject?.("collector");
+      return null;
+    }
+    if (!VALID_OPERATION_TYPES.has(p.operation_type ?? "")) {
+      policy.onReject?.("operation_type");
+      return null;
+    }
+  }
   const normalized = normalizeMercadoPagoPaymentStatus(p.status);
   // Un pago `approved` con una devolucion (parcial o total) NO es una cobranza completa: se informa `refunded` y nunca se aplica
   // (D24: solo un aprobado cambia estados). Asi un reembolso previo al primer aviso no extiende el periodo ni paga un cobro.

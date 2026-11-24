@@ -35,6 +35,8 @@ export interface ReconcilePaymentsSummary {
   inSync: number;
   /** Pagos que el proveedor informa y no se pudieron ubicar o tienen inconsistencias (ya alertados, sin cambios de estado). */
   unmatched: number;
+  /** Pagos que dejaron una alerta del equipo (aprobado sin ubicar, retenido, mediacion, reembolso...): un subconjunto visible. */
+  alerts: number;
   /** Pagos que la base tiene en la ventana y el proveedor ya no informa: se cuentan, no se tocan. */
   missingAtProvider: number;
   /** Tenants cuya pasada fallo (se registra y se sigue con el resto; se reintenta en la proxima corrida). */
@@ -67,6 +69,7 @@ export async function reconcilePayments(
     repaired: 0,
     inSync: 0,
     unmatched: 0,
+    alerts: 0,
     missingAtProvider: 0,
     tenantErrors: 0,
   };
@@ -93,11 +96,11 @@ export async function reconcilePayments(
           where: { tenantId },
           attributes: ["id", "tenantId", "providerSubscriptionId", "pendingProviderSubscriptionId"],
         });
-        // D43: los cobros unicos (`chg:`) de la ventana que NO se cerraron por un pago (`pending`, `expired`, `canceled`): un
-        // pago aprobado sobre uno vencido o cancelado tambien se informa. Los `paid` y `waived` ya no cobran.
+        // D43: los cobros unicos (`chg:`) de la ventana, TAMBIEN los `paid` y `waived`: un segundo pago aprobado sobre un cobro
+        // ya cerrado (el link seguia abierto) queda retenido y alertado aunque su webhook se haya perdido.
         const charges = (
           await ChargeModel.findAll({
-            where: { tenantId, status: ["pending", "expired", "canceled"] },
+            where: { tenantId, status: ["pending", "expired", "canceled", "paid", "waived"] },
             attributes: ["id", "tenantId", "createdAt"],
           })
         ).filter((charge) => charge.createdAt >= since);
@@ -145,6 +148,7 @@ export async function reconcilePayments(
       // 3. Cada pago, por el camino del webhook (mismas reglas e idempotencia), en orden cronologico.
       for (const payment of remote) {
         const result = await payments.applyProviderPayment(payment);
+        if (result.anomaly) summary.alerts += 1;
         if (result.outcome === "applied") summary.repaired += 1;
         else if (result.outcome === "duplicate") summary.inSync += 1;
         else summary.unmatched += 1;

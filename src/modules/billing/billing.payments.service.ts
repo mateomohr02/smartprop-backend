@@ -36,6 +36,7 @@ import {
   withPaymentWriterContext,
   withTenantContext,
 } from "../../shared/tenancy/index.js";
+import { expireChargePreference } from "./billing.charges.js";
 import { createLifecycleService } from "./billing.lifecycle.service.js";
 import { AMOUNT_SYNC_STALE_HOURS, PROVIDER_AMOUNT_PREVIOUS_MAX_DAYS } from "./billing.config.js";
 import {
@@ -90,7 +91,9 @@ export type BillingAnomaly =
   | "inactive_tenant"
   | "payment_conflict"
   | "pending_plan_missing"
-  | "payment_reversed";
+  | "payment_reversed"
+  | "payment_unmatched"
+  | "payment_in_mediation";
 
 export interface ApplyResult {
   outcome: ApplyOutcome;
@@ -150,6 +153,16 @@ const ANOMALY_MESSAGES: Readonly<Record<BillingAnomaly, { type: string; message:
     type: "BillingPendingPlanMissing",
     message: "El plan pendiente de una suscripcion ya no existe: no se aplico el cambio de plan",
   },
+  payment_unmatched: {
+    type: "BillingPaymentUnmatched",
+    message:
+      "Un pago aprobado de Mercado Pago no se pudo ubicar en ninguna suscripcion ni cobro (preaprobacion reemplazada o cancelada, cobro en vuelo o referencia ausente): no se aplico nada; revisarlo en Mercado Pago y devolverlo o regularizarlo a mano",
+  },
+  payment_in_mediation: {
+    type: "BillingPaymentInMediation",
+    message:
+      "Un pago ya aprobado paso a mediacion en Mercado Pago: se conserva como aprobado y no se aplica ningun cambio; seguir la disputa en Mercado Pago",
+  },
   payment_reversed: {
     type: "BillingPaymentReversed",
     message:
@@ -175,6 +188,16 @@ export interface PaymentsServiceDeps {
 interface TenantApplyResult extends ApplyResult {
   coveredThrough: DayKey | null;
   cancelProviderIds: string[];
+  /** Preferencia de Checkout Pro del cobro que este pago acaba de cerrar: se vence en Mercado Pago (mejor esfuerzo). */
+  closedPreferenceId?: string | null;
+}
+
+/**
+ * Ultimos caracteres del id de un pago del proveedor: lo justo para que el equipo lo ubique en Mercado Pago sin guardar el id
+ * completo en un registro de errores (politica de logs: nunca ids de pago ni datos del pagador).
+ */
+export function paymentIdSuffix(providerPaymentId: string): string {
+  return providerPaymentId.slice(-4);
 }
 
 const PROVIDER = "mercadopago" as const;
@@ -259,6 +282,16 @@ export function createPaymentsService(deps: PaymentsServiceDeps) {
         coveredThrough: sub.currentPeriodEnd,
       };
     }
+    // Un pago ya APROBADO nunca retrocede a `pending`: en Mercado Pago eso solo pasa al abrirse una mediacion (`in_mediation`).
+    // Se conserva aprobado y se avisa al equipo (texto fijo).
+    if (row && row.status === "approved" && payment.status === "pending") {
+      return {
+        ...none,
+        outcome: "anomaly",
+        anomaly: "payment_in_mediation",
+        coveredThrough: sub.currentPeriodEnd,
+      };
+    }
 
     // Un aprobado con anomalia se REGISTRA pero queda "retenido": su clave de idempotencia NO es la de `approved`, asi un
     // reintento o la conciliacion lo reevaluan cuando la causa se resuelve (revision manual, recontratacion).
@@ -277,6 +310,10 @@ export function createPaymentsService(deps: PaymentsServiceDeps) {
     if (row) {
       if (row.appliedKey !== key) {
         row.status = payment.status;
+        // El monto y la moneda acompanan al estado: un pago registrado `pending` que despues se aprueba con otro monto no deja
+        // la fila vieja (el `charge_guard` compara el monto del pago con el del cobro).
+        row.amount = payment.amount;
+        row.currency = payment.currency;
         row.appliedKey = key;
         row.paidAt = payment.status === "approved" ? paidAt(payment) : row.paidAt;
         await row.save({ transaction });
@@ -431,6 +468,24 @@ export function createPaymentsService(deps: PaymentsServiceDeps) {
     if (row && row.appliedKey === finalKey) {
       return { ...none, outcome: "duplicate", approved: payment.status === "approved" };
     }
+    // Un pago ya APROBADO nunca retrocede a `pending` (mediacion): se conserva y se avisa (texto fijo).
+    if (row && row.status === "approved" && payment.status === "pending") {
+      return { ...none, outcome: "anomaly", anomaly: "payment_in_mediation" };
+    }
+    // Este mismo pago ya cerro el cobro (su fila quedo con otra clave, p. ej. por una mediacion anterior a esta regla): no es
+    // un segundo pago sobre un cobro cerrado, asi que `charge_closed` no se reevalua contra el.
+    if (
+      row !== null &&
+      payment.status === "approved" &&
+      charge.status === "paid" &&
+      charge.paidAt !== null &&
+      charge.paidAt.getTime() === paidAt(payment).getTime()
+    ) {
+      row.appliedKey = finalKey;
+      row.status = "approved";
+      await row.save({ transaction });
+      return { ...none, outcome: "duplicate", approved: true };
+    }
 
     let held: BillingAnomaly | null = null;
     // Ventana del vencimiento: el pago se INICIO antes de vencer el link (un ticket offline puede acreditarse despues).
@@ -466,7 +521,12 @@ export function createPaymentsService(deps: PaymentsServiceDeps) {
           charge.targetAmount === null ||
           !current ||
           !target ||
-          comparePlans(target.slug, current.slug) <= 0
+          comparePlans(target.slug, current.slug) <= 0 ||
+          // El periodo ya avanzo desde que se creo el cobro (se renovo con el link abierto): la diferencia se calculo para el
+          // periodo viejo y no puede aplicarse al nuevo.
+          (charge.referencePeriodEnd !== null &&
+            sub.currentPeriodEnd !== null &&
+            sub.currentPeriodEnd > charge.referencePeriodEnd)
         ) {
           held = "charge_stale";
         }
@@ -477,6 +537,8 @@ export function createPaymentsService(deps: PaymentsServiceDeps) {
     if (row) {
       if (row.appliedKey !== key) {
         row.status = payment.status;
+        row.amount = payment.amount;
+        row.currency = payment.currency;
         row.appliedKey = key;
         row.paidAt = payment.status === "approved" ? paidAt(payment) : row.paidAt;
         await row.save({ transaction });
@@ -541,7 +603,13 @@ export function createPaymentsService(deps: PaymentsServiceDeps) {
       await sub.save({ transaction });
       amountSync = true;
     }
-    return { ...none, outcome: "applied", approved: true, amountSync };
+    return {
+      ...none,
+      outcome: "applied",
+      approved: true,
+      amountSync,
+      closedPreferenceId: charge.providerPreferenceId,
+    };
   }
 
   /** Pago de un `Charge` (`external_reference` `chg:<id>`): ubica el tenant por el cobro, no por el pago. */
@@ -567,6 +635,10 @@ export function createPaymentsService(deps: PaymentsServiceDeps) {
       applyChargeInTenant({ tenantId: ref.tenantId, chargeId: ref.chargeId, payment }),
     );
     if (result.anomaly) await raise(result.anomaly, ref.tenantId);
+    // El cobro quedo pagado: el link ya no debe poder pagarse otra vez (mejor esfuerzo; un segundo pago igual quedaria retenido).
+    if (result.outcome === "applied" && result.approved && result.closedPreferenceId) {
+      await expireChargePreference({ provider, clock, logger }, result.closedPreferenceId);
+    }
     // El monto de la preaprobacion se actualiza FUERA de la transaccion (llamada externa); si falla, el cron lo reintenta
     // (`Subscription.providerAmountTarget` sigue puesto) y es idempotente.
     if (result.amountSync) {
@@ -579,6 +651,35 @@ export function createPaymentsService(deps: PaymentsServiceDeps) {
       approved: result.approved,
       tenantId: ref.tenantId,
       ...(result.anomaly ? { anomaly: result.anomaly } : {}),
+    };
+  }
+
+  /**
+   * Un pago que no se ubico. Si esta APROBADO se avisa al equipo (`BillingPaymentUnmatched`, texto fijo, con solo el sufijo del id
+   * del pago para ubicarlo en Mercado Pago) y el resultado lleva la alerta; los demas estados no cambian nada y no alertan.
+   * No se guarda en ninguna tabla: una tabla global de pagos huerfanos escrita por `system` ampliaria D20 y necesita una decision.
+   */
+  async function unmatchedResult(
+    payment: ProviderPayment,
+    tenantId: string | undefined,
+  ): Promise<ApplyResult> {
+    if (payment.status !== "approved") {
+      return { outcome: "unmatched", approved: false, ...(tenantId ? { tenantId } : {}) };
+    }
+    const entry = ANOMALY_MESSAGES.payment_unmatched;
+    logger?.warn({ anomaly: "payment_unmatched" }, "billing anomaly");
+    await errorLog?.recordError({
+      source: "api",
+      errorType: entry.type,
+      message: `${entry.message} (pago terminado en ${paymentIdSuffix(payment.providerPaymentId)})`,
+      route: "billing:payment-unmatched",
+      ...(tenantId ? { tenantId } : {}),
+    });
+    return {
+      outcome: "unmatched",
+      approved: false,
+      anomaly: "payment_unmatched",
+      ...(tenantId ? { tenantId } : {}),
     };
   }
 
@@ -719,9 +820,10 @@ export function createPaymentsService(deps: PaymentsServiceDeps) {
       const reference = parseMercadoPagoAnyReference(payment.externalReference);
       if (reference?.kind === "charge") return applyChargePayment(payment, reference.id);
       const providerSubscriptionId = payment.providerSubscriptionId;
-      if (providerSubscriptionId === null) return { outcome: "unmatched", approved: false };
+      // Un pago APROBADO que no se ubica es plata cobrada sin rastro: se avisa siempre (texto fijo, sin tenant).
+      if (providerSubscriptionId === null) return unmatchedResult(payment, undefined);
       const ref = await lookup.findByProviderSubscriptionId(providerSubscriptionId);
-      if (ref === null) return { outcome: "unmatched", approved: false };
+      if (ref === null) return unmatchedResult(payment, undefined);
       if (ref === "ambiguous") {
         await raise("subscription_ambiguous", undefined);
         return { outcome: "anomaly", approved: false, anomaly: "subscription_ambiguous" };
@@ -756,6 +858,7 @@ export function createPaymentsService(deps: PaymentsServiceDeps) {
         }),
       );
 
+      if (result.outcome === "unmatched") return unmatchedResult(payment, ref.tenantId);
       if (result.anomaly) await raise(result.anomaly, ref.tenantId);
 
       // `payment_registered`: solo con un pago aprobado aplicado (o ya aplicado) y el periodo cubriendo hoy.

@@ -251,8 +251,22 @@ async function main(): Promise<void> {
       ? {
           accessToken: env.MP_ACCESS_TOKEN,
           ...(env.MP_API_BASE_URL ? { apiBaseUrl: env.MP_API_BASE_URL } : {}),
+          ...(env.MP_COLLECTOR_ID ? { collectorId: env.MP_COLLECTOR_ID } : {}),
         }
       : undefined,
+    {
+      onPolicyReject: () => {
+        void errorLog
+          .recordError({
+            source: "api",
+            errorType: "BillingPaymentForeign",
+            message:
+              "Mercado Pago informo un pago de otra cuenta vendedora o de un tipo de operacion que no es un cobro: no se aplico; revisar",
+            route: "worker:billing-policy",
+          })
+          .catch(() => undefined);
+      },
+    },
   );
   if (!env.MP_ACCESS_TOKEN || env.MERCADOPAGO === "fake") {
     logger.warn({}, "Mercado Pago no configurado: la conciliacion usa el cliente falso en memoria");

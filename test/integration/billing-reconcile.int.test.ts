@@ -161,21 +161,28 @@ describe("job billing-reconcile (M8-03)", () => {
     await w.setTenantStatus("b", "purged");
     await w.q(`DELETE FROM "Payment" WHERE "tenantId" = $1`, [w.tenantId.a]);
     await w.q(`DELETE FROM "Subscription" WHERE "tenantId" = $1`, [w.tenantId.a]);
+    // Sin suscripcion ni cobros dentro de la ventana (la conciliacion tambien mira los cobros pagados, D43 M5).
+    await w.q(`DELETE FROM "Charge" WHERE "tenantId" = $1`, [w.tenantId.a]);
     const summary = await run();
     expect(summary.tenants).toBe(1);
     expect(summary.providerPayments).toBe(0);
     expect(w.provider.callsTo("searchPayments")).toEqual([]);
   });
 
-  it("pide al proveedor solo la referencia de la suscripcion de cada tenant (sub:<id>), nunca el tenant", async () => {
+  it("pide al proveedor solo las referencias de la suscripcion (sub:<id>) y de los cobros de la ventana (chg:<id>, tambien los pagados) de cada tenant, nunca el tenant", async () => {
     await run();
     const searches = w.provider.callsTo("searchPayments");
-    expect(searches).toHaveLength(2);
+    expect(searches).toHaveLength(4);
     const refs = searches.map((call) =>
       call.method === "searchPayments" ? call.input.externalReference : "",
     );
     expect(refs.sort()).toEqual(
-      [`sub:${w.h.seed.a.subscriptionId}`, `sub:${w.h.seed.b.subscriptionId}`].sort(),
+      [
+        `sub:${w.h.seed.a.subscriptionId}`,
+        `sub:${w.h.seed.b.subscriptionId}`,
+        `chg:${w.h.seed.a.chargeId}`,
+        `chg:${w.h.seed.b.chargeId}`,
+      ].sort(),
     );
     for (const ref of refs) expect(ref).not.toMatch(new RegExp(`${w.tenantId.a}|${w.tenantId.b}`));
   });

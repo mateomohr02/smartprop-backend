@@ -994,6 +994,26 @@ describe("loadEnv · Mercado Pago (M8-03): credenciales reales o cliente falso s
     });
   });
 
+  it("MP_COLLECTOR_ID (opcional) viaja en las credenciales; debe ser numerico", () => {
+    const mp = requireSecurityEnv(
+      loadEnv({
+        ...base,
+        MP_ACCESS_TOKEN: token,
+        MP_WEBHOOK_SECRET: secret,
+        MP_COLLECTOR_ID: "5550001",
+      }),
+    ).mercadoPago;
+    expect(mp.credentials).toEqual({ accessToken: token, collectorId: "5550001" });
+    expect(() =>
+      loadEnv({
+        ...base,
+        MP_ACCESS_TOKEN: token,
+        MP_WEBHOOK_SECRET: secret,
+        MP_COLLECTOR_ID: "abc",
+      }),
+    ).toThrow(/MP_COLLECTOR_ID/);
+  });
+
   it("MERCADOPAGO=fake explicito usa el cliente falso aunque haya token, y conserva el secreto del webhook", () => {
     const mp = requireSecurityEnv(
       loadEnv({ ...base, MP_ACCESS_TOKEN: token, MP_WEBHOOK_SECRET: secret, MERCADOPAGO: "fake" }),

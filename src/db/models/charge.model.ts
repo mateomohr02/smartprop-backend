@@ -37,6 +37,8 @@ export class ChargeModel extends Model<
   declare providerPreferenceId: CreationOptional<string | null>;
   declare checkoutUrl: CreationOptional<string | null>;
   declare expiresAt: CreationOptional<Date | null>;
+  /** Solo prorrateo: `Subscription.currentPeriodEnd` vigente al crearlo; si el periodo avanzo al acreditarse, queda retenido. */
+  declare referencePeriodEnd: CreationOptional<string | null>;
   declare paidAt: CreationOptional<Date | null>;
   declare canceledAt: CreationOptional<Date | null>;
   declare waivedReason: CreationOptional<string | null>;
@@ -60,6 +62,7 @@ export class ChargeModel extends Model<
         providerPreferenceId: { type: DataTypes.TEXT, allowNull: true },
         checkoutUrl: { type: DataTypes.TEXT, allowNull: true },
         expiresAt: { type: DataTypes.DATE, allowNull: true },
+        referencePeriodEnd: { type: DataTypes.DATEONLY, allowNull: true },
         paidAt: { type: DataTypes.DATE, allowNull: true },
         canceledAt: { type: DataTypes.DATE, allowNull: true },
         waivedReason: { type: DataTypes.TEXT, allowNull: true },

@@ -234,7 +234,12 @@ export function createCheckoutService(deps: CheckoutServiceDeps) {
               return CheckoutResultDtoSchema.parse({ kind: "applied" });
             }
             const chargeId = randomUUID();
-            const expiresAt = new Date(now.getTime() + PRORATION_LINK_TTL_HOURS * HOUR_MS);
+            // El link no vive mas que el periodo cuya diferencia se cobra: vence a las 48 h o al terminar el periodo vigente (fin
+            // del dia `currentPeriodEnd` del tenant), lo que ocurra primero.
+            const periodEndsAt = zonedDayStart(addDays(periodEnd, 1), tenant.timezone);
+            const expiresAt = new Date(
+              Math.min(now.getTime() + PRORATION_LINK_TTL_HOURS * HOUR_MS, periodEndsAt.getTime()),
+            );
             const preference = await createChargePreference(
               { provider, clock, config, logger },
               {
@@ -262,6 +267,8 @@ export function createCheckoutService(deps: CheckoutServiceDeps) {
                   amount: prorated,
                   currency: "ARS",
                   targetAmount: newCycleAmount,
+                  // El periodo en que se calculo la diferencia: si avanza antes de acreditarse, el pago queda retenido.
+                  referencePeriodEnd: periodEnd,
                   priceVariant: null,
                   providerPreferenceId: preference.providerPreferenceId,
                   checkoutUrl: preference.checkoutUrl,
@@ -316,6 +323,7 @@ export function createCheckoutService(deps: CheckoutServiceDeps) {
       if (!user) throw notFound();
 
       const subscriptionId = sub?.id ?? randomUUID();
+      const rowNonce = `${String(sub?.updatedAt.getTime() ?? 0)}-${sub?.pendingProviderSubscriptionId ?? "-"}`;
       const externalReference = buildMercadoPagoExternalReference(subscriptionId);
       let created;
       try {
@@ -329,7 +337,10 @@ export function createCheckoutService(deps: CheckoutServiceDeps) {
           startsAt,
           frequencyMonths: BILLING_CYCLE_MONTHS[cycle],
           notificationUrl: config.notificationUrl,
-          idempotencyKey: `${externalReference}:${plan.slug}:${cycle}:${startsAt ? startsAt.toISOString().slice(0, 10) : "now"}:${String(Math.floor(now.getTime() / HOUR_MS))}`,
+          // El balde horario evita duplicar un pedido repetido; el nonce de la fila (su ultima modificacion y la preaprobacion
+          // pendiente que habia) hace que, tras cancelar el cambio pendiente, pedir lo mismo en la misma hora cree una
+          // preaprobacion NUEVA y no devuelva la cancelada.
+          idempotencyKey: `${externalReference}:${plan.slug}:${cycle}:${startsAt ? startsAt.toISOString().slice(0, 10) : "now"}:${String(Math.floor(now.getTime() / HOUR_MS))}:${rowNonce}`,
         });
       } catch (error) {
         if (

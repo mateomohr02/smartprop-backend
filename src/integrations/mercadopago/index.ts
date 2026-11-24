@@ -1,5 +1,5 @@
 import { FakeMercadoPagoClient } from "./fake-mercadopago-client.js";
-import { HttpMercadoPagoClient } from "./http-mercadopago-client.js";
+import { HttpMercadoPagoClient, type HttpMercadoPagoOptions } from "./http-mercadopago-client.js";
 import type { MercadoPagoClient } from "./mercadopago-client.js";
 
 export { FakeMercadoPagoClient, type FakeMercadoPagoCall } from "./fake-mercadopago-client.js";
@@ -33,6 +33,8 @@ export interface MercadoPagoSettings {
   webhookSecrets: string[];
   /** Solo para apuntar al servidor de fakes en E2E. */
   apiBaseUrl?: string;
+  /** `MP_COLLECTOR_ID` (opcional): id de la cuenta vendedora; ver `HttpMercadoPagoOptions.collectorId`. */
+  collectorId?: string;
 }
 
 /**
@@ -40,12 +42,15 @@ export interface MercadoPagoSettings {
  * lo restringe, igual que Cloudinary y Turnstile).
  */
 export function createMercadoPagoClient(
-  settings: Pick<MercadoPagoSettings, "accessToken" | "apiBaseUrl"> | undefined,
+  settings: Pick<MercadoPagoSettings, "accessToken" | "apiBaseUrl" | "collectorId"> | undefined,
+  hooks: { onPolicyReject?: HttpMercadoPagoOptions["onPolicyReject"] } = {},
 ): MercadoPagoClient {
   return settings
     ? new HttpMercadoPagoClient({
         accessToken: settings.accessToken,
         ...(settings.apiBaseUrl ? { baseUrl: settings.apiBaseUrl } : {}),
+        ...(settings.collectorId ? { collectorId: settings.collectorId } : {}),
+        ...(hooks.onPolicyReject ? { onPolicyReject: hooks.onPolicyReject } : {}),
       })
     : new FakeMercadoPagoClient();
 }

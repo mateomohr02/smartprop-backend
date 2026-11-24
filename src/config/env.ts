@@ -233,6 +233,16 @@ const EnvSchema = z.object({
   MP_WEBHOOK_SECRET: z.string().min(16, "debe tener al menos 16 caracteres").optional(),
   MP_WEBHOOK_SECRET_PREVIOUS: z.string().min(16, "debe tener al menos 16 caracteres").optional(),
   MP_API_BASE_URL: z.url().optional(),
+  /**
+   * `MP_COLLECTOR_ID` (opcional, recomendada en produccion): id numerico de la cuenta VENDEDORA de SmartProp en Mercado Pago. Con
+   * ella, un pago cuyo `collector_id` no coincide o cuyo `operation_type` no es `regular_payment` ni `recurring_payment` no se aplica
+   * y avisa al equipo (`BillingPaymentForeign`). Se dejo opcional (no hace fallar el arranque) para no tumbar un despliegue que
+   * todavia no la tiene; en produccion el arranque avisa si falta.
+   */
+  MP_COLLECTOR_ID: z
+    .string()
+    .regex(/^\d{1,20}$/, "debe ser el id numerico de la cuenta vendedora")
+    .optional(),
   MERCADOPAGO: z.enum(["fake"]).optional(),
   BILLING_BACK_URL: z.url().optional(),
   /**
@@ -534,7 +544,7 @@ export interface SecurityEnv {
 }
 
 export interface MercadoPagoEnv {
-  credentials: Pick<MercadoPagoSettings, "accessToken" | "apiBaseUrl"> | undefined;
+  credentials: Pick<MercadoPagoSettings, "accessToken" | "apiBaseUrl" | "collectorId"> | undefined;
   webhookSecrets: string[];
   backUrl: string | undefined;
   /** `MP_NOTIFICATION_URL` (D43.8). */
@@ -740,6 +750,7 @@ export function requireSecurityEnv(env: Env): SecurityEnv {
         ? {
             accessToken: mpToken,
             ...(env.MP_API_BASE_URL ? { apiBaseUrl: env.MP_API_BASE_URL } : {}),
+            ...(env.MP_COLLECTOR_ID ? { collectorId: env.MP_COLLECTOR_ID } : {}),
           }
         : undefined,
       webhookSecrets: secrets(env.MP_WEBHOOK_SECRET, env.MP_WEBHOOK_SECRET_PREVIOUS),
@@ -890,6 +901,10 @@ const WorkerEnvSchema = z
      */
     MP_ACCESS_TOKEN: z.string().min(1).optional(),
     MP_API_BASE_URL: z.url().optional(),
+    MP_COLLECTOR_ID: z
+      .string()
+      .regex(/^\d{1,20}$/, "debe ser el id numerico de la cuenta vendedora")
+      .optional(),
     MERCADOPAGO: z.enum(["fake"]).optional(),
     /** Cada cuanto corre la conciliacion de pagos (ms; por defecto una vez al dia) y cuantos dias hacia atras compara. */
     WORKER_BILLING_RECONCILE_INTERVAL_MS: PositiveInt(86_400_000),
