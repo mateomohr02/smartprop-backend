@@ -24,13 +24,21 @@ import { createChargeLookupRepository } from "../../db/repositories/charge-looku
 import { createSubscriptionLookupRepository } from "../../db/repositories/subscription-lookup.repository.js";
 import { createTenantStatusRepository } from "../../db/repositories/tenant-status.repository.js";
 import type { MercadoPagoClient } from "../../integrations/mercadopago/index.js";
-import { MercadoPagoUnavailableError } from "../../integrations/mercadopago/index.js";
+import {
+  MercadoPagoRejectedError,
+  MercadoPagoUnavailableError,
+} from "../../integrations/mercadopago/index.js";
 import type { Clock } from "../../shared/clock/index.js";
 import type { ErrorRecorder } from "../../shared/errorlog/index.js";
 import type { RunnerLogger } from "../../shared/outbox/index.js";
 import { requireContext, withTenantContext } from "../../shared/tenancy/index.js";
 import { createLifecycleService } from "./billing.lifecycle.service.js";
-import { subscriptionFieldsFor } from "./billing.plans.js";
+import { AMOUNT_SYNC_STALE_HOURS } from "./billing.config.js";
+import {
+  clearProviderAmountSync,
+  markProviderAmountSync,
+  subscriptionFieldsFor,
+} from "./billing.plans.js";
 
 /**
  * Aplicacion de un pago de Mercado Pago ya CONSULTADO a su API (SEC-03, FUN-10, D24). Es el nucleo comun del webhook y
@@ -46,7 +54,8 @@ import { subscriptionFieldsFor } from "./billing.plans.js";
  *     (`paymentApplyIdempotencyKey`). Mismo (pago, estado) = no hace nada; un estado nuevo del mismo pago se aplica una vez.
  *  4. Solo un pago `approved` cambia estados. `rejected`, `pending`, `cancelled`, `refunded` y `charged_back` solo se
  *     REGISTRAN (D24): no tocan `Subscription` ni `Tenant.status` (SEC-03).
- *  5. Un aprobado se acepta si el monto es el que se cobra a ese tenant (el precio que fija la API, nunca el cliente) y el
+ *  5. Un aprobado se acepta si el monto es el que se cobra a ese tenant (el precio que fija la API, nunca el cliente; mientras
+ *     la marca `providerAmountTarget` este activa, tambien el monto PREVIO de la preaprobacion) y el
  *     tenant no esta `canceled`/`purged` (L11: se reactiva con `recontracted` + onboard, no con un pago): si no, queda
  *     registrado, sin efectos, y se avisa al equipo (alerta de ErrorLog, sin datos personales).
  *  6. El cambio de `Tenant.status` (`payment_registered`) lo aplica `system` (unico rol con ese permiso, D20) en una
@@ -75,7 +84,8 @@ export type BillingAnomaly =
   | "amount_mismatch"
   | "inactive_tenant"
   | "payment_conflict"
-  | "pending_plan_missing";
+  | "pending_plan_missing"
+  | "payment_reversed";
 
 export interface ApplyResult {
   outcome: ApplyOutcome;
@@ -135,7 +145,19 @@ const ANOMALY_MESSAGES: Readonly<Record<BillingAnomaly, { type: string; message:
     type: "BillingPendingPlanMissing",
     message: "El plan pendiente de una suscripcion ya no existe: no se aplico el cambio de plan",
   },
+  payment_reversed: {
+    type: "BillingPaymentReversed",
+    message:
+      "Un pago de Mercado Pago fue reembolsado o contracargado: no se aplico ningun efecto; revisar si el periodo o el cobro ya estaban pagados",
+  },
 };
+
+/** Texto FIJO de la alerta del monto de la preaprobacion que lleva demasiado tiempo sin sincronizarse (sin ids ni montos). */
+const AMOUNT_SYNC_STALE_MESSAGE =
+  "El monto de una preaprobacion no se logra actualizar en Mercado Pago hace mas de un dia tras un upgrade: se sigue cobrando el monto anterior; corregirlo a mano";
+
+const isReversal = (payment: ProviderPayment): boolean =>
+  payment.status === "refunded" || payment.status === "charged_back";
 
 export interface PaymentsServiceDeps {
   sequelize: Sequelize;
@@ -207,6 +229,13 @@ export function createPaymentsService(deps: PaymentsServiceDeps) {
     // `Plan.priceAmount` de hoy (un cambio de lista entre el checkout y el cobro no habilita ni rechaza un pago).
     const pendingMissing = isPending && (!pendingPlan || sub.pendingPriceSnapshot === null);
     const expectedAmount = isPending ? sub.pendingPriceSnapshot : sub.priceSnapshot;
+    // Con la marca del monto activa (el PUT a Mercado Pago aun no se aplico) el monto ANTERIOR de la preaprobacion vigente
+    // tambien es valido: Mercado Pago lo sigue cobrando. Sin marca, o en un cambio pendiente, no.
+    const previousAmount =
+      !isPending && sub.providerAmountTarget !== null ? sub.providerAmountPrevious : null;
+    const amountMatches =
+      payment.amount === expectedAmount ||
+      (previousAmount !== null && payment.amount === previousAmount);
 
     const finalKey = paymentApplyIdempotencyKey(payment.providerPaymentId, payment.status);
     const where = { tenantId, provider: PROVIDER, providerPaymentId: payment.providerPaymentId };
@@ -233,7 +262,7 @@ export function createPaymentsService(deps: PaymentsServiceDeps) {
           ? "pending_plan_missing"
           : tenant.status === "canceled" || tenant.status === "purged"
             ? "inactive_tenant"
-            : payment.amount !== expectedAmount
+            : !amountMatches
               ? "amount_mismatch"
               : null;
     const key = held ? `${finalKey}:held` : finalKey;
@@ -273,8 +302,13 @@ export function createPaymentsService(deps: PaymentsServiceDeps) {
 
     const coveredThrough = sub.currentPeriodEnd;
     if (payment.status !== "approved") {
-      // Registrado, sin cambio de estados (SEC-03, D24).
-      return { ...none, outcome: isNewState ? "applied" : "duplicate", coveredThrough };
+      // Registrado, sin cambio de estados (SEC-03, D24). Un reembolso o contracargo nuevo avisa al equipo (texto fijo).
+      return {
+        ...none,
+        outcome: isNewState ? "applied" : "duplicate",
+        coveredThrough,
+        ...(isNewState && isReversal(payment) ? { anomaly: "payment_reversed" as const } : {}),
+      };
     }
     // Con anomalia: SIEMPRE se informa (tambien al reentregarlo) y nunca cuenta como un pago con efectos.
     if (held) return { ...none, outcome: "anomaly", anomaly: held, coveredThrough };
@@ -308,7 +342,7 @@ export function createPaymentsService(deps: PaymentsServiceDeps) {
       sub.pendingPriceSnapshot = null;
       sub.pendingBillingCycle = null;
       // La preaprobacion nueva ya nacio con su monto: no hay nada que sincronizar ni cancelacion que informar.
-      sub.providerAmountTarget = null;
+      clearProviderAmountSync(sub);
       sub.providerCancelledAt = null;
       if (previous && previous !== sub.providerSubscriptionId) cancelProviderIds.push(previous);
     }
@@ -338,6 +372,8 @@ export function createPaymentsService(deps: PaymentsServiceDeps) {
    *    un prorrateo, que la suscripcion siga siendo la misma (mismo ciclo, plan actual inferior al del cobro). Si algo falla el
    *    pago queda REGISTRADO y retenido (`:held`), sin efectos, y se avisa al equipo (devolucion manual).
    *  - Idempotencia: `Payment` unico por (proveedor, pago) con la clave del ultimo estado aplicado.
+   * Orden de locks (igual en el checkout y en `cancelPending`; ver el README): Subscription -> Charge. Un prorrateo se identifica
+   * SIN bloquear y, si lo es, la suscripcion se bloquea ANTES que el cobro; asi el webhook no invierte el orden del checkout.
    */
   async function applyChargeInTenant(input: {
     tenantId: string;
@@ -357,6 +393,20 @@ export function createPaymentsService(deps: PaymentsServiceDeps) {
       attributes: ["id", "status", "timezone"],
       transaction,
     });
+    const peek = await ChargeModel.findOne({
+      where: { tenantId, id: chargeId },
+      attributes: ["id", "tenantId", "kind"],
+      transaction,
+    });
+    const sub: SubscriptionModel | null =
+      peek?.kind === "proration"
+        ? await SubscriptionModel.findOne({
+            where: { tenantId },
+            lock: transaction.LOCK.UPDATE,
+            transaction,
+          })
+        : null;
+    // El bloqueo devuelve la version vigente de la fila: lo que otra transaccion cerro mientras esperaba ya se ve.
     const charge = await ChargeModel.findOne({
       where: { tenantId, id: chargeId },
       lock: transaction.LOCK.UPDATE,
@@ -380,7 +430,6 @@ export function createPaymentsService(deps: PaymentsServiceDeps) {
     const startedInTime =
       charge.expiresAt !== null &&
       new Date(payment.createdAt).getTime() <= charge.expiresAt.getTime();
-    let sub: SubscriptionModel | null = null;
     if (payment.status === "approved") {
       if (payment.amount !== charge.amount || payment.currency !== charge.currency) {
         held = "charge_amount_mismatch";
@@ -399,11 +448,6 @@ export function createPaymentsService(deps: PaymentsServiceDeps) {
         // La configuracion ya se cerro por otro cobro (pagado o bonificado): este pago no se aplica (devolucion manual).
         held = "charge_closed";
       } else if (charge.kind === "proration") {
-        sub = await SubscriptionModel.findOne({
-          where: { tenantId },
-          lock: transaction.LOCK.UPDATE,
-          transaction,
-        });
         const current = sub
           ? await PlanModel.findOne({ where: { id: sub.planId }, transaction })
           : null;
@@ -456,7 +500,11 @@ export function createPaymentsService(deps: PaymentsServiceDeps) {
     }
 
     if (payment.status !== "approved") {
-      return { ...none, outcome: isNewState ? "applied" : "duplicate" };
+      return {
+        ...none,
+        outcome: isNewState ? "applied" : "duplicate",
+        ...(isNewState && isReversal(payment) ? { anomaly: "payment_reversed" as const } : {}),
+      };
     }
     if (held) return { ...none, outcome: "anomaly", anomaly: held };
     if (!isNewState) return { ...none, outcome: "duplicate", approved: true };
@@ -470,6 +518,7 @@ export function createPaymentsService(deps: PaymentsServiceDeps) {
       const target = await PlanModel.findOne({ where: { id: charge.planId }, transaction });
       if (!target) return { ...none, outcome: "anomaly", anomaly: "charge_stale" };
       // Mismo ciclo, plan nuevo: el precio que rige es el que fijo el link (`targetAmount`), no el de la lista de hoy.
+      const previousPrice = sub.priceSnapshot;
       Object.assign(
         sub,
         subscriptionFieldsFor(target, {
@@ -477,7 +526,11 @@ export function createPaymentsService(deps: PaymentsServiceDeps) {
           amount: charge.targetAmount,
         }),
       );
-      sub.providerAmountTarget = charge.targetAmount;
+      markProviderAmountSync(sub, {
+        previousPrice,
+        target: charge.targetAmount,
+        now: clock.now(),
+      });
       await sub.save({ transaction });
       amountSync = true;
     }
@@ -525,7 +578,13 @@ export function createPaymentsService(deps: PaymentsServiceDeps) {
   /**
    * D43.5: empuja a Mercado Pago el monto nuevo de la preaprobacion tras un upgrade. `Subscription.providerAmountTarget` no nulo
    * = pendiente. Idempotente (el mismo monto se puede mandar N veces) y reintentable: el cron `billing-pending-poll` lo repite.
-   * Devuelve `true` si quedo sincronizado (o no habia nada). Un rechazo definitivo se avisa al equipo con un texto fijo.
+   * Devuelve `true` si quedo sincronizado (o no habia nada). Reglas:
+   *  - No se intenta el PUT si la preaprobacion vigente esta marcada cancelada (`providerCancelledAt`) o si Mercado Pago no la
+   *    informa `authorized` (se consulta su estado): un PUT sobre una preaprobacion que no cobra solo falla.
+   *  - Un rechazo definitivo del PUT se avisa al equipo (texto fijo) en cada intento.
+   *  - Mientras la marca siga puesta, un cobro al monto anterior se acepta (ver `applyInTenant`). Si la marca lleva mas de
+   *    `AMOUNT_SYNC_STALE_HOURS` se avisa al equipo (`BillingProviderAmountSyncStale`, texto fijo) en cada pasada del cron; el
+   *    registro de errores agrupa por huella, asi no se multiplica.
    */
   async function syncProviderAmount(tenantId: string): Promise<boolean> {
     const pending = await withTenantContext(sequelize, tenantId, async () => {
@@ -536,6 +595,8 @@ export function createPaymentsService(deps: PaymentsServiceDeps) {
           "tenantId",
           "providerSubscriptionId",
           "providerAmountTarget",
+          "providerAmountTargetSince",
+          "providerCancelledAt",
           "currency",
         ],
         transaction: requireContext().transaction,
@@ -547,9 +608,36 @@ export function createPaymentsService(deps: PaymentsServiceDeps) {
         id: sub.id,
         providerId: sub.providerSubscriptionId,
         amount: sub.providerAmountTarget,
+        since: sub.providerAmountTargetSince,
+        cancelled: sub.providerCancelledAt !== null,
       };
     });
     if (pending === null) return true;
+    if (
+      pending.since !== null &&
+      clock.now().getTime() - pending.since.getTime() >= AMOUNT_SYNC_STALE_HOURS * 3_600_000
+    ) {
+      await errorLog?.recordError({
+        source: "api",
+        errorType: "BillingProviderAmountSyncStale",
+        message: AMOUNT_SYNC_STALE_MESSAGE,
+        route: "billing:provider-amount-sync",
+        tenantId,
+      });
+    }
+    if (pending.cancelled) return false;
+    try {
+      const remote = await provider.getSubscription(pending.providerId);
+      if (remote === null || remote.status !== "authorized") return false;
+    } catch (error) {
+      if (
+        error instanceof MercadoPagoUnavailableError ||
+        error instanceof MercadoPagoRejectedError
+      ) {
+        return false;
+      }
+      throw error;
+    }
     try {
       await provider.updateSubscriptionAmount(pending.providerId, pending.amount, "ARS");
     } catch (error) {
@@ -567,7 +655,11 @@ export function createPaymentsService(deps: PaymentsServiceDeps) {
     // Solo se limpia si nadie lo cambio mientras tanto (otro upgrade, otra preaprobacion).
     await withTenantContext(sequelize, tenantId, async () => {
       await SubscriptionModel.update(
-        { providerAmountTarget: null },
+        {
+          providerAmountTarget: null,
+          providerAmountPrevious: null,
+          providerAmountTargetSince: null,
+        },
         {
           where: {
             tenantId,

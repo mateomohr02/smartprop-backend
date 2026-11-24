@@ -616,6 +616,8 @@ describe("D43 · cobros de configuracion, periodos y cambios de plan (Postgres r
 
   describe("cambios de plan y de periodo con la suscripcion al dia", () => {
     it("upgrade B (Base -> Premium): prorrateo con el reloj inyectado; pagado, rige en el acto y el monto de la preaprobacion se actualiza", async () => {
+      // La preaprobacion vigente esta autorizada en Mercado Pago: solo asi se intenta el PUT del monto.
+      await w.seedProviderSubscription("b", "2026-11-21");
       const res = await checkout("ownerB", { planSlug: "premium" }).expect(201);
       const dto = CheckoutResultResponseSchema.parse(res.body).data!;
       if (dto.kind !== "proration") throw new Error("se esperaba un prorrateo");
@@ -668,6 +670,8 @@ describe("D43 · cobros de configuracion, periodos y cambios de plan (Postgres r
     });
 
     it("upgrade bajo el minimo cobrable (applied): rige ya y el PUT del monto queda pendiente hasta que Mercado Pago responde (reintento del cron)", async () => {
+      // La preaprobacion vigente esta autorizada en Mercado Pago: solo asi se intenta el PUT del monto.
+      await w.seedProviderSubscription("b", "2026-11-21");
       await w.setMonthlyPrice("premium", 111_100 + 50);
       const res = await checkout("ownerB", { planSlug: "premium" }).expect(201);
       expect(CheckoutResultResponseSchema.parse(res.body).data).toEqual({ kind: "applied" });
@@ -692,7 +696,9 @@ describe("D43 · cobros de configuracion, periodos y cambios de plan (Postgres r
       expect(w.provider.amountUpdates).toHaveLength(1);
     });
 
-    it("el PUT del monto que falla tras el pago del prorrateo se reintenta (outbox de la marca) sin aplicar dos veces el cambio", async () => {
+    it("el PUT del monto que falla tras el pago del prorrateo se reintenta (marca providerAmountTarget + cron) sin aplicar dos veces el cambio", async () => {
+      // La preaprobacion vigente esta autorizada en Mercado Pago: solo asi se intenta el PUT del monto.
+      await w.seedProviderSubscription("b", "2026-11-21");
       const dto = CheckoutResultResponseSchema.parse(
         (await checkout("ownerB", { planSlug: "premium" }).expect(201)).body,
       ).data!;
@@ -1032,10 +1038,11 @@ describe("D43 · cobros de configuracion, periodos y cambios de plan (Postgres r
   });
 
   describe("panel: planes con precios por periodo y estado de la configuracion", () => {
-    it("GET /billing/plans trae un precio por ciclo y el arancel de configuracion de cada plan", async () => {
-      const dto = PlanListResponseSchema.parse(
-        (await w.get("ownerA", "/api/v1/billing/plans").expect(200)).body,
-      ).data!;
+    it("GET /billing/plans trae un precio por ciclo y el arancel de lista, pero NUNCA el arancel «en llamada»", async () => {
+      const res = await w.get("ownerA", "/api/v1/billing/plans").expect(200);
+      expect(JSON.stringify(res.body)).not.toContain("setupCallAmount");
+      expect(JSON.stringify(res.body)).not.toContain(String(TEST_SETUP_PRICES.premium.call));
+      const dto = PlanListResponseSchema.parse(res.body).data!;
       const premium = dto.items.find((p) => p.slug === "premium")!;
       expect(premium.prices?.map((p) => [p.billingCycle, p.amount])).toEqual(
         expect.arrayContaining([
@@ -1045,10 +1052,8 @@ describe("D43 · cobros de configuracion, periodos y cambios de plan (Postgres r
           ["annual", testCyclePrice(222_200, "annual")],
         ]),
       );
-      expect(premium).toMatchObject({
-        setupCallAmount: TEST_SETUP_PRICES.premium.call,
-        setupListAmount: TEST_SETUP_PRICES.premium.list,
-      });
+      expect(premium).toMatchObject({ setupListAmount: TEST_SETUP_PRICES.premium.list });
+      expect(premium).not.toHaveProperty("setupCallAmount");
     });
 
     it("GET /billing/subscription trae el estado de la configuracion (paid) con su cobro; sin cobro, required; con link, pending", async () => {

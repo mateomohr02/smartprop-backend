@@ -67,3 +67,18 @@ export function buildChargeBackUrls(backUrl: string): {
   };
   return { success: build("exito"), pending: build("pendiente"), failure: build("fallido") };
 }
+
+/**
+ * Horas que la marca `Subscription.providerAmountTarget` puede seguir puesta antes de alertar al equipo
+ * (`BillingProviderAmountSyncStale`): pasado ese tiempo el monto de la preaprobacion en Mercado Pago no se logro actualizar y se
+ * esta cobrando el monto viejo (el pago se acepta mientras la marca siga activa, pero hay que corregirlo a mano).
+ */
+export const AMOUNT_SYNC_STALE_HOURS = 24;
+
+/**
+ * Minutos desde el `ts` firmado del webhook durante los que un pago que Mercado Pago aun no devuelve (404) se responde 503 para que
+ * reintente (consistencia eventual: la notificacion puede llegar antes de que el pago se pueda consultar). Debe ser MENOR que la
+ * tolerancia de la firma (`WEBHOOK_TS_TOLERANCE_SECONDS`, 5 min): una notificacion mas vieja ya se rechaza antes con 401, y asi el
+ * 200 `unmatched` posterior sigue siendo alcanzable.
+ */
+export const WEBHOOK_PAYMENT_NOT_FOUND_RETRY_MINUTES = 3;

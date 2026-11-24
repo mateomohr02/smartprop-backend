@@ -294,6 +294,8 @@ const RawPaymentSchema = z.object({
   id: z.union([z.string(), z.number()]),
   status: z.string(),
   transaction_amount: z.number(),
+  /** Lo devuelto al pagador (reembolso parcial o total): un `approved` con esto > 0 ya no es plata cobrada completa. */
+  transaction_amount_refunded: z.number().nullish(),
   currency_id: z.string(),
   external_reference: z.string().nullish(),
   date_created: z.string(),
@@ -318,6 +320,7 @@ const RawAuthorizedPaymentSchema = z.object({
     .object({
       id: z.union([z.string(), z.number()]).nullish(),
       status: z.string().nullish(),
+      transaction_amount_refunded: z.number().nullish(),
       date_approved: z.string().nullish(),
     })
     .nullish(),
@@ -344,7 +347,11 @@ function toProviderPayment(raw: unknown): ProviderPayment | null {
   const parsed = RawPaymentSchema.safeParse(raw);
   if (!parsed.success) return null;
   const p = parsed.data;
-  const status = normalizeMercadoPagoPaymentStatus(p.status);
+  const normalized = normalizeMercadoPagoPaymentStatus(p.status);
+  // Un pago `approved` con una devolucion (parcial o total) NO es una cobranza completa: se informa `refunded` y nunca se aplica
+  // (D24: solo un aprobado cambia estados). Asi un reembolso previo al primer aviso no extiende el periodo ni paga un cobro.
+  const status =
+    normalized === "approved" && (p.transaction_amount_refunded ?? 0) > 0 ? "refunded" : normalized;
   const amount = decimalAmountToMinorUnits(p.transaction_amount);
   const createdAt = iso(p.date_created);
   if (status === null || amount === null || createdAt === null) return null;
@@ -371,7 +378,11 @@ function toAuthorizedPayment(raw: unknown): ProviderPayment | null {
   const parsed = RawAuthorizedPaymentSchema.safeParse(raw);
   if (!parsed.success) return null;
   const p = parsed.data;
-  const status = normalizeMercadoPagoPaymentStatus(p.payment?.status ?? "pending");
+  const normalized = normalizeMercadoPagoPaymentStatus(p.payment?.status ?? "pending");
+  const status =
+    normalized === "approved" && (p.payment?.transaction_amount_refunded ?? 0) > 0
+      ? "refunded"
+      : normalized;
   const amount = decimalAmountToMinorUnits(p.transaction_amount);
   const createdAt = iso(p.date_created);
   if (status === null || amount === null || createdAt === null) return null;

@@ -9,6 +9,7 @@ import {
   type PlanPriceDto,
 } from "@smartprop/shared";
 import type { PlanModel } from "../../db/models/plan.model.js";
+import type { SubscriptionModel } from "../../db/models/subscription.model.js";
 
 /** Lo que el modulo necesita de un plan (el modelo o una fila ya leida). */
 export type PlanRow = Pick<
@@ -42,7 +43,11 @@ export function subscriptionFieldsFor(
   };
 }
 
-/** Plan tal como lo ven el panel y el sitio comercial (sin id de base de datos). */
+/**
+ * Plan tal como lo ven el panel y el sitio comercial (sin id de base de datos). El arancel de configuracion «en llamada»
+ * (`setupCallAmount`) NO sale nunca por aqui: es un precio negociado que solo ve el backoffice (decision del humano). El monto de
+ * un cobro ya generado si se muestra (es lo que el dueño debe pagar), pero no el precio de lista contra el que se compara.
+ */
 export function toPlanDtoFromRow(plan: PlanRow, prices?: readonly PlanPriceDto[]): PlanDto {
   const full: Plan = {
     id: plan.id,
@@ -59,6 +64,37 @@ export function toPlanDtoFromRow(plan: PlanRow, prices?: readonly PlanPriceDto[]
     ...dto,
     ...(prices ? { prices: [...prices] } : {}),
     ...(plan.setupListAmount !== undefined ? { setupListAmount: plan.setupListAmount } : {}),
-    ...(plan.setupCallAmount !== undefined ? { setupCallAmount: plan.setupCallAmount } : {}),
   };
+}
+
+type AmountSyncFields = Pick<
+  SubscriptionModel,
+  "providerAmountTarget" | "providerAmountPrevious" | "providerAmountTargetSince"
+>;
+
+/**
+ * Pone la marca de sincronizacion del monto de la preaprobacion (D43.5, migracion 056) tras un upgrade: `target` es el monto
+ * nuevo que debe quedar en Mercado Pago y `previousPrice` el que se cobraba hasta ahora (el `priceSnapshot` ANTES del cambio).
+ * Con una marca ya activa (otro upgrade antes de lograr sincronizar) se conservan el monto previo y la fecha mas viejos: es lo
+ * que Mercado Pago todavia puede estar cobrando.
+ */
+export function markProviderAmountSync(
+  sub: AmountSyncFields,
+  input: { previousPrice: number; target: number; now: Date },
+): void {
+  const active = sub.providerAmountTarget !== null;
+  sub.providerAmountPrevious =
+    active && sub.providerAmountPrevious !== null
+      ? sub.providerAmountPrevious
+      : input.previousPrice;
+  sub.providerAmountTargetSince =
+    active && sub.providerAmountTargetSince !== null ? sub.providerAmountTargetSince : input.now;
+  sub.providerAmountTarget = input.target;
+}
+
+/** Limpia la marca (sincronizado, o la preaprobacion ya es otra y nacio con su monto). */
+export function clearProviderAmountSync(sub: AmountSyncFields): void {
+  sub.providerAmountTarget = null;
+  sub.providerAmountPrevious = null;
+  sub.providerAmountTargetSince = null;
 }

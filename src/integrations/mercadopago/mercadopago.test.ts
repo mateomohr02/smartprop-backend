@@ -162,6 +162,22 @@ describe("HttpMercadoPagoClient (fetch inyectado: nunca llama a Mercado Pago)", 
     expect(await statusOf("approved_por_las_dudas")).toBeNull();
   });
 
+  it("un pago aprobado con una devolucion (parcial o total) se informa `refunded`: nunca se aplica como cobrado", async () => {
+    const statusOf = async (patch: Record<string, unknown>) =>
+      (
+        await client(vi.fn().mockResolvedValue(json({ ...rawPayment, ...patch }))).getPayment(
+          "1",
+          "payment",
+        )
+      )?.status;
+    expect(await statusOf({ transaction_amount_refunded: 0 })).toBe("approved");
+    expect(await statusOf({ transaction_amount_refunded: null })).toBe("approved");
+    expect(await statusOf({ transaction_amount_refunded: 0.01 })).toBe("refunded");
+    expect(await statusOf({ transaction_amount_refunded: 1111 })).toBe("refunded");
+    // Un pago ya rechazado o pendiente no cambia por ese campo.
+    expect(await statusOf({ status: "pending", transaction_amount_refunded: 5 })).toBe("pending");
+  });
+
   it("un pago en otra moneda, con monto con mas de 2 decimales o ilegible es null (no se aplica nada)", async () => {
     const get = async (patch: Record<string, unknown>) =>
       client(vi.fn().mockResolvedValue(json({ ...rawPayment, ...patch }))).getPayment(

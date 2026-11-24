@@ -43,6 +43,13 @@ export class FakeMercadoPagoClient implements MercadoPagoClient {
   expireFails = false;
   /** Si es `true`, `updateSubscriptionAmount` falla de forma transitoria (el resto sigue funcionando). */
   updateAmountFails = false;
+  /** Si es `true`, `updateSubscriptionAmount` es RECHAZADO de forma definitiva (4xx): reintentar no ayuda. */
+  updateAmountRejects = false;
+  /**
+   * Gancho que `createSubscription` espera antes de crear (pruebas de concurrencia: una barrera que suelta a dos pedidos a la
+   * vez). Sin gancho no espera nada.
+   */
+  beforeCreateSubscription: (() => Promise<void>) | null = null;
   /** Si es un numero, `createPreference` rechaza el pedido si el monto es MENOR (el minimo de Mercado Pago). */
   preferenceMinimumAmount: number | null = null;
   /** Preferencias creadas, por id (`expired` = ya vencidas con `expirePreference`). */
@@ -150,6 +157,8 @@ export class FakeMercadoPagoClient implements MercadoPagoClient {
     this.amountUpdates.length = 0;
     this.expireFails = false;
     this.updateAmountFails = false;
+    this.updateAmountRejects = false;
+    this.beforeCreateSubscription = null;
     this.preferenceMinimumAmount = null;
     this.paymentCounter = 0;
     this.preferenceCounter = 0;
@@ -164,13 +173,12 @@ export class FakeMercadoPagoClient implements MercadoPagoClient {
     if (this.unavailable) throw new MercadoPagoUnavailableError();
   }
 
-  createSubscription(input: CreateProviderSubscriptionInput): Promise<CreatedProviderSubscription> {
+  async createSubscription(
+    input: CreateProviderSubscriptionInput,
+  ): Promise<CreatedProviderSubscription> {
     this.calls.push({ method: "createSubscription", input });
-    try {
-      this.guard();
-    } catch (error) {
-      return Promise.reject(error as Error);
-    }
+    this.guard();
+    if (this.beforeCreateSubscription) await this.beforeCreateSubscription();
     this.counter += 1;
     const providerSubscriptionId = `fake-preapproval-${String(this.counter)}`;
     this.created.push(input);
@@ -182,10 +190,10 @@ export class FakeMercadoPagoClient implements MercadoPagoClient {
       externalReference: input.externalReference,
       nextPaymentDay: null,
     });
-    return Promise.resolve({
+    return {
       providerSubscriptionId,
       checkoutUrl: `https://www.mercadopago.com.ar/subscriptions/checkout?preapproval_id=${providerSubscriptionId}`,
-    });
+    };
   }
 
   createPreference(input: CreateProviderPreferenceInput): Promise<ProviderPreference> {
@@ -234,6 +242,7 @@ export class FakeMercadoPagoClient implements MercadoPagoClient {
     try {
       this.guard();
       if (this.updateAmountFails) throw new MercadoPagoUnavailableError();
+      if (this.updateAmountRejects) throw new MercadoPagoRejectedError(400);
     } catch (error) {
       return Promise.reject(error as Error);
     }
