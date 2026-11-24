@@ -48,6 +48,8 @@ export class SubscriptionModel extends Model<
   declare providerAmountTargetSince: CreationOptional<Date | null>;
   /** Montos empujados a Mercado Pago con un PUT (o en vuelo) desde que esta puesta la marca: tambien pueden estar cobrandose. */
   declare providerAmountPushed: CreationOptional<number[] | null>;
+  /** Preaprobacion vigente que la API cancelo al autorizarse la del cambio programado: su `cancelled` es un eco, no una baja de MP. */
+  declare supersededProviderSubscriptionId: CreationOptional<string | null>;
   /** D43.7: Mercado Pago informo la preaprobacion vigente como cancelada. */
   declare providerCancelledAt: CreationOptional<Date | null>;
   declare createdAt: CreationOptional<Date>;
@@ -75,6 +77,7 @@ export class SubscriptionModel extends Model<
         providerAmountPrevious: { type: DataTypes.INTEGER, allowNull: true },
         providerAmountTargetSince: { type: DataTypes.DATE, allowNull: true },
         providerAmountPushed: { type: DataTypes.ARRAY(DataTypes.INTEGER), allowNull: true },
+        supersededProviderSubscriptionId: { type: DataTypes.TEXT, allowNull: true },
         providerCancelledAt: { type: DataTypes.DATE, allowNull: true },
         createdAt: DataTypes.DATE,
         updatedAt: DataTypes.DATE,

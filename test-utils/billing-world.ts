@@ -7,6 +7,7 @@ import type { AppDeps } from "../src/app.js";
 import {
   FakeMercadoPagoClient,
   signMercadoPagoWebhook,
+  type MercadoPagoClient,
 } from "../src/integrations/mercadopago/index.js";
 import type { BillingConfig } from "../src/modules/billing/billing.config.js";
 import { createErrorLogService } from "../src/shared/errorlog/index.js";
@@ -94,7 +95,15 @@ export interface BillingWorld {
 let paymentCounter = 0;
 
 export async function startBillingWorld(
-  options: { billing?: Partial<BillingConfig>; appExtra?: Pick<AppDeps, "errorLog"> } = {},
+  options: {
+    billing?: Partial<BillingConfig>;
+    appExtra?: Pick<AppDeps, "errorLog">;
+    /**
+     * Cliente de Mercado Pago que usa la API en lugar del falso (p. ej. el real con un `fetch` inyectado para probar sus politicas).
+     * `world.provider` sigue siendo el falso: las pruebas lo siembran y, con este cliente, lo ignoran.
+     */
+    apiProvider?: MercadoPagoClient;
+  } = {},
 ): Promise<BillingWorld> {
   const h = await startAuthHarness();
   const provider = new FakeMercadoPagoClient();
@@ -105,7 +114,7 @@ export async function startBillingWorld(
     undefined,
     {
       billing: {
-        provider,
+        provider: options.apiProvider ?? provider,
         webhookSecrets: [webhookSecret],
         ...(options.billing ? { config: options.billing } : {}),
       },

@@ -65,7 +65,22 @@ export function createPendingService(deps: PendingServiceDeps) {
    * y la inmobiliaria quedaria sin facturacion; ademas el soporte de `auto_recurring.end_date` en `PUT /preapproval` esta sin
    * verificar contra el sandbox.
    */
-  async function cancelSupersededCurrent(tenantId: string, currentProviderId: string) {
+  async function cancelSupersededCurrent(
+    tenantId: string,
+    subscriptionId: string,
+    currentProviderId: string,
+  ) {
+    // PRIMERO se recuerda el id (antes de pedir la baja): el `cancelled` que Mercado Pago manda de eco no debe tomarse por una baja
+    // propia (D43.7), llegue antes o despues de que la fila apunte a la preaprobacion nueva. Condicional: solo si sigue siendo la vigente.
+    await withTenantContext(sequelize, tenantId, async () => {
+      await SubscriptionModel.update(
+        { supersededProviderSubscriptionId: currentProviderId },
+        {
+          where: { tenantId, id: subscriptionId, providerSubscriptionId: currentProviderId },
+          transaction: requireContext().transaction,
+        },
+      );
+    });
     try {
       const remote = await provider.getSubscription(currentProviderId);
       if (remote === null || remote.status === "cancelled") return;
@@ -83,22 +98,46 @@ export function createPendingService(deps: PendingServiceDeps) {
     }
   }
 
+  /**
+   * La vigente fue cancelada por la API (reemplazada por un cambio programado) y la nueva tambien se cancelo o se descarto: no
+   * queda ninguna preaprobacion activa y nadie cobra despues del periodo pagado. La API NO rearma el cobro (no esta en D43): avisa
+   * al equipo (texto fijo) y la inmobiliaria regulariza con un checkout nuevo al vencer el periodo (`past_due`, D43.7).
+   */
+  async function raiseNoActive(tenantId: string): Promise<void> {
+    logger?.warn({}, "billing: no queda ninguna preaprobacion activa");
+    await errorLog?.recordError({
+      source: "api",
+      errorType: "BillingNoActiveProviderSubscription",
+      message:
+        "Una inmobiliaria quedo sin ninguna preaprobacion activa en Mercado Pago (la vigente se cancelo al autorizarse un cambio programado y el cambio se cancelo): no habra cobro automatico al terminar el periodo pagado; debera regularizar con un checkout nuevo",
+      route: "billing:preapproval-webhook",
+      tenantId,
+    });
+  }
+
   async function clearPending(tenantId: string, subscriptionId: string, providerId: string) {
     return withTenantContext(sequelize, tenantId, async () => {
-      const [updated] = await SubscriptionModel.update(
-        {
-          pendingPlanId: null,
-          pendingProviderSubscriptionId: null,
-          pendingPriceSnapshot: null,
-          pendingBillingCycle: null,
-        },
-        {
-          // Condicional: solo si sigue siendo ESA preaprobacion pendiente (un checkout nuevo no se pisa).
-          where: { tenantId, id: subscriptionId, pendingProviderSubscriptionId: providerId },
-          transaction: requireContext().transaction,
-        },
-      );
-      return updated > 0;
+      const { transaction } = requireContext();
+      const sub = await SubscriptionModel.findOne({
+        where: { tenantId, id: subscriptionId },
+        lock: transaction.LOCK.UPDATE,
+        transaction,
+      });
+      // Condicional: solo si sigue siendo ESA preaprobacion pendiente (un checkout nuevo no se pisa).
+      if (!sub || sub.pendingProviderSubscriptionId !== providerId) {
+        return { cleared: false, noActive: false };
+      }
+      sub.pendingPlanId = null;
+      sub.pendingProviderSubscriptionId = null;
+      sub.pendingPriceSnapshot = null;
+      sub.pendingBillingCycle = null;
+      await sub.save({ transaction });
+      return {
+        cleared: true,
+        noActive:
+          sub.supersededProviderSubscriptionId !== null &&
+          sub.supersededProviderSubscriptionId === sub.providerSubscriptionId,
+      };
     });
   }
 
@@ -122,7 +161,13 @@ export function createPendingService(deps: PendingServiceDeps) {
         });
         const sub = await SubscriptionModel.findOne({
           where: { tenantId },
-          attributes: ["id", "tenantId", "providerSubscriptionId", "pendingProviderSubscriptionId"],
+          attributes: [
+            "id",
+            "tenantId",
+            "providerSubscriptionId",
+            "pendingProviderSubscriptionId",
+            "supersededProviderSubscriptionId",
+          ],
           transaction,
         });
         return {
@@ -135,6 +180,12 @@ export function createPendingService(deps: PendingServiceDeps) {
           subscriptionId: sub?.id ?? null,
           pendingProviderId: sub?.pendingProviderSubscriptionId ?? null,
           currentProviderId: sub?.providerSubscriptionId ?? null,
+          // La vigente ya cancelada por la API y sin cambio pendiente: no queda ningun cobro automatico.
+          noActive:
+            !!sub &&
+            sub.pendingProviderSubscriptionId === null &&
+            sub.supersededProviderSubscriptionId !== null &&
+            sub.supersededProviderSubscriptionId === sub.providerSubscriptionId,
         };
       });
 
@@ -175,12 +226,16 @@ export function createPendingService(deps: PendingServiceDeps) {
       if (state.pendingProviderId && state.subscriptionId) {
         const remote = await provider.getSubscription(state.pendingProviderId);
         if (remote === null || remote.status === "cancelled") {
-          if (await clearPending(tenantId, state.subscriptionId, state.pendingProviderId)) {
-            summary.preapprovalsCleared += 1;
-          }
+          const cleared = await clearPending(
+            tenantId,
+            state.subscriptionId,
+            state.pendingProviderId,
+          );
+          if (cleared.cleared) summary.preapprovalsCleared += 1;
+          if (cleared.noActive) await raiseNoActive(tenantId);
         } else if (remote.status === "authorized") {
           if (state.currentProviderId && state.currentProviderId !== state.pendingProviderId) {
-            await cancelSupersededCurrent(tenantId, state.currentProviderId);
+            await cancelSupersededCurrent(tenantId, state.subscriptionId, state.currentProviderId);
           }
           const since = new Date(now.getTime() - config.reconcileLookbackDays * DAY_MS);
           const found = await provider.searchPayments({
@@ -193,6 +248,9 @@ export function createPendingService(deps: PendingServiceDeps) {
           }
         }
       }
+
+      // 3b. Sin ninguna preaprobacion activa (cobro no rearmado: se avisa en cada pasada; el registro de errores agrupa).
+      else if (state.noActive) await raiseNoActive(tenantId);
 
       // 4. Monto de la preaprobacion tras un upgrade.
       await payments.syncProviderAmount(tenantId);
@@ -221,6 +279,7 @@ export function createPendingService(deps: PendingServiceDeps) {
       }
       const providerId = remote.providerSubscriptionId;
       let supersededId: string | null = null;
+      let noActive = false;
       const outcome = await withTenantContext(sequelize, ref.tenantId, async () => {
         const { transaction } = requireContext();
         const sub = await SubscriptionModel.findOne({
@@ -246,8 +305,13 @@ export function createPendingService(deps: PendingServiceDeps) {
             sub.pendingPriceSnapshot = null;
             sub.pendingBillingCycle = null;
             await sub.save({ transaction });
+            noActive =
+              sub.supersededProviderSubscriptionId !== null &&
+              sub.supersededProviderSubscriptionId === sub.providerSubscriptionId;
             return "cleared" as const;
           }
+          // Eco de la baja que pidio la propia API (la vigente reemplazada por un cambio programado): no es una baja de Mercado Pago.
+          if (sub.supersededProviderSubscriptionId === providerId) return "ignored" as const;
           if (sub.providerSubscriptionId === providerId && sub.providerCancelledAt === null) {
             sub.providerCancelledAt = clock.now();
             await sub.save({ transaction });
@@ -267,8 +331,9 @@ export function createPendingService(deps: PendingServiceDeps) {
         return "ignored" as const;
       });
       if (outcome === "superseded" && supersededId !== null) {
-        await cancelSupersededCurrent(ref.tenantId, supersededId);
+        await cancelSupersededCurrent(ref.tenantId, ref.subscriptionId, supersededId);
       }
+      if (outcome === "cleared" && noActive) await raiseNoActive(ref.tenantId);
       if (outcome === "marked") {
         await errorLog?.recordError({
           source: "api",

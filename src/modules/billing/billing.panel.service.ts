@@ -159,6 +159,10 @@ export function createBillingPanelService(deps: BillingPanelServiceDeps) {
       const priceMap = await pricesByPlan(all.map((plan) => plan.id));
       const charges = await chargeDtos(all);
       const charging = tenant.status === "active" || tenant.status === "provisioning";
+      const noAutomaticCharge =
+        sub.pendingProviderSubscriptionId === null &&
+        sub.supersededProviderSubscriptionId !== null &&
+        sub.supersededProviderSubscriptionId === sub.providerSubscriptionId;
       const dto: BillingSubscriptionDto = {
         plan: toPlanDtoFromRow(current, priceMap.get(current.id)),
         status: sub.status,
@@ -168,7 +172,12 @@ export function createBillingPanelService(deps: BillingPanelServiceDeps) {
         billingCycle: sub.billingCycle,
         paymentProvider: sub.paymentProvider,
         currentPeriodEnd: periodEnd,
-        nextCharge: periodEnd && charging ? { day: addDays(periodEnd, 1), price } : null,
+        // Sin ninguna preaprobacion activa (la vigente la cancelo la API al autorizarse un cambio programado y despues se cancelo el
+        // cambio) no habra cobro automatico: no se promete un proximo cobro; al vencer el periodo rige la mora (D43.7) y se regulariza.
+        nextCharge:
+          periodEnd && charging && !noAutomaticCharge
+            ? { day: addDays(periodEnd, 1), price }
+            : null,
         overdue: buildBillingOverdue({
           status: tenant.status,
           currentPeriodEnd: periodEnd,
