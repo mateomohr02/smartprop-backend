@@ -282,6 +282,17 @@ export const BILLING_CASES: Record<string, RouteCase> = {
 
 /** D43 · backoffice de la configuracion (rutas `admin`). */
 export const BILLING_ADMIN_CASES: Record<string, RouteCase> = {
+  // Catalogo global (sin datos de tenant): trae los planes con sus aranceles y nunca un dato de A ni de B.
+  "GET /api/v1/admin/plans": {
+    kind: "admin",
+    expectMarkers: (world) => [world.seed.plans.premium, "setupCallAmount"],
+    forbidMarkers: (world) => [
+      world.seed.a.id,
+      world.seed.b.id,
+      world.seed.a.chargeId,
+      world.seed.b.chargeId,
+    ],
+  } satisfies AdminCase,
   "GET /api/v1/admin/tenants/:id/charges": {
     kind: "admin",
     params: (world) => ({ id: world.seed.a.id }),
