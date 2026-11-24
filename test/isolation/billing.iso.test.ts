@@ -197,7 +197,7 @@ describe("aislamiento · planes, suscripciones, features y pagos (M8-02, D24)", 
     });
 
     it("un tenant no puede tocar la suscripcion, los pagos ni las features de otro (0 filas, 42501 o 23503)", async () => {
-      await inContext(app, { tenantId: seed.a.id }, async (c) => {
+      await inContext(app, { tenantId: seed.a.id, paymentWriter: true }, async (c) => {
         const sub = await c.query(
           `UPDATE "Subscription" SET "status" = 'canceled' WHERE "id" = $1`,
           [seed.b.subscriptionId],
@@ -209,7 +209,7 @@ describe("aislamiento · planes, suscripciones, features y pagos (M8-02, D24)", 
         expect(pay.rowCount).toBe(0);
       });
       // Un pago de A colgado de la suscripcion de B: lo frena RLS (WITH CHECK) o la FK compuesta.
-      await inContext(app, { tenantId: seed.a.id }, (c) =>
+      await inContext(app, { tenantId: seed.a.id, paymentWriter: true }, (c) =>
         expectSqlState(
           c.query(
             `INSERT INTO "Payment" ("tenantId","subscriptionId","providerPaymentId","status","amount","appliedKey")
@@ -219,7 +219,7 @@ describe("aislamiento · planes, suscripciones, features y pagos (M8-02, D24)", 
           "23503",
         ),
       );
-      await inContext(app, { tenantId: seed.a.id }, (c) =>
+      await inContext(app, { tenantId: seed.a.id, paymentWriter: true }, (c) =>
         expectSqlState(
           c.query(
             `INSERT INTO "Payment" ("tenantId","subscriptionId","providerPaymentId","status","amount","appliedKey")
@@ -269,7 +269,7 @@ describe("aislamiento · planes, suscripciones, features y pagos (M8-02, D24)", 
     });
 
     it("el id de pago del proveedor es unico: repetirlo (aun de otro tenant) lo frena la base", async () => {
-      await inContext(app, { tenantId: seed.a.id }, (c) =>
+      await inContext(app, { tenantId: seed.a.id, paymentWriter: true }, (c) =>
         expectSqlState(
           c.query(
             `INSERT INTO "Payment" ("tenantId","subscriptionId","providerPaymentId","status","amount","appliedKey")

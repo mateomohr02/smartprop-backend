@@ -98,6 +98,7 @@ describe("D43 · endurecimiento del cobro (Postgres real)", () => {
       providerAmountTarget: number | null;
       providerAmountPrevious: number | null;
       providerAmountTargetSince: Date | null;
+      providerAmountPushed: number[] | null;
       priceSnapshot: number;
       currentPeriodEnd: string;
     };
@@ -510,17 +511,62 @@ describe("D43 · endurecimiento del cobro (Postgres real)", () => {
     });
   });
 
-  describe("10 · concurrencia (dos requests a la vez contra Postgres real)", () => {
-    it("dos webhooks del MISMO pago en paralelo: se aplica una sola vez", async () => {
+  describe("10 · concurrencia: el entrelazado se FUERZA con un bloqueo real (sin depender de la suerte)", () => {
+    const send = (test: request.Test): Promise<request.Response> =>
+      new Promise((resolve, reject) => {
+        test.end((error, response) => (error ? reject(error) : resolve(response)));
+      });
+    const waitUntilBlocked = async (expected: number): Promise<void> => {
+      for (let attempt = 0; attempt < 500; attempt += 1) {
+        if ((await w.blockedBackends()) === expected) return;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      throw new Error(`se esperaban ${String(expected)} conexiones bloqueadas y no se alcanzaron`);
+    };
+    /**
+     * Una conexion APARTE toma el bloqueo `lockSql` y lo retiene. Se lanza `first`, se espera (con `pg_stat_activity`) a que quede
+     * bloqueada, se lanza `second` y se espera a que tambien lo este; recien entonces se libera. Postgres concede el bloqueo en
+     * orden de llegada: `first` va primero, `second` despues, siempre en ese orden.
+     */
+    const raceBehindLock = async (
+      lockSql: string,
+      params: unknown[],
+      first: () => request.Test,
+      second: () => request.Test,
+    ): Promise<[request.Response, request.Response]> => {
+      const locker = await w.h.pg.connect("migrator");
+      try {
+        await locker.query("BEGIN");
+        await locker.query(lockSql, params);
+        const one = send(first());
+        await waitUntilBlocked(1);
+        const two = send(second());
+        await waitUntilBlocked(2);
+        await locker.query("COMMIT");
+        return [await one, await two];
+      } finally {
+        await locker.query("ROLLBACK").catch(() => undefined);
+        await locker.end();
+      }
+    };
+    const lockSubscription = (tenant: "a" | "b") => ({
+      sql: `SELECT "id" FROM "Subscription" WHERE "tenantId" = $1 FOR UPDATE`,
+      params: [w.tenantId[tenant]],
+    });
+
+    it("dos webhooks del MISMO pago: el primero lo aplica, el segundo es duplicado y queda una sola fila", async () => {
       await w.seedProviderSubscription("a", "2026-12-20");
       const payment = await w.paymentFor("a");
       w.provider.setPayment(payment);
-      const [one, two] = await Promise.all([
-        w.webhook(payment.providerPaymentId),
-        w.webhook(payment.providerPaymentId),
-      ]);
+      const lock = lockSubscription("a");
+      const [one, two] = await raceBehindLock(
+        lock.sql,
+        lock.params,
+        () => w.webhook(payment.providerPaymentId),
+        () => w.webhook(payment.providerPaymentId),
+      );
       expect([one.status, two.status]).toEqual([200, 200]);
-      expect([outcome(one), outcome(two)].sort()).toEqual(["applied", "duplicate"]);
+      expect([outcome(one), outcome(two)]).toEqual(["applied", "duplicate"]);
       const rows = (await w.payments("a")).filter(
         (p) => p.providerPaymentId === payment.providerPaymentId,
       );
@@ -528,7 +574,7 @@ describe("D43 · endurecimiento del cobro (Postgres real)", () => {
       expect(await alerts()).toEqual([]);
     });
 
-    it("dos webhooks del mismo pago de un prorrateo en paralelo: el cobro se paga y el plan cambia una sola vez", async () => {
+    it("dos webhooks del mismo pago de un prorrateo: el cobro se paga y el plan cambia una sola vez", async () => {
       await w.seedProviderSubscription("b", "2026-11-21");
       const dto = CheckoutResultResponseSchema.parse(
         (await checkout("ownerB", { planSlug: "premium" }).expect(201)).body,
@@ -536,19 +582,25 @@ describe("D43 · endurecimiento del cobro (Postgres real)", () => {
       if (dto.kind !== "proration") throw new Error("prorrateo");
       const payment = chargePayment(dto.chargeId);
       w.provider.setPayment(payment);
-      const [one, two] = await Promise.all([
-        w.webhook(payment.providerPaymentId),
-        w.webhook(payment.providerPaymentId),
-      ]);
-      expect([outcome(one), outcome(two)].sort()).toEqual(["applied", "duplicate"]);
+      const lock = lockSubscription("b");
+      const [one, two] = await raceBehindLock(
+        lock.sql,
+        lock.params,
+        () => w.webhook(payment.providerPaymentId),
+        () => w.webhook(payment.providerPaymentId),
+      );
+      expect([outcome(one), outcome(two)]).toEqual(["applied", "duplicate"]);
       expect((await w.payments("b")).filter((p) => p.chargeId === dto.chargeId)).toHaveLength(1);
       expect((await charges("b"))[0]).toMatchObject({ status: "paid" });
+      expect((await w.subscription("b")).planId).toBe(w.h.seed.plans.premium);
     });
 
-    it("el webhook del pago del prorrateo contra DELETE /billing/pending-change: sin interbloqueo y con un unico estado final coherente", async () => {
-      for (let round = 0; round < 3; round += 1) {
-        await w.reset();
-        await w.signInRoot();
+    it.each([
+      ["el webhook llega primero", true],
+      ["la cancelacion llega primero", false],
+    ] as const)(
+      "webhook del pago del prorrateo contra DELETE /billing/pending-change (%s): sin interbloqueo y con un estado final coherente",
+      async (_label, webhookFirst) => {
         await w.seedProviderSubscription("b", "2026-11-21");
         const dto = CheckoutResultResponseSchema.parse(
           (await checkout("ownerB", { planSlug: "premium" }).expect(201)).body,
@@ -556,73 +608,173 @@ describe("D43 · endurecimiento del cobro (Postgres real)", () => {
         if (dto.kind !== "proration") throw new Error("prorrateo");
         const payment = chargePayment(dto.chargeId);
         w.provider.setPayment(payment);
-        const [hook, cancel] = await Promise.all([
-          w.webhook(payment.providerPaymentId),
-          cancelPending("ownerB"),
-        ]);
-        expect(hook.status, `webhook ronda ${String(round)}`).toBe(200);
-        expect([200, 404], `cancelar ronda ${String(round)}`).toContain(cancel.status);
+        const hook = () => w.webhook(payment.providerPaymentId);
+        const cancel = () => cancelPending("ownerB");
+        const lock = lockSubscription("b");
+        const [a, b] = await raceBehindLock(
+          lock.sql,
+          lock.params,
+          webhookFirst ? hook : cancel,
+          webhookFirst ? cancel : hook,
+        );
+        const [hookRes, cancelRes] = webhookFirst ? [a, b] : [b, a];
         const [charge] = await charges("b");
         const sub = await w.subscription("b");
-        if (charge!.status === "paid") {
+        expect(hookRes.status).toBe(200);
+        if (webhookFirst) {
           // Gano el pago: el plan cambio y ya no habia nada que cancelar.
-          expect(outcome(hook)).toBe("applied");
-          expect(cancel.status).toBe(404);
+          expect(outcome(hookRes)).toBe("applied");
+          expect(cancelRes.status).toBe(404);
+          expect(charge).toMatchObject({ status: "paid" });
           expect(sub.planId).toBe(w.h.seed.plans.premium);
         } else {
-          // Gano la cancelacion: el pago queda registrado y retenido (devolucion manual), el plan no cambia.
-          expect(charge!.status).toBe("canceled");
-          expect(cancel.status).toBe(200);
-          expect(outcome(hook)).toBe("anomaly");
+          // Gano la cancelacion: el pago queda registrado y retenido (devolucion manual) y el plan no cambia.
+          expect(cancelRes.status).toBe(200);
+          expect(outcome(hookRes)).toBe("anomaly");
+          expect(charge).toMatchObject({ status: "canceled" });
           expect(sub.planId).toBe(w.h.seed.plans.base);
           expect(await alerts()).toContain("BillingChargeClosed");
         }
-      }
-    });
+      },
+    );
 
-    it("el webhook del pago de la configuracion contra regenerarla: nunca quedan dos cobros activos ni un pago sobre uno cancelado", async () => {
-      for (let round = 0; round < 3; round += 1) {
-        await w.reset();
-        await w.signInRoot();
+    it.each([
+      ["el webhook llega primero", true],
+      ["la regeneracion llega primero", false],
+    ] as const)(
+      "webhook del pago de la configuracion contra regenerarla (%s): nunca dos cobros activos ni un pago aplicado a uno cancelado",
+      async (_label, webhookFirst) => {
         await withoutSetup("b");
         const first = ChargeResponseSchema.parse(
           (await createSetup("b", "base", "list")).body,
         ).data!;
         const payment = chargePayment(first.id);
         w.provider.setPayment(payment);
-        const [hook, regenerate] = await Promise.all([
-          w.webhook(payment.providerPaymentId),
-          createSetup("b", "premium", "call"),
-        ]);
-        expect(hook.status).toBe(200);
-        expect([201, 409]).toContain(regenerate.status);
+        const hook = () => w.webhook(payment.providerPaymentId);
+        const regenerate = () => createSetup("b", "premium", "call");
+        const [a, b] = await raceBehindLock(
+          `SELECT "id" FROM "Charge" WHERE "id" = $1 FOR UPDATE`,
+          [first.id],
+          webhookFirst ? hook : regenerate,
+          webhookFirst ? regenerate : hook,
+        );
+        const [hookRes, regenerateRes] = webhookFirst ? [a, b] : [b, a];
         const rows = await charges("b");
-        const paid = rows.filter((c) => c.status === "paid");
-        expect(rows.filter((c) => c.status === "pending").length).toBeLessThanOrEqual(1);
-        expect(paid.length).toBeLessThanOrEqual(1);
-        if (paid.length === 1) {
-          // Gano el pago: no se genero otro link.
-          expect(paid[0]!.id).toBe(first.id);
-          expect(outcome(hook)).toBe("applied");
-          expect(regenerate.status).toBe(409);
-          expect(rows).toHaveLength(1);
+        expect(hookRes.status).toBe(200);
+        if (webhookFirst) {
+          // Gano el pago: la configuracion queda paga, regenerar es 409 y no se creo otro link.
+          expect(outcome(hookRes)).toBe("applied");
+          expect(regenerateRes.status).toBe(409);
+          expect(rows.map((c) => [c.id, c.status])).toEqual([[first.id, "paid"]]);
+          expect(w.provider.callsTo("createPreference")).toHaveLength(1);
         } else {
-          // Gano la regeneracion: el primero quedo cancelado, el pago retenido y hay un cobro pendiente nuevo.
-          expect(regenerate.status).toBe(201);
-          expect(outcome(hook)).toBe("anomaly");
+          // Gano la regeneracion: el primero quedo cancelado, su pago retenido y hay un cobro pendiente nuevo.
+          expect(regenerateRes.status).toBe(201);
+          expect(outcome(hookRes)).toBe("anomaly");
           expect(rows.map((c) => c.status).sort()).toEqual(["canceled", "pending"]);
+          expect(rows.find((c) => c.id === first.id)?.status).toBe("canceled");
+          expect(await alerts()).toContain("BillingChargeClosed");
         }
-      }
-    });
+      },
+    );
 
-    it("dos checkouts de upgrade del mismo tenant a la vez: uno crea el prorrateo y el otro recibe 409 (un cambio por vez)", async () => {
-      const [one, two] = await Promise.all([
-        checkout("ownerB", { planSlug: "premium" }),
-        checkout("ownerB", { planSlug: "premium" }),
-      ]);
-      expect([one.status, two.status].sort()).toEqual([201, 409]);
+    it("dos checkouts de upgrade del mismo tenant: el primero crea el prorrateo y el segundo recibe 409 PENDING_CHANGE_EXISTS", async () => {
+      const lock = lockSubscription("b");
+      const [one, two] = await raceBehindLock(
+        lock.sql,
+        lock.params,
+        () => checkout("ownerB", { planSlug: "premium" }),
+        () => checkout("ownerB", { planSlug: "premium" }),
+      );
+      expect([one.status, two.status]).toEqual([201, 409]);
+      expect(two.body.code).toBe("PENDING_CHANGE_EXISTS");
       expect((await charges("b")).filter((c) => c.status === "pending")).toHaveLength(1);
       expect(w.provider.callsTo("createPreference")).toHaveLength(1);
+    });
+
+    it("dos upgrades con el PUT del primero EN VUELO: el cobro por el monto que salio en ese PUT, el previo y el objetivo vigente se aceptan; otro no", async () => {
+      await upgradeWithMark(); // previo 111100, objetivo 111150
+      // El segundo upgrade (Premium -> Pro, otra diferencia chica) llega mientras el PUT del primero esta en el proveedor.
+      await w.setMonthlyPrice("pro", 111_200);
+      await w.q(`UPDATE "Plan" SET "isSellable" = true WHERE "slug" = 'pro'`);
+      let reached!: () => void;
+      const reachedPut = new Promise<void>((resolve) => {
+        reached = resolve;
+      });
+      let proceed!: () => void;
+      const proceedPut = new Promise<void>((resolve) => {
+        proceed = resolve;
+      });
+      w.provider.beforeUpdateSubscriptionAmount = async () => {
+        reached();
+        await proceedPut;
+      };
+      const inFlight = poll(); // empuja 111150 y queda esperando en el proveedor
+      await reachedPut;
+      expect((await mark()).providerAmountPushed).toEqual([111_150]); // constancia ANTES de llamar
+      await checkout("ownerB", { planSlug: "pro" }).expect(201);
+      expect(await mark()).toMatchObject({
+        providerAmountTarget: 111_200,
+        providerAmountPrevious: 111_100, // el de antes de la primera marca, no el del segundo upgrade
+        providerAmountPushed: [111_150],
+        priceSnapshot: 111_200,
+      });
+      proceed();
+      await inFlight;
+      w.provider.beforeUpdateSubscriptionAmount = null;
+      // El PUT de 111150 termino pero el objetivo ya es otro: la marca NO se limpia.
+      expect((await mark()).providerAmountTarget).toBe(111_200);
+
+      await w.seedProviderSubscription("b", "2026-12-21");
+      for (const amount of [111_100, 111_150, 111_200]) {
+        expect(outcome(await w.deliver(await w.paymentFor("b", { amount }))), String(amount)).toBe(
+          "applied",
+        );
+      }
+      expect(outcome(await w.deliver(await w.paymentFor("b", { amount: 150_000 })))).toBe(
+        "anomaly",
+      );
+      // El cron empuja el objetivo y se limpia todo: ya solo vale el precio vigente.
+      await poll();
+      expect(await mark()).toMatchObject({
+        providerAmountTarget: null,
+        providerAmountPrevious: null,
+        providerAmountPushed: null,
+      });
+      expect(outcome(await w.deliver(await w.paymentFor("b", { amount: 111_150 })))).toBe(
+        "anomaly",
+      );
+    });
+
+    it("el tope de 14 dias: pasado, el monto previo y los empujados se retienen como amount_mismatch con alerta", async () => {
+      await upgradeWithMark(); // previo 111100, objetivo 111150
+      w.provider.updateAmountRejects = true; // el PUT nunca se aplica
+      await w.q(
+        `UPDATE "Subscription" SET "providerAmountPushed" = ARRAY[111150] WHERE "tenantId" = $1`,
+        [w.tenantId.b],
+      );
+      await w.seedProviderSubscription("b", "2026-12-21");
+      // Justo a los 14 dias todavia vale.
+      w.h.clock.advance(14 * 24 * HOUR);
+      expect(outcome(await w.deliver(await w.paymentFor("b", { amount: 111_100 })))).toBe(
+        "applied",
+      );
+      expect(await alerts()).not.toContain("BillingAmountMismatch");
+      // Un instante despues, ni el previo ni el empujado: se registra retenido, sin efectos, y avisa.
+      w.h.clock.advance(HOUR);
+      const before = (await w.subscription("b")).currentPeriodEnd;
+      const late = await w.paymentFor("b", { amount: 111_100 });
+      const res = await w.deliver(late);
+      expect([res.status, outcome(res)]).toEqual([200, "anomaly"]);
+      expect(await alerts()).toContain("BillingAmountMismatch");
+      expect((await w.subscription("b")).currentPeriodEnd).toBe(before);
+      expect(
+        (await w.payments("b")).find((p) => p.providerPaymentId === late.providerPaymentId),
+      ).toMatchObject({ status: "approved", appliedKey: expect.stringContaining(":held") });
+      // El precio vigente (priceSnapshot) sigue valiendo siempre.
+      expect(outcome(await w.deliver(await w.paymentFor("b", { amount: 111_150 })))).toBe(
+        "applied",
+      );
     });
   });
 });

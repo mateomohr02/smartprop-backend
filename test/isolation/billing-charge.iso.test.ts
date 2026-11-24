@@ -187,7 +187,7 @@ describe("aislamiento · Charge (D43)", () => {
         expectSqlState(c.query(`DELETE FROM "Charge"`), "42501"),
       );
       // Pasa a paid solo con un pago aprobado del mismo monto (lo inserta el webhook antes, en el contexto del tenant).
-      await inContext(app, { tenantId: seed.b.id }, async (c) => {
+      await inContext(app, { tenantId: seed.b.id, paymentWriter: true }, async (c) => {
         await c.query(
           `INSERT INTO "Payment" ("tenantId","chargeId","providerPaymentId","status","amount","appliedKey")
            SELECT "tenantId","id",'mp-iso-edit','approved',500,'mp-iso-edit:approved'
@@ -307,13 +307,13 @@ describe("aislamiento · Charge (D43)", () => {
           ["approved", 500, "k4:approved:held"],
         ] as const
       ).entries()) {
-        await inContext(app, { tenantId: seed.b.id }, async (c) => {
+        await inContext(app, { tenantId: seed.b.id, paymentWriter: true }, async (c) => {
           await c.query(payment(status, amount, key, `mp-iso-bad-${String(index)}`));
           await expectSqlState(c.query(toPaid), "42501");
         });
       }
       // El aprobado de OTRO cobro del mismo tenant tampoco vale (el seed de A no se ve ni se puede colgar).
-      await inContext(app, { tenantId: seed.b.id }, async (c) => {
+      await inContext(app, { tenantId: seed.b.id, paymentWriter: true }, async (c) => {
         await c.query(
           `INSERT INTO "Payment" ("tenantId","chargeId","providerPaymentId","status","amount","appliedKey")
            VALUES ($1,$2,'mp-iso-otro','approved',500,'mp-iso-otro:approved')`,
@@ -322,7 +322,7 @@ describe("aislamiento · Charge (D43)", () => {
         await expectSqlState(c.query(toPaid), "42501");
       });
       // Con el pago aprobado, del mismo monto y no retenido, si.
-      await inContext(app, { tenantId: seed.b.id }, async (c) => {
+      await inContext(app, { tenantId: seed.b.id, paymentWriter: true }, async (c) => {
         await c.query(payment("approved", 500, "ok:approved", "mp-iso-ok-paid"));
         expect((await c.query(toPaid)).rowCount).toBe(1);
       });
@@ -380,8 +380,67 @@ describe("aislamiento · Charge (D43)", () => {
     );
   });
 
+  it("una request de tenant (sin app.payment_writer) NO inserta ni modifica un Payment: no puede inventar un pago aprobado ni pasar un cobro a paid (migracion 059)", async () => {
+    await migrator.query(NEW_PRORATION, [seed.b.id, seed.plans.premium, "pref-iso-forge"]);
+    try {
+      const [{ id: chargeId }] = (
+        await migrator.query<{ id: string }>(
+          `SELECT "id" FROM "Charge" WHERE "providerPreferenceId" = 'pref-iso-forge'`,
+        )
+      ).rows as [{ id: string }];
+      const forged = (status: string) =>
+        `INSERT INTO "Payment" ("tenantId","chargeId","providerPaymentId","status","amount","appliedKey")
+         VALUES ('${seed.b.id}','${chargeId}','mp-iso-forged','${status}',500,'mp-iso-forged:${status}')`;
+      // El contexto de un request (tenant plano): INSERT rechazado, sea cual sea el estado.
+      for (const status of ["approved", "pending", "refunded"]) {
+        await inContext(app, { tenantId: seed.b.id }, (c) =>
+          expectSqlState(c.query(forged(status)), "42501"),
+        );
+      }
+      // Sin pago no hay `paid`: el cobro sigue pendiente aunque lo intente en el mismo request.
+      await inContext(app, { tenantId: seed.b.id }, async (c) => {
+        await expectSqlState(c.query(forged("approved")), "42501");
+      });
+      await inContext(app, { tenantId: seed.b.id }, (c) =>
+        expectSqlState(
+          c.query(
+            `UPDATE "Charge" SET "status" = 'paid', "paidAt" = now() WHERE "providerPreferenceId" = 'pref-iso-forge'`,
+          ),
+          "42501",
+        ),
+      );
+      // UPDATE de estado, `appliedKey` o monto de un pago propio: 0 filas (la politica no lo deja ver para escribir).
+      await inContext(app, { tenantId: seed.b.id }, async (c) => {
+        for (const set of [`"status" = 'refunded'`, `"appliedKey" = 'otra'`, `"amount" = 1`]) {
+          const res = await c.query(`UPDATE "Payment" SET ${set} WHERE "id" = $1`, [
+            seed.b.paymentId,
+          ]);
+          expect(res.rowCount, set).toBe(0);
+        }
+        // Lee lo suyo (SELECT intacto).
+        expect(await countRows(c, "Payment")).toBe(1);
+      });
+      // system y superadmin tampoco escriben pagos, ni con la variable.
+      for (const role of ["system", "superadmin"] as const) {
+        await inContext(app, { role, paymentWriter: true }, async (c) => {
+          await expectSqlState(c.query(forged("approved")), "42501");
+        });
+      }
+      // Quien aplica pagos (webhook y cron) si, y solo en SU tenant.
+      await inContext(app, { tenantId: seed.b.id, paymentWriter: true }, async (c) => {
+        expect((await c.query(forged("approved"))).rowCount).toBe(1);
+      });
+      await inContext(app, { tenantId: seed.a.id, paymentWriter: true }, (c) =>
+        expectSqlState(c.query(forged("approved")), "42501"),
+      );
+    } finally {
+      await migrator.query(`DELETE FROM "Payment" WHERE "providerPaymentId" = 'mp-iso-forged'`);
+      await migrator.query(`DELETE FROM "Charge" WHERE "providerPreferenceId" = 'pref-iso-forge'`);
+    }
+  });
+
   it("un Payment pertenece a una suscripcion O a un cobro del MISMO tenant (CHECK y FK compuesta)", async () => {
-    await inContext(app, { tenantId: seed.a.id }, (c) =>
+    await inContext(app, { tenantId: seed.a.id, paymentWriter: true }, (c) =>
       expectSqlState(
         c.query(
           `INSERT INTO "Payment" ("tenantId","chargeId","providerPaymentId","status","amount","appliedKey")
@@ -391,7 +450,7 @@ describe("aislamiento · Charge (D43)", () => {
         "23503",
       ),
     );
-    await inContext(app, { tenantId: seed.a.id }, (c) =>
+    await inContext(app, { tenantId: seed.a.id, paymentWriter: true }, (c) =>
       expectSqlState(
         c.query(
           `INSERT INTO "Payment" ("tenantId","subscriptionId","chargeId","providerPaymentId","status","amount","appliedKey")
@@ -401,7 +460,7 @@ describe("aislamiento · Charge (D43)", () => {
         "23514",
       ),
     );
-    await inContext(app, { tenantId: seed.a.id }, (c) =>
+    await inContext(app, { tenantId: seed.a.id, paymentWriter: true }, (c) =>
       expectSqlState(
         c.query(
           `INSERT INTO "Payment" ("tenantId","providerPaymentId","status","amount","appliedKey")
@@ -411,7 +470,7 @@ describe("aislamiento · Charge (D43)", () => {
         "23514",
       ),
     );
-    await inContext(app, { tenantId: seed.a.id }, async (c) => {
+    await inContext(app, { tenantId: seed.a.id, paymentWriter: true }, async (c) => {
       const ok = await c.query(
         `INSERT INTO "Payment" ("tenantId","chargeId","providerPaymentId","status","amount","appliedKey")
          VALUES ($1,$2,'mp-iso-ok','approved',1,'k')`,
