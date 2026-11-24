@@ -43,6 +43,16 @@ describe("toChargeDto · el link solo sale con el cobro pendiente Y vigente (rel
     expect(proration).toMatchObject({ kind: "proration", priceVariant: null, planSlug: "premium" });
   });
 
+  it("paymentInProgress solo se informa con el cobro pendiente (false por defecto); en otro estado se omite", () => {
+    expect(toChargeDto(row(), "base", NOW).paymentInProgress).toBe(false);
+    expect(toChargeDto(row(), "base", NOW, true).paymentInProgress).toBe(true);
+    for (const status of ["paid", "expired", "canceled", "waived"] as const) {
+      const extra = status === "paid" ? { paidAt: NOW } : {};
+      const dto = toChargeDto(row({ status, ...extra }), "base", NOW, true);
+      expect(dto, status).not.toHaveProperty("paymentInProgress");
+    }
+  });
+
   it("un link guardado que no es de Mercado Pago no sale (el DTO lo rechaza)", () => {
     expect(() =>
       toChargeDto(row({ checkoutUrl: "https://evil.example.com/pay" }), "base", NOW),

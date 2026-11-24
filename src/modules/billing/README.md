@@ -51,24 +51,67 @@ La integración está en `src/integrations/mercadopago` (interfaz `MercadoPagoCl
 | `POST /admin/tenants/:id/setup-charge` `{planId, variant}` | superadmin    | Monto = `Plan.setupListAmount`/`setupCallAmount` del servidor; vence a 48 h (`call`) o 7 días (`list`); cancela y vence el anterior. 422 plan inexistente/no vendible/sin `PlanPrice` mensual/arancel 0 o bajo `MIN_CHARGE_AMOUNT`; 409 si ya está paga o bonificada; 503 si MP falla. `AuditLog` `admin.charge.create` (ids y variante, sin monto ni link). |
 | `POST /admin/tenants/:id/setup-charge/waive` `{reason}`    | superadmin    | Pasa el pendiente a `waived` (o registra uno `waived` del plan vendible más bajo). El motivo vive **solo** en `Charge.waivedReason`; `AuditLog` `admin.charge.waive` lleva acción e id.                                                                                                                                                                      |
 | `GET /admin/tenants/:id/charges`                           | superadmin    | Cobros del tenant.                                                                                                                                                                                                                                                                                                                                           |
+| `GET /admin/plans`                                         | superadmin    | Planes con `id`, `setupListAmount` **y** `setupCallAmount` y precios por ciclo (`AdminPlanListResponseSchema`): es de donde el backoffice toma el `planId` del cobro de configuración. El precio «en llamada» **no** sale nunca por `GET /billing/plans` (panel). Dueño/agente de un tenant: 403; sin sesión: 401.                                           |
 | `GET /billing/charges`                                     | dueño y admin | Cobros propios (es lo que ve P8 antes de que exista la suscripción: `GET /billing/subscription` sigue siendo 404 hasta el primer pago).                                                                                                                                                                                                                      |
-| `DELETE /billing/pending-change`                           | dueño y admin | Cancela el prorrateo (vence su link) o el cambio programado/regularización (cancela la preaprobación pendiente). 404 si no hay. Respuesta `{ canceled: "proration" \| "subscription" }`.                                                                                                                                                                     |
+| `DELETE /billing/pending-change`                           | dueño y admin | Cancela el prorrateo (vence su link) o el cambio programado/regularización (cancela la preaprobación pendiente). 404 si no hay. Respuesta `{ canceled: "proration" \| "subscription" }` (`CancelPendingChangeResponseSchema`).                                                                                                                               |
 | `POST /billing/checkout` `{planSlug, billingCycle?}`       | dueño y admin | Ver reglas. Respuesta `CheckoutResultDto` (`subscription`, `proration`, `scheduled`, `applied`).                                                                                                                                                                                                                                                             |
 
 ### Reglas del checkout
 
 - **Alta** (sin suscripción confirmada): exige configuración `paid`/`waived` (409 `SETUP_REQUIRED`); preaprobación con la frecuencia del ciclo y el precio de `PlanPrice`.
 - **Regularizar** (`past_due`, `blocked` o período ya vencido): cualquier plan y ciclo vendible (D24.6), sin exigir la configuración.
-- **Al día** (`classifyPlanChange`): mismo plan y ciclo = 409; **upgrade** = `computeProration` con el precio del plan nuevo en el ciclo **actual**, el `priceSnapshot` actual, el período (`billingPeriodStart`/`currentPeriodEnd`) y el día del tenant con el `Clock`; `>= MIN_CHARGE_AMOUNT` crea un `Charge` + preferencia de 48 h (`proration`), por debajo rige ya (`applied`) y se empuja el monto a MP. Un resultado que no sea un entero finito `>= 0` es un error del servidor, **nunca** un upgrade gratis. **Downgrade o cambio de ciclo** = preaprobación nueva desde el día siguiente al fin del período (`scheduled`). **Upgrade + cambio de ciclo** = 422 (un cambio por vez). Con un prorrateo o un cambio programado pendiente = 409 (se cancela con `DELETE /billing/pending-change`).
-- Al acreditarse el prorrateo cambian plan, features y `priceSnapshot` (=`Charge.targetAmount`) en el acto y `Subscription.providerAmountTarget` queda puesto hasta que `PUT /preapproval/{id}` responda (inmediato, y luego el cron: idempotente, reintentable). **Desvío:** no hay un tipo de job nuevo en `OUTBOX_JOB_TYPES` (vive en `packages/shared`), así que el reintento usa esa marca durable en lugar de una fila de outbox.
+- **Al día** (`classifyPlanChange`): mismo plan y ciclo = 409; **upgrade** = `computeProration` con el precio del plan nuevo en el ciclo **actual**, el `priceSnapshot` actual, el período (`billingPeriodStart`/`currentPeriodEnd`) y el día del tenant con el `Clock`; `>= MIN_CHARGE_AMOUNT` crea un `Charge` + preferencia de 48 h (`proration`), por debajo rige ya (`applied`) y se empuja el monto a MP. Un resultado que no sea un entero finito `>= 0` es un error del servidor, **nunca** un upgrade gratis. **Downgrade o cambio de ciclo** = preaprobación nueva desde el día siguiente al fin del período (`scheduled`). **Upgrade + cambio de ciclo** = 422 (un cambio por vez). Con un prorrateo o un cambio programado pendiente = 409 `PENDING_CHANGE_EXISTS` (se cancela con `DELETE /billing/pending-change`; «el mismo plan» sigue siendo 409 `CONFLICT`). Regularizar con un prorrateo **vivo** tambien es 409 (un prorrateo vencido que el cron aun no cerro no bloquea).
+- Al acreditarse el prorrateo cambian plan, features y `priceSnapshot` (=`Charge.targetAmount`) en el acto y `Subscription.providerAmountTarget` queda puesto hasta que `PUT /preapproval/{id}` responda (inmediato, y luego el cron: idempotente, reintentable; ver "Marca del monto"). **Desvío (aprobado):** no hay un tipo de job nuevo en `OUTBOX_JOB_TYPES` (vive en `packages/shared`), así que el reintento usa esa marca durable en lugar de una fila de outbox.
 
 ### Aplicación de pagos `chg:`
 
 `applyProviderPayment` despacha por `external_reference`: `chg:<uuid>` ubica el tenant **por el cobro** (lectura puntual de `system`), nunca por el pago. Solo `approved` cambia estados. Se retiene (`:held`, sin efectos, con alerta de devolución manual en `ErrorLog`) un aprobado con: monto o moneda distintos (exacto), cobro no `pending` (pagado, vencido, cancelado, bonificado), pago iniciado **después** del vencimiento del link, tenant cancelado/purgado, configuración ya cerrada por otro cobro, o prorrateo desactualizado (cambió el plan/ciclo). Un ticket pagado **antes** del vencimiento y acreditado después sí se aplica mientras el cobro siga `pending`. Un pago con preaprobación y referencia `chg:`, o un cobro desconocido aprobado, es anomalía sin efectos. Idempotencia por `(provider, providerPaymentId)` + `appliedKey`, con el `Charge` bloqueado (`FOR UPDATE`).
 
+### `ChargeDto.paymentInProgress`
+
+`true` en un cobro `pending` que tiene un `Payment` registrado en estado `pending` (lo que Mercado Pago informa como `pending` o `in_process`: un ticket de Rapipago o Pago Fácil sin acreditar). No hay un campo nuevo en la base: el webhook y el cron `billing-pending-poll` ya registran los pagos no aprobados **sin aplicar nada**; cuando el pago se aprueba (el cobro pasa a `paid`), se rechaza o se cancela, deja de contar. Solo se informa con el cobro `pending` (`false` si no hay pago en curso); en cualquier otro estado se omite. Sale en `GET /billing/charges`, `GET /billing/subscription` (`setup.charge` y `pendingCharges`) y `GET /admin/tenants/:id/charges` (`chargesWithPendingPayment`, lectura acotada por `tenantId`).
+
 ### Cron `billing-pending-poll` (cada `WORKER_BILLING_PENDING_POLL_INTERVAL_MS`, 10 min)
 
 `system` solo lista tenants; por tenant y en su transacción: busca los pagos de sus cobros `pending` (`chg:`), los aplica y vence los links vencidos (salvo un pago `pending` en MP: espera `pendingPaymentGraceDays` = 14); descarta preaprobaciones pendientes dadas de baja y aplica el pago de las autorizadas; reintenta el monto de la preaprobación. Con 2 réplicas lo protege el advisory lock de `cronTask`. La conciliación diaria incluye los `chg:` no cerrados por un pago.
+
+### Orden de locks (evita 40P01)
+
+Toda transaccion que toca mas de una de estas filas las bloquea (`FOR UPDATE`) **siempre en este orden**:
+
+1. `Tenant` (solo `setup` lo bloquea, con `FOR NO KEY UPDATE`: el INSERT de un `Payment` toma `FOR KEY SHARE` sobre el tenant y con `FOR UPDATE` se interbloqueaba con el webhook; y nada lo bloquea despues de una `Subscription` o un `Charge`; el ciclo L11 cambia `Tenant.status` con la suscripcion ya bloqueada, por eso el checkout **no** bloquea el tenant).
+2. `Subscription` del tenant.
+3. `Charge` de prorrateo pendiente.
+4. `Charge` de configuracion (`setup`).
+
+Quien lo cumple: `checkout` (suscripcion y despues el prorrateo pendiente, **antes** de llamar a Mercado Pago), `cancelPending` (idem), `applyChargeInTenant` (un `chg:` de prorrateo se identifica sin bloquear y, si lo es, bloquea la suscripcion antes que el cobro; el de configuracion solo bloquea su cobro) y `applyInTenant` (solo la suscripcion). `setup.create` y `setup.waive` bloquean el tenant y los `Charge` de configuracion **pendientes** en una sentencia aparte de la lectura de todos los de configuracion: con el rol del superadmin `SELECT ... FOR UPDATE` solo devuelve filas que tambien pasen su politica de UPDATE (solo `pending`), y la lectura posterior (otra sentencia, READ COMMITTED) ve lo que un webhook confirmo mientras se esperaba el bloqueo. Cada `UPDATE` de estado verifica que afecto una fila antes de auditar o crear nada.
+
+Llamadas a Mercado Pago: las que crean un link o una preaprobacion se hacen **con los bloqueos ya tomados**; si el guardado falla despues, el link se vence (`expireChargePreference`) o la preaprobacion se cancela (mejor esfuerzo). Un alta simultanea (dos checkouts sin fila `Subscription`) pierde el `UNIQUE (tenantId)`: 409 `CONFLICT` y se cancela la preaprobacion huerfana.
+
+### Marca del monto de la preaprobacion (`providerAmountTarget`)
+
+Tras un upgrade, `Subscription.providerAmountTarget` guarda el monto que la preaprobacion debe tener en Mercado Pago (no hay un job de outbox: es una marca durable que reintenta el cron `billing-pending-poll`; decision aprobada). Junto a ella (migracion 056) viven `providerAmountPrevious` (el monto con que se cobraba hasta ahora) y `providerAmountTargetSince` (desde cuando esta puesta). Reglas:
+
+- **Ventana del monto previo:** mientras la marca este activa, un pago `sub:` se acepta por `priceSnapshot` **o** por `providerAmountPrevious` (Mercado Pago sigue cobrando el viejo si el PUT no se aplico). Sin marca, o en un cambio pendiente, solo vale el monto esperado. Un tercer monto sigue siendo `amount_mismatch`.
+- **No se intenta el PUT** si `providerCancelledAt` esta puesto, o si `GET /preapproval/{id}` no devuelve `authorized` (pausada, cancelada, pendiente o desconocida): el cron lo reintenta cuando vuelva a estarlo. Un rechazo definitivo del PUT alerta en cada intento.
+- **Se limpia** (las tres columnas) al sincronizar, o cuando una preaprobacion nueva pasa a ser la vigente. Una segunda marca antes de sincronizar conserva el previo y la fecha mas viejos.
+
+### Alertas de `ErrorLog` de facturacion (texto fijo, sin ids, montos ni datos del pagador)
+
+| `errorType`                         | Cuando                                                                                                                                            |
+| ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `BillingProviderAmountSyncRejected` | Mercado Pago rechazo el `PUT /preapproval` del monto (cada intento del cron).                                                                     |
+| `BillingProviderAmountSyncStale`    | La marca del monto lleva mas de `AMOUNT_SYNC_STALE_HOURS` (24 h) sin sincronizar (tambien si no se puede intentar el PUT).                        |
+| `BillingPaymentReversed`            | Un pago llega `refunded` o `charged_back` (o aprobado con devolucion: `transaction_amount_refunded > 0` se informa `refunded`): solo se registra. |
+| `BillingChargeClosed` y las demas   | Ver "Aplicacion de pagos `chg:`" y `ANOMALY_MESSAGES` en `billing.payments.service.ts`.                                                           |
+
+### Webhook: pago que Mercado Pago aun no devuelve
+
+Un `data.id` con firma valida cuyo `GET` da 404 responde **503** (Mercado Pago reintenta) mientras la notificacion firmada tenga menos de `WEBHOOK_PAYMENT_NOT_FOUND_RETRY_MINUTES` (3 min, con el `Clock` inyectado y el `ts` de la firma); despues, 200 `unmatched`. Es menor que la tolerancia de la firma (5 min) a proposito: una notificacion mas vieja ya se rechazo con 401.
+
+### Defensa en la base (migracion 057)
+
+`charge_guard` exige un `Payment` aprobado, no retenido (`appliedKey` sin `:held`), del mismo tenant, cobro, monto y moneda para pasar un `Charge` a `paid`; `charge_insert_guard` obliga a que un prorrateo insertado por el tenant cuadre con `PlanPrice` y su suscripcion (plan distinto, ciclo igual, objetivo = precio de lista, `MIN_CHARGE_AMOUNT <= monto <= diferencia de precios`). El monto **exacto** del prorrateo no se verifica en SQL: depende del dia de hoy del tenant (reloj inyectado y zona horaria); lo fija la API, es inmutable y se compara exacto contra el pago.
 
 ## Migraciones
 
@@ -84,9 +127,10 @@ Rutas de `src/modules/export`: `POST /admin/tenants/:id/export` (202), `GET .../
 
 ## Deuda y pedidos abiertos
 
+- **D43, `mp:sandbox-check`:** aborta si el token no es de una cuenta de prueba (`GET /users/me`: etiqueta `test_user` o `nickname` que empieza con `TEST`; esa senal **no se verifico** contra la API real) y, con `MP_CHECK_MIN_AMOUNT=1`, comprueba el minimo cobrable.
 - **D43, sin verificar contra el sandbox real de Mercado Pago:** los cuerpos de `POST /checkout/preferences`, `PUT /checkout/preferences/{id}` (vencer), `PUT /preapproval/{id}` (monto) y `notification_url` en `/preapproval`; el formato de fechas (`+00:00`); si `date_of_expiration` es aceptado; y el mínimo real (`MIN_CHARGE_AMOUNT` es provisorio). Para probarlo: `pnpm --filter @smartprop/api run mp:sandbox-check` (manual, lee `apps/api/.env.sandbox.local`, no corre en CI).
 - **D43, avisos por email:** no hay plantilla de «configuración pagada» ni «link por vencer» (las plantillas de `BillingEmailPayload` viven en `packages/shared`). Pendiente de contrato.
-- **D43, contrato:** no existe un DTO para la respuesta de `DELETE /billing/pending-change` ni un código propio para «un cambio por vez» (se usan `VALIDATION_ERROR` 422 y `CONFLICT` 409). `providerCancelledAt` no se expone al panel.
+- **D43, contrato:** `providerCancelledAt` no se expone al panel. «Upgrade + cambio de ciclo en un paso» sigue siendo `VALIDATION_ERROR` 422.
 - **D43.8:** si el sandbox muestra que las notificaciones de preaprobaciones llegan sin firma, las cubre el cron; no se abrió ningún camino sin firma.
 - La baja de una preaprobación vigente por MP solo se detecta por webhook (no hay consulta periódica de la vigente).
 

@@ -8,6 +8,7 @@ import {
   type ProviderPreference,
 } from "@smartprop/shared";
 import type { ChargeModel } from "../../db/models/charge.model.js";
+import { PaymentModel } from "../../db/models/payment.model.js";
 import type { PlanModel } from "../../db/models/plan.model.js";
 import {
   MercadoPagoRejectedError,
@@ -16,6 +17,7 @@ import {
 } from "../../integrations/mercadopago/index.js";
 import type { Clock } from "../../shared/clock/index.js";
 import { CodedError } from "../../shared/http/errors.js";
+import { requireContext } from "../../shared/tenancy/index.js";
 import type { RunnerLogger } from "../../shared/outbox/index.js";
 import { buildChargeBackUrls, type BillingConfig } from "./billing.config.js";
 
@@ -114,6 +116,7 @@ export function toChargeDto(
   >,
   planSlug: PlanSlug,
   now: Date,
+  paymentInProgress = false,
 ): ChargeDto {
   const linkLive =
     row.status === "pending" &&
@@ -133,7 +136,27 @@ export function toChargeDto(
     expiresAt: row.expiresAt ? row.expiresAt.toISOString() : null,
     paidAt: row.paidAt ? row.paidAt.toISOString() : null,
     createdAt: row.createdAt.toISOString(),
+    // Solo un cobro pendiente puede tener un pago en curso (D43.6); en cualquier otro estado el campo se omite.
+    ...(row.status === "pending" ? { paymentInProgress } : {}),
   });
+}
+
+/**
+ * Ids de los cobros (de UN tenant) con un pago `pending` registrado: lo que Mercado Pago informo como `pending` o `in_process`
+ * (un ticket de Rapipago o Pago Facil todavia sin acreditar) y el webhook o el cron `billing-pending-poll` guardaron como
+ * `Payment` sin aplicar nada. Cuando el pago se aprueba, se rechaza o se cancela, su estado cambia y deja de contar.
+ */
+export async function chargesWithPendingPayment(
+  tenantId: string,
+  chargeIds: readonly string[],
+): Promise<Set<string>> {
+  if (chargeIds.length === 0) return new Set();
+  const rows = await PaymentModel.findAll({
+    where: { tenantId, chargeId: [...chargeIds], status: "pending" },
+    attributes: ["id", "tenantId", "chargeId"],
+    transaction: requireContext().transaction,
+  });
+  return new Set(rows.flatMap((row) => (row.chargeId ? [row.chargeId] : [])));
 }
 
 /** Mapa `planId -> slug` de una lista de planes (el DTO lleva el slug, no el id interno). */

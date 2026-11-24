@@ -33,7 +33,7 @@ import { createPlanRepository } from "../../db/repositories/plan.repository.js";
 import type { Clock } from "../../shared/clock/index.js";
 import { notFound, validationError } from "../../shared/http/errors.js";
 import { requireContext, requireTenantId } from "../../shared/tenancy/index.js";
-import { planSlugById, toChargeDto } from "./billing.charges.js";
+import { chargesWithPendingPayment, planSlugById, toChargeDto } from "./billing.charges.js";
 import { toPlanDtoFromRow } from "./billing.plans.js";
 
 /** Tope de pagina del historial de pagos: acota el OFFSET (mismo valor que leads, publicaciones y notas). */
@@ -86,16 +86,21 @@ export function createBillingPanelService(deps: BillingPanelServiceDeps) {
 
   /** Cobros del tenant, el mas nuevo primero, como DTO (el link solo sale si el cobro esta pendiente Y vigente). */
   async function chargeDtos(allPlans: readonly PlanModel[]): Promise<ChargeDto[]> {
+    const tenantId = requireTenantId();
     const rows = await ChargeModel.findAll({
-      where: { tenantId: requireTenantId() },
+      where: { tenantId },
       order: [["createdAt", "DESC"]],
       transaction: requireContext().transaction,
     });
     const slugs = planSlugById(allPlans);
     const now = clock.now();
+    const inProgress = await chargesWithPendingPayment(
+      tenantId,
+      rows.filter((row) => row.status === "pending").map((row) => row.id),
+    );
     return rows.flatMap((row) => {
       const slug = slugs.get(row.planId);
-      return slug ? [toChargeDto(row, slug, now)] : [];
+      return slug ? [toChargeDto(row, slug, now, inProgress.has(row.id))] : [];
     });
   }
 

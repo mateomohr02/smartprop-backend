@@ -9,6 +9,13 @@
  *   MP_TEST_BUYER_EMAIL      opcional: email de la cuenta COMPRADORA de prueba (necesaria para crear la preaprobacion).
  *   MP_TEST_BUYER_USERNAME   opcional: si no hay email, se deriva `<username>@testuser.com` (formato de las cuentas de prueba).
  *   MP_API_BASE_URL          opcional: solo para apuntar a otro servidor (por defecto https://api.mercadopago.com).
+ *   MP_CHECK_MIN_AMOUNT      opcional: con `1`, tambien verifica que Mercado Pago acepte una preferencia por el minimo cobrable
+ *                            de SmartProp (`MIN_CHARGE_AMOUNT`) y reporta [OK] o [FALLA].
+ *
+ * Antes de crear NADA consulta `GET /users/me` y ABORTA (codigo 2) si la cuenta del token no es de prueba: este script nunca debe
+ * crear preferencias ni preaprobaciones en una cuenta real. La senal de cuenta de prueba es la etiqueta `test_user` de `tags` o un
+ * `nickname` que empieza con `TEST` (formato de las cuentas de prueba de Mercado Pago; a confirmar la primera vez que se corra).
+ * Si la respuesta no permite confirmarlo, tambien aborta.
  *
  * Que verifica (usa `HttpMercadoPagoClient`, el MISMO codigo de produccion):
  *   1. Preferencia de Checkout Pro: se crea (monto chico, retorno https de ejemplo), el `init_point` se normaliza y valida, la
@@ -25,6 +32,7 @@ import { parseEnv } from "node:util";
 import {
   buildMercadoPagoChargeReference,
   buildMercadoPagoExternalReference,
+  MIN_CHARGE_AMOUNT,
 } from "@smartprop/shared";
 import {
   HttpMercadoPagoClient,
@@ -95,6 +103,27 @@ async function missingFields(
   return required.filter((key) => !has(key));
 }
 
+/**
+ * `true` solo si Mercado Pago confirma que el token es de una cuenta de PRUEBA (`GET /users/me`). Nunca imprime ni devuelve el
+ * cuerpo: solo el veredicto. Una respuesta ilegible, un error de red o una cuenta sin la senal cuentan como "no es de prueba".
+ */
+async function isTestAccount(baseUrl: string, token: string): Promise<boolean> {
+  try {
+    const response = await fetch(`${baseUrl}/users/me`, {
+      headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
+      redirect: "error",
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!response.ok) return false;
+    const body = (await response.json()) as { tags?: unknown; nickname?: unknown };
+    const tagged = Array.isArray(body.tags) && body.tags.includes("test_user");
+    const nicknamed = typeof body.nickname === "string" && /^TEST/.test(body.nickname);
+    return tagged || nicknamed;
+  } catch {
+    return false;
+  }
+}
+
 async function main(): Promise<void> {
   if (!existsSync(ENV_FILE)) {
     console.error(
@@ -119,6 +148,15 @@ async function main(): Promise<void> {
     ...(baseUrl === MERCADOPAGO_API_URL ? {} : { baseUrl }),
   });
   const now = new Date();
+
+  // 0. Seguridad: nada se crea si la cuenta del token no es de prueba.
+  if (!(await isTestAccount(baseUrl, token))) {
+    console.error(
+      "ABORTADO: el token no corresponde a una cuenta de PRUEBA de Mercado Pago (o no se pudo confirmar). No se creo nada.",
+    );
+    process.exit(2);
+  }
+  ok("la cuenta del token es de prueba");
 
   // 1. Preferencia de Checkout Pro.
   const chargeReference = buildMercadoPagoChargeReference(randomUUID());
@@ -153,6 +191,38 @@ async function main(): Promise<void> {
     await step("vencer la preferencia (PUT con expiration_date_to)", () =>
       client.expirePreference(preference.providerPreferenceId, new Date()),
     );
+  }
+
+  // 1b. Opcional: el minimo cobrable de SmartProp (`MIN_CHARGE_AMOUNT`) lo acepta Mercado Pago.
+  if (env.MP_CHECK_MIN_AMOUNT?.trim() === "1") {
+    const minReference = buildMercadoPagoChargeReference(randomUUID());
+    const minPreference = await step(
+      `crear una preferencia por el minimo cobrable (MIN_CHARGE_AMOUNT = ${String(MIN_CHARGE_AMOUNT)})`,
+      () =>
+        client.createPreference({
+          externalReference: minReference,
+          title: "SmartProp - verificacion del minimo cobrable",
+          amount: MIN_CHARGE_AMOUNT,
+          currency: "ARS",
+          backUrls: {
+            success: `${BACK}?resultado=exito`,
+            pending: `${BACK}?resultado=pendiente`,
+            failure: `${BACK}?resultado=fallido`,
+          },
+          notificationUrl: null,
+          validFrom: now,
+          expiresAt: new Date(now.getTime() + 3_600_000),
+          statementDescriptor: "SMARTPROP",
+          idempotencyKey: minReference,
+        }),
+    );
+    if (minPreference) {
+      await step("vencer la preferencia del minimo cobrable", () =>
+        client.expirePreference(minPreference.providerPreferenceId, new Date()),
+      );
+    }
+  } else {
+    skip("minimo cobrable", "defina MP_CHECK_MIN_AMOUNT=1 para verificarlo");
   }
 
   // 2. Preaprobacion pending mensual.

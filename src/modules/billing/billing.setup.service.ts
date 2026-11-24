@@ -1,13 +1,16 @@
 import { randomUUID } from "node:crypto";
 import {
   ADMIN_AUDIT_ACTIONS,
+  AdminPlanListDtoSchema,
   ChargeDtoSchema,
   ChargeListDtoSchema,
   DEFAULT_BILLING_CYCLE,
   isChargeableAmount,
   setupLinkTtlHours,
   type ChargeDto,
+  type AdminPlanListDto,
   type ChargeListDto,
+  type PlanPriceDto,
   type PlanSlug,
   type CreateSetupChargeRequest,
   type WaiveSetupRequest,
@@ -16,6 +19,7 @@ import { ChargeModel } from "../../db/models/charge.model.js";
 import { PlanModel } from "../../db/models/plan.model.js";
 import { TenantModel } from "../../db/models/tenant.model.js";
 import { createPlanPriceRepository } from "../../db/repositories/plan-price.repository.js";
+import { createPlanRepository } from "../../db/repositories/plan.repository.js";
 import type { MercadoPagoClient } from "../../integrations/mercadopago/index.js";
 import type { Clock } from "../../shared/clock/index.js";
 import { CodedError, notFound } from "../../shared/http/errors.js";
@@ -24,6 +28,7 @@ import type { RunnerLogger } from "../../shared/outbox/index.js";
 import { isUuid, requireContext } from "../../shared/tenancy/index.js";
 import { auditAdmin } from "../admin/admin.audit.js";
 import {
+  chargesWithPendingPayment,
   createChargePreference,
   expireChargePreference,
   planSlugById,
@@ -60,16 +65,17 @@ const SETUP_CYCLE = DEFAULT_BILLING_CYCLE;
  *    Si la configuracion ya esta pagada o bonificada, 409.
  *  - Bonificar deja el motivo SOLO en `Charge.waivedReason`; el `AuditLog` lleva la accion y los ids, nunca el texto libre.
  * Un tenant inexistente responde 404; uno dado de baja (`canceled`/`purged`), 409.
- * Orden de locks: Tenant -> Charge de configuracion (`FOR UPDATE`). El webhook de un pago de configuracion bloquea solo ese
+ * Orden de locks: Tenant (`FOR NO KEY UPDATE`) -> Charge de configuracion (`FOR UPDATE`). El webhook de un pago de configuracion bloquea solo ese
  * `Charge`, asi que regenerar o bonificar espera a que el pago termine y despues ve el cobro ya `paid` (409): nunca se audita ni
  * se crea nada sobre un cobro que se pago mientras tanto. Cada cambio de estado verifica que afecto una fila.
  */
 export function createSetupService(deps: SetupServiceDeps) {
   const { provider, clock, config, logger } = deps;
   const prices = createPlanPriceRepository();
+  const planRepository = createPlanRepository();
 
   /**
-   * El tenant objetivo (404 si no existe). `lock` lo bloquea (`FOR UPDATE`): dos pedidos del superadmin sobre el mismo tenant se
+   * El tenant objetivo (404 si no existe). `lock` lo bloquea (`FOR NO KEY UPDATE`, que no choca con el `FOR KEY SHARE` que toma el INSERT de un `Payment` del webhook: con `FOR UPDATE` se interbloqueaba con el): dos pedidos del superadmin sobre el mismo tenant se
    * serializan y el segundo ve lo que dejo el primero (un solo cobro de configuracion activo).
    */
   async function requireTenant(tenantId: string, lock = false): Promise<TenantModel> {
@@ -77,7 +83,7 @@ export function createSetupService(deps: SetupServiceDeps) {
     const tenant = await TenantModel.findOne({
       where: { id: tenantId },
       attributes: ["id", "status", "timezone"],
-      ...(lock ? { lock: requireContext().transaction.LOCK.UPDATE } : {}),
+      ...(lock ? { lock: requireContext().transaction.LOCK.NO_KEY_UPDATE } : {}),
       transaction: requireContext().transaction,
     });
     if (!tenant) throw notFound();
@@ -319,11 +325,43 @@ export function createSetupService(deps: SetupServiceDeps) {
       });
       const bySlug = await slugs();
       const now = clock.now();
+      const inProgress = await chargesWithPendingPayment(
+        tenantId,
+        rows.filter((row) => row.status === "pending").map((row) => row.id),
+      );
       return ChargeListDtoSchema.parse({
         items: rows.flatMap((row) => {
           const slug = bySlug.get(row.planId);
-          return slug ? [ChargeDtoSchema.parse(toChargeDto(row, slug, now))] : [];
+          return slug
+            ? [ChargeDtoSchema.parse(toChargeDto(row, slug, now, inProgress.has(row.id)))]
+            : [];
         }),
+      });
+    },
+
+    /**
+     * Planes para el backoffice (`GET /admin/plans`): con el `id` que pide `CreateSetupChargeRequest.planId` y los DOS aranceles
+     * de configuracion, incluido el «en llamada», que el panel del tenant nunca recibe. Catalogo global (sin datos de tenant).
+     */
+    async plans(): Promise<AdminPlanListDto> {
+      const all = await planRepository.listAll();
+      const byPlan = new Map<string, PlanPriceDto[]>();
+      for (const row of await prices.listForPlans(all.map((plan) => plan.id))) {
+        const list = byPlan.get(row.planId) ?? [];
+        list.push({ billingCycle: row.billingCycle, amount: row.amount, currency: row.currency });
+        byPlan.set(row.planId, list);
+      }
+      return AdminPlanListDtoSchema.parse({
+        items: all.map((plan) => ({
+          id: plan.id,
+          slug: plan.slug,
+          name: plan.name,
+          isSellable: plan.isSellable,
+          currency: plan.currency,
+          setupListAmount: plan.setupListAmount,
+          setupCallAmount: plan.setupCallAmount,
+          prices: byPlan.get(plan.id) ?? [],
+        })),
       });
     },
   };

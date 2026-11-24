@@ -118,6 +118,19 @@ export async function startBillingWorld(
   };
   await prepare();
 
+  /** Espera (consultando, sin esperas fijas) a que ninguna otra conexion tenga una sentencia o transaccion en curso. */
+  const settle = async (): Promise<void> => {
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      const { rows } = await h.migrator.query<{ n: number }>(
+        `SELECT count(*)::int AS n FROM pg_stat_activity
+          WHERE datname = current_database() AND pid <> pg_backend_pid()
+            AND backend_type = 'client backend' AND state <> 'idle'`,
+      );
+      if (rows[0]!.n === 0) return;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+  };
+
   const q = async <T = Record<string, unknown>>(
     sql: string,
     params: unknown[] = [],
@@ -288,6 +301,9 @@ export async function startBillingWorld(
       );
     },
     async reset() {
+      // El TRUNCATE de la siembra toma bloqueos exclusivos: si algo del test anterior sigue corriendo en el servidor (p. ej. el
+      // registro de un error 5xx que se escribe despues de responder), se espera a que termine en vez de interbloquear.
+      await settle();
       await h.reset();
       provider.reset();
       await prepare();

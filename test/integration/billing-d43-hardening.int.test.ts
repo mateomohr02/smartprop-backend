@@ -1,8 +1,14 @@
 import {
+  AdminPlanListResponseSchema,
+  BillingSubscriptionResponseSchema,
+  CancelPendingChangeResponseSchema,
+  ChargeListResponseSchema,
   CheckoutResultResponseSchema,
   ChargeResponseSchema,
+  PlanListResponseSchema,
   type ProviderPayment,
 } from "@smartprop/shared";
+import { TEST_SETUP_PRICES } from "../../src/db/seeds/seed-plans.js";
 import request from "supertest";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { createErrorLogService } from "../../src/shared/errorlog/index.js";
@@ -274,11 +280,14 @@ describe("D43 · endurecimiento del cobro (Postgres real)", () => {
       expect(proration.kind).toBe("proration");
       await w.setTenantStatus("b", "past_due");
       const refused = await checkout("ownerB", { planSlug: "base" });
-      expect([refused.status, refused.body.code]).toEqual([409, "CONFLICT"]);
+      expect([refused.status, refused.body.code]).toEqual([409, "PENDING_CHANGE_EXISTS"]);
       expect(w.provider.callsTo("createSubscription")).toEqual([]);
       expect((await charges("b")).filter((c) => c.status === "pending")).toHaveLength(1);
 
-      await cancelPending("ownerB").expect(200);
+      const canceled = await cancelPending("ownerB").expect(200);
+      expect(CancelPendingChangeResponseSchema.parse(canceled.body).data).toEqual({
+        canceled: "proration",
+      });
       const created = await checkout("ownerB", { planSlug: "base" }).expect(201);
       expect(CheckoutResultResponseSchema.parse(created.body).data?.kind).toBe("subscription");
     });
@@ -365,6 +374,139 @@ describe("D43 · endurecimiento del cobro (Postgres real)", () => {
       );
       expect(audit).toEqual([]);
       expect((await charges("b")).map((c) => c.status)).toEqual(["paid"]);
+    });
+  });
+
+  describe("16 · un cambio por vez: PENDING_CHANGE_EXISTS", () => {
+    it("un upgrade, un downgrade o un cambio de periodo con un prorrateo o un cambio programado pendiente es 409 PENDING_CHANGE_EXISTS", async () => {
+      const refusal = async (body: object) => {
+        const res = await checkout("ownerB", body);
+        return [res.status, res.body.code];
+      };
+      // Con un prorrateo pendiente.
+      await checkout("ownerB", { planSlug: "premium" }).expect(201);
+      expect(await refusal({ planSlug: "premium" })).toEqual([409, "PENDING_CHANGE_EXISTS"]);
+      expect(await refusal({ planSlug: "base", billingCycle: "annual" })).toEqual([
+        409,
+        "PENDING_CHANGE_EXISTS",
+      ]);
+      await cancelPending("ownerB").expect(200);
+      // Con un cambio programado pendiente (cambio de periodo).
+      await checkout("ownerB", { planSlug: "base", billingCycle: "annual" }).expect(201);
+      expect(await refusal({ planSlug: "premium" })).toEqual([409, "PENDING_CHANGE_EXISTS"]);
+      // El resto de los 409 sigue siendo CONFLICT (el mismo plan no es un cambio pendiente).
+      await cancelPending("ownerB").expect(200);
+      expect(await refusal({ planSlug: "base" })).toEqual([409, "CONFLICT"]);
+    });
+  });
+
+  describe("13 · GET /admin/plans", () => {
+    it("el superadmin ve los planes con id, ambos aranceles de configuracion y precios por ciclo; el panel no lo ve", async () => {
+      const res = await w.admin("get", "/api/v1/admin/plans").expect(200);
+      const dto = AdminPlanListResponseSchema.parse(res.body).data!;
+      expect(dto.items.map((p) => p.slug).sort()).toEqual(["base", "full", "premium", "pro"]);
+      const premium = dto.items.find((p) => p.slug === "premium")!;
+      expect(premium).toMatchObject({
+        id: w.h.seed.plans.premium,
+        isSellable: true,
+        currency: "ARS",
+        setupListAmount: TEST_SETUP_PRICES.premium.list,
+        setupCallAmount: TEST_SETUP_PRICES.premium.call,
+      });
+      expect(premium.prices.map((p) => p.billingCycle).sort()).toEqual([
+        "annual",
+        "monthly",
+        "quarterly",
+        "semiannual",
+      ]);
+      expect(dto.items.find((p) => p.slug === "pro")?.isSellable).toBe(false);
+      // El `planId` de esta lista es el que acepta el cobro de configuracion.
+      await withoutSetup("b");
+      await w.admin("post", setupUrl("b"), { planId: premium.id, variant: "call" }).expect(201);
+    });
+
+    it("un dueño o un agente de un tenant recibe 403 y sin sesion 401: el precio en llamada no sale del backoffice", async () => {
+      expect((await w.get("ownerA", "/api/v1/admin/plans")).status).toBe(403);
+      expect((await w.get("agentA", "/api/v1/admin/plans")).status).toBe(403);
+      expect((await request(w.app).get("/api/v1/admin/plans")).status).toBe(401);
+      // Y el panel nunca lo recibe.
+      const panel = await w.get("ownerA", "/api/v1/billing/plans").expect(200);
+      expect(JSON.stringify(panel.body)).not.toContain("setupCallAmount");
+      expect(PlanListResponseSchema.parse(panel.body).data!.items.length).toBe(4);
+    });
+  });
+
+  describe("14 · paymentInProgress (ticket Rapipago en acreditacion)", () => {
+    const paymentInProgressOf = async (chargeId: string) => {
+      const panel = ChargeListResponseSchema.parse(
+        (await w.get("ownerB", "/api/v1/billing/charges").expect(200)).body,
+      ).data!;
+      const admin = ChargeListResponseSchema.parse(
+        (await w.admin("get", `/api/v1/admin/tenants/${w.tenantId.b}/charges`).expect(200)).body,
+      ).data!;
+      const sub = BillingSubscriptionResponseSchema.parse(
+        (await w.get("ownerB", "/api/v1/billing/subscription").expect(200)).body,
+      ).data!;
+      const fromSub = [sub.setup?.charge, ...(sub.pendingCharges ?? [])].find(
+        (c) => c?.id === chargeId,
+      );
+      return [
+        panel.items.find((c) => c.id === chargeId)?.paymentInProgress,
+        admin.items.find((c) => c.id === chargeId)?.paymentInProgress,
+        fromSub?.paymentInProgress,
+      ];
+    };
+
+    it("un cobro pendiente sin pago: false; con un ticket pending (webhook): true; aprobado: pagado y sin el campo", async () => {
+      await withoutSetup("b");
+      const dto = ChargeResponseSchema.parse((await createSetup("b", "base", "list")).body).data!;
+      expect(await paymentInProgressOf(dto.id)).toEqual([false, false, false]);
+
+      const ticket = w.provider.payPreference(`chg:${dto.id}`, {
+        status: "pending",
+        createdAt: w.h.clock.now(),
+      });
+      expect(outcome(await w.webhook(ticket.providerPaymentId))).toBe("applied");
+      expect((await charges("b"))[0]).toMatchObject({ status: "pending" });
+      expect(await paymentInProgressOf(dto.id)).toEqual([true, true, true]);
+
+      // Rapipago acredita el ticket: el cobro pasa a pagado y el campo ya no aplica.
+      w.provider.approveLater(ticket.providerPaymentId, w.h.clock.now());
+      expect(outcome(await w.webhook(ticket.providerPaymentId))).toBe("applied");
+      expect((await charges("b"))[0]).toMatchObject({ status: "paid" });
+      const [panel, admin, fromSub] = await paymentInProgressOf(dto.id);
+      expect([panel, admin]).toEqual([undefined, undefined]);
+      expect(fromSub).toBeUndefined();
+    });
+
+    it("sin webhook, el cron de pendientes encuentra el ticket y lo marca; un pago rechazado deja de contar", async () => {
+      await withoutSetup("b");
+      const dto = ChargeResponseSchema.parse((await createSetup("b", "base", "list")).body).data!;
+      const ticket = w.provider.payPreference(`chg:${dto.id}`, {
+        status: "pending",
+        createdAt: w.h.clock.now(),
+      });
+      await poll();
+      expect((await paymentInProgressOf(dto.id))[0]).toBe(true);
+      w.provider.setPaymentStatus(ticket.providerPaymentId, "rejected");
+      await poll();
+      expect((await paymentInProgressOf(dto.id))[0]).toBe(false);
+      expect((await charges("b"))[0]).toMatchObject({ status: "pending" });
+    });
+
+    it("el pago pendiente de un cobro de A no marca los cobros de B", async () => {
+      await withoutSetup("b");
+      await withoutSetup("a");
+      const forA = ChargeResponseSchema.parse(
+        (await createSetup("a", "premium", "list")).body,
+      ).data!;
+      const forB = ChargeResponseSchema.parse((await createSetup("b", "base", "list")).body).data!;
+      const ticket = w.provider.payPreference(`chg:${forA.id}`, {
+        status: "pending",
+        createdAt: w.h.clock.now(),
+      });
+      await w.webhook(ticket.providerPaymentId);
+      expect((await paymentInProgressOf(forB.id))[0]).toBe(false);
     });
   });
 

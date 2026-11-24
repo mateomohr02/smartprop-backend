@@ -53,6 +53,14 @@ const HOUR_MS = 3_600_000;
 
 const conflict = (message: string): CodedError => new CodedError(message, 409, "CONFLICT");
 
+/** Un cambio por vez (D43.5): ya hay un prorrateo o un cambio programado pendiente; el panel pide cancelarlo antes. */
+const pendingChangeExists = (): CodedError =>
+  new CodedError(
+    "Ya hay un cambio de plan pendiente: cancelelo antes de pedir otro",
+    409,
+    "PENDING_CHANGE_EXISTS",
+  );
+
 /**
  * Alta de la suscripcion o cambio de plan y de periodo (`POST /billing/checkout`, P8, UC-12; D24 y D43). Solo ARS, solo planes
  * vendibles, solo precios que existen en `PlanPrice`.
@@ -172,12 +180,12 @@ export function createCheckoutService(deps: CheckoutServiceDeps) {
           // Un cambio por vez tambien al regularizar (D43.5): un prorrateo vivo se cancela con `DELETE /billing/pending-change`
           // antes de contratar una preaprobacion nueva (que puede cambiar de plan y dejaria el prorrateo desactualizado).
           if (liveProration) {
-            throw conflict("Ya hay un cambio de plan pendiente: cancelelo antes de pedir otro");
+            throw pendingChangeExists();
           }
         } else {
           // Un cambio por vez (D43.5): con un prorrateo o un cambio programado en curso no se acepta otro.
           if (sub.pendingPlanId !== null || liveProration) {
-            throw conflict("Ya hay un cambio de plan pendiente: cancelelo antes de pedir otro");
+            throw pendingChangeExists();
           }
           const kind = classifyPlanChange(
             { planSlug: current.slug, billingCycle: sub.billingCycle },

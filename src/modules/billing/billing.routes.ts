@@ -283,6 +283,15 @@ export function registerBillingRoutes(registry: RouteRegistry, deps: BillingModu
     })
     .defineRoute({
       method: "get",
+      path: "/api/v1/admin/plans",
+      surface: "admin",
+      rateLimit: adminRead,
+      handler: catchAsync(async (_req, res) => {
+        sendResponse(res, 200, await setup.plans());
+      }),
+    })
+    .defineRoute({
+      method: "get",
       path: "/api/v1/admin/tenants/:id/charges",
       surface: "admin",
       rateLimit: adminRead,

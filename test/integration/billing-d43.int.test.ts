@@ -1,5 +1,6 @@
 import {
   BillingSubscriptionResponseSchema,
+  CancelPendingChangeResponseSchema,
   ChargeListResponseSchema,
   ChargeResponseSchema,
   CheckoutResultResponseSchema,
@@ -840,6 +841,9 @@ describe("D43 · cobros de configuracion, periodos y cambios de plan (Postgres r
       // Cancelar: el cobro queda canceled y su link se vence en Mercado Pago.
       const res = await cancelPending("ownerB").expect(200);
       expect(res.body.data).toEqual({ canceled: "proration" });
+      expect(CancelPendingChangeResponseSchema.parse(res.body).data).toEqual({
+        canceled: "proration",
+      });
       expect((await charges("b")).find((c) => c.id === dto.chargeId)?.status).toBe("canceled");
       expect(
         [...w.provider.preferences.values()].find(
@@ -855,6 +859,9 @@ describe("D43 · cobros de configuracion, periodos y cambios de plan (Postgres r
       expect((await checkout("ownerB", { planSlug: "premium" })).status).toBe(409);
       const cancelScheduled = await cancelPending("ownerB").expect(200);
       expect(cancelScheduled.body.data).toEqual({ canceled: "subscription" });
+      expect(CancelPendingChangeResponseSchema.parse(cancelScheduled.body).data).toEqual({
+        canceled: "subscription",
+      });
       expect(w.provider.callsTo("cancelSubscription")).toEqual([
         { method: "cancelSubscription", id: "fake-preapproval-1" },
       ]);
