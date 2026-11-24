@@ -26,6 +26,9 @@ export class PlanModel extends Model<
   declare currency: CreationOptional<BillingCurrency>;
   declare billingCycle: CreationOptional<BillingCycle>;
   declare isSellable: CreationOptional<boolean>;
+  /** Arancel de configuracion de lista y «en llamada» (D14, D43.2), unidad minima de ARS. 0 = sin precio cargado: no se genera link. */
+  declare setupListAmount: CreationOptional<number>;
+  declare setupCallAmount: CreationOptional<number>;
   declare createdAt: CreationOptional<Date>;
   declare updatedAt: CreationOptional<Date>;
 
@@ -40,6 +43,8 @@ export class PlanModel extends Model<
         currency: { type: DataTypes.TEXT, allowNull: false, defaultValue: "ARS" },
         billingCycle: { type: DataTypes.TEXT, allowNull: false, defaultValue: "monthly" },
         isSellable: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: false },
+        setupListAmount: { type: DataTypes.INTEGER, allowNull: false, defaultValue: 0 },
+        setupCallAmount: { type: DataTypes.INTEGER, allowNull: false, defaultValue: 0 },
         createdAt: DataTypes.DATE,
         updatedAt: DataTypes.DATE,
       },

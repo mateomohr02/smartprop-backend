@@ -18,7 +18,9 @@ export class PaymentModel extends Model<
 > {
   declare id: CreationOptional<string>;
   declare tenantId: string;
-  declare subscriptionId: string;
+  /** Una suscripcion O un cobro (D43.1): exactamente uno de los dos (CHECK). */
+  declare subscriptionId: CreationOptional<string | null>;
+  declare chargeId: CreationOptional<string | null>;
   declare provider: CreationOptional<PaymentProvider>;
   declare providerPaymentId: string;
   declare status: PaymentStatus;
@@ -34,7 +36,8 @@ export class PaymentModel extends Model<
       {
         id: { type: DataTypes.UUID, primaryKey: true, defaultValue: DataTypes.UUIDV4 },
         tenantId: { type: DataTypes.UUID, allowNull: false },
-        subscriptionId: { type: DataTypes.UUID, allowNull: false },
+        subscriptionId: { type: DataTypes.UUID, allowNull: true },
+        chargeId: { type: DataTypes.UUID, allowNull: true },
         provider: { type: DataTypes.TEXT, allowNull: false, defaultValue: "mercadopago" },
         providerPaymentId: { type: DataTypes.TEXT, allowNull: false },
         status: { type: DataTypes.TEXT, allowNull: false },

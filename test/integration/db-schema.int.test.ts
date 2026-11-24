@@ -33,6 +33,7 @@ import { startPostgres, type TestPostgres } from "../../test-utils/postgres.js";
 const EXPECTED_TABLES = [
   "Amenity",
   "AuditLog",
+  "Charge",
   "CommercialInquiry",
   "Consent",
   "Contact",
@@ -62,6 +63,7 @@ const EXPECTED_TABLES = [
   "PasswordResetToken",
   "Payment",
   "Plan",
+  "PlanPrice",
   "Post",
   "PostListing",
   "PostTranslation",
@@ -92,6 +94,7 @@ const EXPECTED_TABLES = [
  */
 const EXPECTED_TENANT_ID_TABLES: Record<string, "NOT NULL" | "NULLABLE"> = {
   AuditLog: "NULLABLE",
+  Charge: "NOT NULL",
   Consent: "NOT NULL",
   Contact: "NOT NULL",
   DataExport: "NOT NULL",

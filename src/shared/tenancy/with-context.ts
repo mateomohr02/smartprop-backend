@@ -40,11 +40,13 @@ async function applyContext(
   transaction: Transaction,
   context: Omit<TenancyContext, "transaction">,
   providerSubscriptionId: string | null,
+  chargeId: string | null,
 ): Promise<void> {
   await sequelize.query(
     `SELECT set_config('app.tenant_id', $1, true), set_config('app.role', $2, true),
             set_config('app.user_id', $3, true), set_config('app.audit_tenant_id', $4, true),
-            set_config('app.provider_subscription_id', $5, true)`,
+            set_config('app.provider_subscription_id', $5, true),
+            set_config('app.charge_id', $6, true)`,
     {
       bind: [
         context.tenantId ?? "",
@@ -52,6 +54,7 @@ async function applyContext(
         context.userId ?? "",
         context.auditTenantId ?? "",
         providerSubscriptionId ?? "",
+        chargeId ?? "",
       ],
       type: QueryTypes.SELECT,
       transaction,
@@ -76,6 +79,11 @@ export interface ContextSpec {
    * `Subscription` (politica `system_provider_lookup`) para ubicar al tenant de un webhook; nada mas.
    */
   providerSubscriptionId?: string;
+  /**
+   * Solo `system` (D43, ampliacion de D20): id de un `Charge` (pago unico). Habilita la lectura puntual de ESA fila de `Charge`
+   * (politica `system_charge_lookup`) para ubicar al tenant de un pago `chg:`; nada mas.
+   */
+  chargeId?: string;
 }
 
 /**
@@ -109,6 +117,11 @@ export async function openContext(sequelize: Sequelize, spec: ContextSpec): Prom
     }
   }
 
+  if (spec.chargeId !== undefined) {
+    if (kind !== "system") throw new TenancyError("chargeId es solo del contexto system");
+    if (!isUuid(spec.chargeId)) throw new TenancyError("identificador invalido");
+  }
+
   const base = {
     kind,
     tenantId: spec.tenantId ?? null,
@@ -117,7 +130,13 @@ export async function openContext(sequelize: Sequelize, spec: ContextSpec): Prom
   };
   const transaction = await sequelize.transaction();
   try {
-    await applyContext(sequelize, transaction, base, spec.providerSubscriptionId ?? null);
+    await applyContext(
+      sequelize,
+      transaction,
+      base,
+      spec.providerSubscriptionId ?? null,
+      spec.chargeId ?? null,
+    );
   } catch (error) {
     await transaction.rollback().catch(() => undefined);
     throw error;
@@ -173,6 +192,18 @@ export function withProviderLookupContext<T>(
   fn: (context: TenancyContext) => Promise<T>,
 ): Promise<T> {
   return run(sequelize, { kind: "system", providerSubscriptionId }, fn);
+}
+
+/**
+ * Webhook de un pago `chg:` (D43, ampliacion de D20): `system` con permiso de lectura puntual sobre el `Charge` con ese id.
+ * Sirve para ubicar al tenant; apenas se conoce, el trabajo sigue en `withTenantContext`. Solo lo usa el modulo `billing`.
+ */
+export function withChargeLookupContext<T>(
+  sequelize: Sequelize,
+  chargeId: string,
+  fn: (context: TenancyContext) => Promise<T>,
+): Promise<T> {
+  return run(sequelize, { kind: "system", chargeId }, fn);
 }
 
 /**

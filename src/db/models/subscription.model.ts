@@ -38,6 +38,12 @@ export class SubscriptionModel extends Model<
   declare pendingProviderSubscriptionId: CreationOptional<string | null>;
   /** Precio fijado por el checkout para el cambio pendiente: el monto que se espera en su primer pago. */
   declare pendingPriceSnapshot: CreationOptional<number | null>;
+  /** D43.5: ciclo del cambio programado (downgrade o cambio de periodo); solo con un plan pendiente. */
+  declare pendingBillingCycle: CreationOptional<BillingCycle | null>;
+  /** D43.5: monto que la preaprobacion debe tener en Mercado Pago tras un upgrade; no nulo = sincronizacion pendiente. */
+  declare providerAmountTarget: CreationOptional<number | null>;
+  /** D43.7: Mercado Pago informo la preaprobacion vigente como cancelada. */
+  declare providerCancelledAt: CreationOptional<Date | null>;
   declare createdAt: CreationOptional<Date>;
   declare updatedAt: CreationOptional<Date>;
 
@@ -58,6 +64,9 @@ export class SubscriptionModel extends Model<
         pendingPlanId: { type: DataTypes.UUID, allowNull: true },
         pendingProviderSubscriptionId: { type: DataTypes.TEXT, allowNull: true },
         pendingPriceSnapshot: { type: DataTypes.INTEGER, allowNull: true },
+        pendingBillingCycle: { type: DataTypes.TEXT, allowNull: true },
+        providerAmountTarget: { type: DataTypes.INTEGER, allowNull: true },
+        providerCancelledAt: { type: DataTypes.DATE, allowNull: true },
         createdAt: DataTypes.DATE,
         updatedAt: DataTypes.DATE,
       },

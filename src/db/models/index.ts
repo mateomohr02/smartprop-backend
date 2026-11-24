@@ -30,6 +30,8 @@ import { OutboxJobModel } from "./outbox-job.model.js";
 import { PasswordResetTokenModel } from "./password-reset-token.model.js";
 import { PaymentModel } from "./payment.model.js";
 import { PlanModel } from "./plan.model.js";
+import { PlanPriceModel } from "./plan-price.model.js";
+import { ChargeModel } from "./charge.model.js";
 import { PostListingModel } from "./post-listing.model.js";
 import { PostModel } from "./post.model.js";
 import { PostTranslationModel } from "./post-translation.model.js";
@@ -85,6 +87,8 @@ export {
   PasswordResetTokenModel,
   PaymentModel,
   PlanModel,
+  PlanPriceModel,
+  ChargeModel,
   PostListingModel,
   PostModel,
   PostTranslationModel,
@@ -157,7 +161,9 @@ export function initModels(sequelize: Sequelize) {
     ListingImpressionDayModel,
     // Planes, suscripcion, features y pagos (M8-02): de tenant con guard y RLS; `Plan` es catalogo global sin RLS.
     PlanModel,
+    PlanPriceModel,
     SubscriptionModel,
+    ChargeModel,
     TenantFeatureModel,
     PaymentModel,
     // Exportacion a pedido (M8-04): de tenant con guard y RLS; el superadmin la crea y la lee.

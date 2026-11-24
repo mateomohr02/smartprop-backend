@@ -154,6 +154,16 @@ export const MODEL_REGISTRY = {
     superadminRead: true,
     appPrivileges: ["SELECT", "INSERT", "UPDATE"],
   },
+  // D43 (migracion 055): pagos unicos con Checkout Pro. El superadmin la LEE y escribe solo la configuracion; `system` la lee solo por id
+  // (politica `system_charge_lookup`, ver `createChargeLookupRepository`). Sin DELETE.
+  Charge: {
+    scope: "tenant-column",
+    superadminRead: true,
+    superadminWrite: { insert: true, update: true },
+    appPrivileges: ["SELECT", "INSERT", "UPDATE"],
+  },
+  // D43.4 (migracion 054): precio de cada plan por ciclo; global SIN RLS y solo lectura para `app` (como `Plan`).
+  PlanPrice: { scope: "global", appPrivileges: ["SELECT"] },
   // Exportacion a pedido (M8-04, migraciones 028 y 029): el superadmin la LEE y la CREA con `app.audit_tenant_id`.
   DataExport: {
     scope: "tenant-column",
