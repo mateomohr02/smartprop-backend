@@ -179,6 +179,19 @@ export function registerBillingRoutes(registry: RouteRegistry, deps: BillingModu
   registry
     .defineRoute({
       method: "get",
+      path: "/api/v1/billing/overview",
+      surface: "panel",
+      roles: BILLING_ROLES,
+      subscription: "exempt",
+      lists: "Subscription",
+      middlewares: readLimits,
+      handler: catchAsync(async (_req, res) => {
+        requireSession(res);
+        sendResponse(res, 200, await panel.overview());
+      }),
+    })
+    .defineRoute({
+      method: "get",
       path: "/api/v1/billing/subscription",
       surface: "panel",
       roles: BILLING_ROLES,

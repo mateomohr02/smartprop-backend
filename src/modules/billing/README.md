@@ -4,18 +4,18 @@ Planes, features por tenant, suscripción y cobro con Mercado Pago. Decisiones v
 
 ## Qué hay
 
-| Archivo                       | Qué hace                                                                                                                                                                                                                     |
-| ----------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `billing.features.ts`         | `FeatureGate` real (lo usa `requireFeature`, métricas, blog) y `SiteFeatureSource` real (idiomas y secciones del sitio). Lee `Subscription.featuresSnapshot` + `TenantFeature`, memoiza por transacción y **falla cerrado**. |
-| `billing.plans.ts`            | Snapshot de features de un plan (`snapshotFor`) y los campos de `Subscription` que dependen del plan (`subscriptionFieldsFor`): se regraban al contratar y al cambiar de plan.                                               |
-| `billing.payments.service.ts` | Aplica un pago **ya consultado a la API de MP** (núcleo común del webhook y de la conciliación): tenant por id del proveedor, referencia cruzada, idempotencia, solo `approved` cambia estados.                              |
-| `billing.webhook.service.ts`  | Clasifica el cuerpo, descarta repeticiones masivas, **consulta el pago a MP** y lo aplica. El cuerpo nunca es la fuente del estado.                                                                                          |
-| `billing.checkout.service.ts` | `POST /billing/checkout` (alta, regularización, upgrade prorrateado, cambios programados) y `cancelPending`. El precio sale de `PlanPrice`; el tenant, de la sesión.                                                         |
-| `billing.charges.ts`          | Pagos únicos (D43): crea la preferencia de Checkout Pro de un `Charge`, vence su link y arma el DTO (el link solo sale con el cobro `pending` y vigente según el `Clock`).                                                   |
-| `billing.setup.service.ts`    | Backoffice: genera, bonifica y lista el cobro de configuración (superadmin, D26; `AuditLog` sin texto libre).                                                                                                                |
-| `billing.pending.service.ts`  | Lo pendiente en Mercado Pago: pagos de cobros, vencimiento de links, preaprobaciones pendientes o canceladas y reintento del monto tras un upgrade. Lo usan el cron `billing-pending-poll` y el webhook de preaprobaciones.  |
-| `billing.panel.service.ts`    | `GET /billing/subscription` (con `setup`, `pendingCharges`, `pendingBillingCycle`), `/billing/payments`, `/billing/plans` (con precios por ciclo y aranceles) y `/billing/charges` (P8).                                     |
-| `billing.routes.ts`           | Rutas del panel (dueño y admin, exentas del bloqueo por falta de pago) y `POST /api/v1/webhooks/mercadopago` (superficie `webhook`, verificación de `x-signature`).                                                          |
+| Archivo                       | Qué hace                                                                                                                                                                                                                         |
+| ----------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `billing.features.ts`         | `FeatureGate` real (lo usa `requireFeature`, métricas, blog) y `SiteFeatureSource` real (idiomas y secciones del sitio). Lee `Subscription.featuresSnapshot` + `TenantFeature`, memoiza por transacción y **falla cerrado**.     |
+| `billing.plans.ts`            | Snapshot de features de un plan (`snapshotFor`) y los campos de `Subscription` que dependen del plan (`subscriptionFieldsFor`): se regraban al contratar y al cambiar de plan.                                                   |
+| `billing.payments.service.ts` | Aplica un pago **ya consultado a la API de MP** (núcleo común del webhook y de la conciliación): tenant por id del proveedor, referencia cruzada, idempotencia, solo `approved` cambia estados.                                  |
+| `billing.webhook.service.ts`  | Clasifica el cuerpo, descarta repeticiones masivas, **consulta el pago a MP** y lo aplica. El cuerpo nunca es la fuente del estado.                                                                                              |
+| `billing.checkout.service.ts` | `POST /billing/checkout` (alta, regularización, upgrade prorrateado, cambios programados) y `cancelPending`. El precio sale de `PlanPrice`; el tenant, de la sesión.                                                             |
+| `billing.charges.ts`          | Pagos únicos (D43): crea la preferencia de Checkout Pro de un `Charge`, vence su link y arma el DTO (el link solo sale con el cobro `pending` y vigente según el `Clock`).                                                       |
+| `billing.setup.service.ts`    | Backoffice: genera, bonifica y lista el cobro de configuración (superadmin, D26; `AuditLog` sin texto libre).                                                                                                                    |
+| `billing.pending.service.ts`  | Lo pendiente en Mercado Pago: pagos de cobros, vencimiento de links, preaprobaciones pendientes o canceladas y reintento del monto tras un upgrade. Lo usan el cron `billing-pending-poll` y el webhook de preaprobaciones.      |
+| `billing.panel.service.ts`    | `GET /billing/subscription` (con `setup`, `pendingCharges`, `pendingBillingCycle`), `/billing/payments`, `/billing/plans` (con precios por ciclo y aranceles), `/billing/charges` y `/billing/overview` (D45, bonificadas) (P8). |
+| `billing.routes.ts`           | Rutas del panel (dueño y admin, exentas del bloqueo por falta de pago) y `POST /api/v1/webhooks/mercadopago` (superficie `webhook`, verificación de `x-signature`).                                                              |
 
 La integración está en `src/integrations/mercadopago` (interfaz `MercadoPagoClient`, `HttpMercadoPagoClient` real, `FakeMercadoPagoClient`). Las pruebas **nunca** llaman a Mercado Pago. La conciliación diaria es el cron `billing-reconcile` (`src/worker/jobs/reconcile-payments.ts`).
 
@@ -174,6 +174,12 @@ Rutas de `src/modules/export`: `POST /admin/tenants/:id/export` (202), `GET .../
 - **Cloudinary `raw/download` con `expires_at`:** la URL firmada del archivo de exportación se armó según la documentación, **sin verificarla contra una cuenta real** (¿acepta `expires_at` y la firma que usamos?). Pedido: verificarlo con una cuenta de prueba antes de salir a producción. Tampoco se verificaron contra un sandbox las formas reales de la API de Mercado Pago.
 - El 2FA de la descarga usa su propio límite de intentos y **no** suma al contador de bloqueo acumulado de D21.1 (login).
 - El correo `export_ready` al tenant no lleva enlace: la entrega del archivo al titular es manual (D25.3).
+
+## Inmobiliarias bonificadas: `GET /billing/overview` (D45)
+
+Una inmobiliaria está **bonificada** cuando `Tenant.status = 'active'` y no tiene suscripción confirmada con Mercado Pago (sin fila `Subscription`, o con `providerSubscriptionId` nulo). Se deriva de los datos (`isComplimentaryTenant`, en `packages/shared`): no hay columna, migración ni acción nueva. `provisioning` sin suscripción **no** es bonificada (sigue viendo «Contratar un plan»); tampoco `past_due`, `blocked`, `site_suspended` ni `canceled`.
+
+`GET /billing/overview` (dueño y admin, exenta del bloqueo por falta de pago, mismo límite de lectura que el resto) responde **siempre 200** con `BillingOverviewDto`: `{ complimentary: boolean, plan: { slug, name } | null }`. `plan` solo viene si es bonificada **y** tiene `Subscription` (nulo si no, o si no es bonificada). Nunca trae precio, montos ni ids del proveedor. Es una lectura nueva (_expand/contract_): `GET /billing/subscription` conserva su forma y su 404 para todos, y las rutas de cobro (`/billing/checkout`, `/billing/pending-change`, configuración) no cambian sus reglas: el panel deja de ofrecerlas a una bonificada, la API no las abre ni las cierra por esto. Lee solo el tenant del contexto (RLS + guard del ORM).
 
 ## Fuera de este módulo
 
