@@ -42,6 +42,10 @@ export class SubscriptionModel extends Model<
   declare pendingBillingCycle: CreationOptional<BillingCycle | null>;
   /** D43.5: monto que la preaprobacion debe tener en Mercado Pago tras un upgrade; no nulo = sincronizacion pendiente. */
   declare providerAmountTarget: CreationOptional<number | null>;
+  /** Monto con que se cobraba la preaprobacion ANTES de la marca: valido junto a `priceSnapshot` mientras la marca este activa. */
+  declare providerAmountPrevious: CreationOptional<number | null>;
+  /** Desde cuando esta puesta la marca `providerAmountTarget` (para alertar si no se sincroniza). */
+  declare providerAmountTargetSince: CreationOptional<Date | null>;
   /** D43.7: Mercado Pago informo la preaprobacion vigente como cancelada. */
   declare providerCancelledAt: CreationOptional<Date | null>;
   declare createdAt: CreationOptional<Date>;
@@ -66,6 +70,8 @@ export class SubscriptionModel extends Model<
         pendingPriceSnapshot: { type: DataTypes.INTEGER, allowNull: true },
         pendingBillingCycle: { type: DataTypes.TEXT, allowNull: true },
         providerAmountTarget: { type: DataTypes.INTEGER, allowNull: true },
+        providerAmountPrevious: { type: DataTypes.INTEGER, allowNull: true },
+        providerAmountTargetSince: { type: DataTypes.DATE, allowNull: true },
         providerCancelledAt: { type: DataTypes.DATE, allowNull: true },
         createdAt: DataTypes.DATE,
         updatedAt: DataTypes.DATE,

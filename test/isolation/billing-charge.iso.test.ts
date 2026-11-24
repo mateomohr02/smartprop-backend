@@ -31,9 +31,16 @@ describe("aislamiento · Charge (D43)", () => {
   const charges = async (c: Client) =>
     (await c.query<{ id: string; tenantId: string }>(`SELECT "id", "tenantId" FROM "Charge"`)).rows;
   const byCharge = (chargeId: string) => ({ role: "system" as const, chargeId });
+  // Un upgrade de B (Base, 111100) a Premium (222200): el plan, el ciclo y el objetivo cuadran con `PlanPrice` y la suscripcion
+  // (migracion 057); el monto prorrateado (500) esta entre el minimo cobrable y la diferencia completa de precios.
   const NEW_PRORATION = `INSERT INTO "Charge" ("tenantId","kind","status","planId","billingCycle","amount","targetAmount",
       "providerPreferenceId","checkoutUrl","expiresAt")
-     VALUES ($1,'proration','pending',$2,'monthly',500,1000,$3,'https://www.mercadopago.com.ar/x',now() + interval '1 day')`;
+     VALUES ($1,'proration','pending',$2,'monthly',500,222200,$3,'https://www.mercadopago.com.ar/x',now() + interval '1 day')`;
+  const proration = (amount: number, targetAmount: number, planId: string, cycle = "monthly") =>
+    `INSERT INTO "Charge" ("tenantId","kind","status","planId","billingCycle","amount","targetAmount",
+      "providerPreferenceId","checkoutUrl","expiresAt")
+     VALUES ('${seed.b.id}','proration','pending','${planId}','${cycle}',${String(amount)},${String(targetAmount)},
+       'pref-iso-guard','https://www.mercadopago.com.ar/x',now() + interval '1 day')`;
   const NEW_SETUP_PENDING = `INSERT INTO "Charge" ("tenantId","kind","status","planId","billingCycle","amount","priceVariant",
       "providerPreferenceId","checkoutUrl","expiresAt")
      VALUES ($1,'setup','pending',$2,'monthly',1000,'list',$3,'https://www.mercadopago.com.ar/x',now() + interval '1 day')`;
@@ -113,8 +120,8 @@ describe("aislamiento · Charge (D43)", () => {
   });
 
   it("el contexto de tenant solo INSERTA un prorrateo pendiente propio: ni configuracion, ni bonificada, ni del tenant ajeno", async () => {
-    await inContext(app, { tenantId: seed.a.id }, async (c) => {
-      const ok = await c.query(NEW_PRORATION, [seed.a.id, seed.plans.premium, "pref-iso-a"]);
+    await inContext(app, { tenantId: seed.b.id }, async (c) => {
+      const ok = await c.query(NEW_PRORATION, [seed.b.id, seed.plans.premium, "pref-iso-a"]);
       expect(ok.rowCount).toBe(1);
     });
     await inContext(app, { tenantId: seed.a.id }, (c) =>
@@ -142,9 +149,9 @@ describe("aislamiento · Charge (D43)", () => {
   });
 
   it("el tenant no puede dejar su cobro waived, ni cambiar su monto, plan, link o vencimiento; un cobro cerrado no se reabre ni se borra", async () => {
-    await migrator.query(NEW_PRORATION, [seed.a.id, seed.plans.premium, "pref-iso-edit"]);
+    await migrator.query(NEW_PRORATION, [seed.b.id, seed.plans.premium, "pref-iso-edit"]);
     try {
-      await inContext(app, { tenantId: seed.a.id }, (c) =>
+      await inContext(app, { tenantId: seed.b.id }, (c) =>
         expectSqlState(
           c.query(
             `UPDATE "Charge" SET "status" = 'waived', "waivedReason" = 'gratis' WHERE "providerPreferenceId" = 'pref-iso-edit'`,
@@ -160,7 +167,7 @@ describe("aislamiento · Charge (D43)", () => {
         `"billingCycle" = 'annual'`,
         `"targetAmount" = 1`,
       ]) {
-        await inContext(app, { tenantId: seed.a.id }, (c) =>
+        await inContext(app, { tenantId: seed.b.id }, (c) =>
           expectSqlState(
             c.query(`UPDATE "Charge" SET ${set} WHERE "providerPreferenceId" = 'pref-iso-edit'`),
             "42501",
@@ -179,17 +186,22 @@ describe("aislamiento · Charge (D43)", () => {
       await inContext(app, { tenantId: seed.a.id }, (c) =>
         expectSqlState(c.query(`DELETE FROM "Charge"`), "42501"),
       );
-      // Si pasa a paid (lo hace el webhook en el contexto del tenant).
-      await inContext(app, { tenantId: seed.a.id }, async (c) => {
+      // Pasa a paid solo con un pago aprobado del mismo monto (lo inserta el webhook antes, en el contexto del tenant).
+      await inContext(app, { tenantId: seed.b.id }, async (c) => {
+        await c.query(
+          `INSERT INTO "Payment" ("tenantId","chargeId","providerPaymentId","status","amount","appliedKey")
+           SELECT "tenantId","id",'mp-iso-edit','approved',500,'mp-iso-edit:approved'
+             FROM "Charge" WHERE "providerPreferenceId" = 'pref-iso-edit'`,
+        );
         const paid = await c.query(
           `UPDATE "Charge" SET "status" = 'paid', "paidAt" = now() WHERE "providerPreferenceId" = 'pref-iso-edit'`,
         );
         expect(paid.rowCount).toBe(1);
       });
       // Un tenant no toca el cobro de otro.
-      await inContext(app, { tenantId: seed.b.id }, async (c) => {
+      await inContext(app, { tenantId: seed.a.id }, async (c) => {
         const other = await c.query(`UPDATE "Charge" SET "updatedAt" = now() WHERE "id" = $1`, [
-          seed.a.chargeId,
+          seed.b.chargeId,
         ]);
         expect(other.rowCount).toBe(0);
       });
@@ -272,6 +284,100 @@ describe("aislamiento · Charge (D43)", () => {
         [seed.b.chargeId, seed.b.id, seed.plans.base, seed.b.chargePreferenceId],
       );
     }
+  });
+
+  it("el contexto de tenant NO puede pasar su cobro pending a paid sin un Payment aprobado, no retenido y del mismo monto (migracion 057)", async () => {
+    await migrator.query(NEW_PRORATION, [seed.b.id, seed.plans.premium, "pref-iso-paid"]);
+    const toPaid = `UPDATE "Charge" SET "status" = 'paid', "paidAt" = now() WHERE "providerPreferenceId" = 'pref-iso-paid'`;
+    const payment = (status: string, amount: number, key: string, id: string) =>
+      `INSERT INTO "Payment" ("tenantId","chargeId","providerPaymentId","status","amount","appliedKey")
+       SELECT "tenantId","id",'${id}','${status}',${String(amount)},'${key}'
+         FROM "Charge" WHERE "providerPreferenceId" = 'pref-iso-paid'`;
+    try {
+      // Sin ningun pago.
+      await inContext(app, { tenantId: seed.b.id }, (c) =>
+        expectSqlState(c.query(toPaid), "42501"),
+      );
+      // Con pagos que NO sirven: pendiente, rechazado, aprobado por otro monto, aprobado pero retenido.
+      for (const [index, [status, amount, key]] of (
+        [
+          ["pending", 500, "k1"],
+          ["rejected", 500, "k2"],
+          ["approved", 499, "k3:approved"],
+          ["approved", 500, "k4:approved:held"],
+        ] as const
+      ).entries()) {
+        await inContext(app, { tenantId: seed.b.id }, async (c) => {
+          await c.query(payment(status, amount, key, `mp-iso-bad-${String(index)}`));
+          await expectSqlState(c.query(toPaid), "42501");
+        });
+      }
+      // El aprobado de OTRO cobro del mismo tenant tampoco vale (el seed de A no se ve ni se puede colgar).
+      await inContext(app, { tenantId: seed.b.id }, async (c) => {
+        await c.query(
+          `INSERT INTO "Payment" ("tenantId","chargeId","providerPaymentId","status","amount","appliedKey")
+           VALUES ($1,$2,'mp-iso-otro','approved',500,'mp-iso-otro:approved')`,
+          [seed.b.id, seed.b.chargeId],
+        );
+        await expectSqlState(c.query(toPaid), "42501");
+      });
+      // Con el pago aprobado, del mismo monto y no retenido, si.
+      await inContext(app, { tenantId: seed.b.id }, async (c) => {
+        await c.query(payment("approved", 500, "ok:approved", "mp-iso-ok-paid"));
+        expect((await c.query(toPaid)).rowCount).toBe(1);
+      });
+      // Ni el superadmin ni otro tenant lo pasan a paid.
+      await inContext(app, { role: "superadmin" }, async (c) => {
+        expect((await c.query(toPaid)).rowCount).toBe(0); // el prorrateo no es suyo (D26): ni lo ve para actualizar
+      });
+      await inContext(app, { tenantId: seed.a.id }, async (c) => {
+        expect((await c.query(toPaid)).rowCount).toBe(0);
+      });
+    } finally {
+      await migrator.query(`DELETE FROM "Payment" WHERE "providerPaymentId" LIKE 'mp-iso-%'`);
+      await migrator.query(`DELETE FROM "Charge" WHERE "providerPreferenceId" = 'pref-iso-paid'`);
+    }
+  });
+
+  it("el contexto de tenant NO inserta un prorrateo con un monto, plan o ciclo arbitrarios: debe cuadrar con PlanPrice y su suscripcion (migracion 057)", async () => {
+    const insert = (sql: string) => (c: Client) => expectSqlState(c.query(sql), "42501");
+    // B (Base, 111100, mensual) pasa a Premium (222200 mensual): el unico caso valido es 100 <= monto <= 111100.
+    await inContext(app, { tenantId: seed.b.id }, async (c) => {
+      expect((await c.query(proration(500, 222_200, seed.plans.premium))).rowCount).toBe(1);
+    });
+    await inContext(app, { tenantId: seed.b.id }, async (c) => {
+      expect((await c.query(proration(111_100, 222_200, seed.plans.premium))).rowCount).toBe(1);
+    });
+    for (const [label, sql] of [
+      [
+        "monto por encima de la diferencia de precios",
+        proration(111_101, 222_200, seed.plans.premium),
+      ],
+      ["monto bajo el minimo cobrable", proration(99, 222_200, seed.plans.premium)],
+      ["objetivo distinto del precio de lista", proration(500, 1_000, seed.plans.premium)],
+      ["el mismo plan que ya tiene", proration(500, 111_100, seed.plans.base)],
+      [
+        "otro ciclo que el de la suscripcion",
+        proration(500, 222_200 * 12, seed.plans.premium, "annual"),
+      ],
+      [
+        "un plan sin precio en PlanPrice",
+        proration(500, 222_200, "11111111-1111-4111-8111-111111111111"),
+      ],
+    ] as const) {
+      await inContext(app, { tenantId: seed.b.id }, async (c) => {
+        await insert(sql)(c);
+      }).catch((error: unknown) => {
+        throw new Error(`${label}: ${String(error)}`);
+      });
+    }
+    // Premium (A) no "sube" a Premium: el plan debe ser distinto del vigente.
+    await inContext(app, { tenantId: seed.a.id }, (c) =>
+      expectSqlState(
+        c.query(NEW_PRORATION, [seed.a.id, seed.plans.premium, "pref-iso-same"]),
+        "42501",
+      ),
+    );
   });
 
   it("un Payment pertenece a una suscripcion O a un cobro del MISMO tenant (CHECK y FK compuesta)", async () => {
