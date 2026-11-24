@@ -1,9 +1,9 @@
 import { Client } from "pg";
 import { EnvError, loadBootstrapEnv } from "../config/env.js";
-import { bootstrapRoles } from "./roles.js";
+import { bootstrapRoles, installRequiredExtensions } from "./roles.js";
 
 /**
- * CLI de bootstrap de roles. Uso: `tsx src/db/bootstrap.ts`.
+ * CLI de bootstrap de roles y extensiones (`unaccent`, `pg_trgm`). Uso: `tsx src/db/bootstrap.ts`.
  * Corre con un SUPERUSUARIO (BOOTSTRAP_DATABASE_URL) una vez por base, antes de `db:migrate`.
  * Las claves de los roles vienen del entorno; nunca del repo.
  */
@@ -24,7 +24,10 @@ async function main(): Promise<void> {
         statementTimeoutMs: env.APP_STATEMENT_TIMEOUT_MS,
       },
     );
-    console.warn("Roles migrator, app y readonly listos.");
+    await installRequiredExtensions(client);
+    console.warn(
+      "Roles migrator, app y readonly listos; extensiones unaccent y pg_trgm instaladas.",
+    );
   } finally {
     await client.end();
   }

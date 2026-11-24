@@ -1,6 +1,20 @@
 import { createHash, createHmac, pbkdf2Sync, randomBytes } from "node:crypto";
 import type { Client } from "pg";
 
+/** Extensiones que exige la migracion 013 (busqueda sin tildes y tolerante a tipeo). */
+export const REQUIRED_EXTENSIONS = ["unaccent", "pg_trgm"] as const;
+
+/**
+ * Instala las extensiones que las migraciones necesitan, con el usuario que corre el bootstrap (superusuario o duenio de
+ * la base: ambas son extensiones de confianza desde PostgreSQL 13). Idempotente. Va ANTES de la primera migracion; el
+ * migrator no puede instalarlas.
+ */
+export async function installRequiredExtensions(client: Client): Promise<void> {
+  for (const extension of REQUIRED_EXTENSIONS) {
+    await client.query(`CREATE EXTENSION IF NOT EXISTS ${extension}`);
+  }
+}
+
 /** Roles de base de datos (D18, D20). Se crean con `bootstrapRoles` (superusuario), nunca desde una migracion. */
 export const DB_ROLES = {
   /** Dueño de las tablas y de las funciones SECURITY DEFINER; solo lo usan las migraciones. */

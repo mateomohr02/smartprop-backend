@@ -6,6 +6,7 @@ import {
   bootstrapRoles,
   DEFAULT_IDLE_IN_TRANSACTION_TIMEOUT_MS,
   DEFAULT_STATEMENT_TIMEOUT_MS,
+  installRequiredExtensions,
   scramSha256Verifier,
 } from "../../src/db/roles.js";
 import { expectSqlState } from "../../test-utils/db-context.js";
@@ -268,6 +269,24 @@ describe("bootstrap de roles · SCRAM, timeouts y base endurecida (Postgres real
           } finally {
             await sequelize.close();
           }
+        },
+      );
+    });
+
+    it("installRequiredExtensions instala unaccent y pg_trgm, es idempotente y deja pasar la 013", async () => {
+      await withFreshDatabase(
+        "l3_extensiones_bootstrap",
+        async (db) => {
+          await bootstrapRoles(db, pg.rolePasswords);
+          await installRequiredExtensions(db);
+          await installRequiredExtensions(db);
+          const { rows } = await db.query<{ extname: string }>(
+            `SELECT extname FROM pg_extension WHERE extname IN ('unaccent', 'pg_trgm') ORDER BY 1`,
+          );
+          expect(rows.map((row) => row.extname)).toEqual(["pg_trgm", "unaccent"]);
+        },
+        async (uri) => {
+          await expect(migrateAs(uri)).resolves.toBeUndefined();
         },
       );
     });
