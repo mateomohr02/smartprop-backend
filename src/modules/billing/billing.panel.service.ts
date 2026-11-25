@@ -120,8 +120,8 @@ export function createBillingPanelService(deps: BillingPanelServiceDeps) {
 
   return {
     /**
-     * Estado de cobro para P8 (D45), siempre 200: dice si la inmobiliaria esta BONIFICADA (`active` sin suscripcion
-     * confirmada con Mercado Pago) y, si lo esta, el plan de su `Subscription` si esta habilita features (null si no). Nunca montos ni ids
+     * Estado de cobro para P8 (D45), siempre 200: dice si la inmobiliaria esta BONIFICADA (con la marca del superadmin, `active`
+     * y sin suscripcion confirmada con Mercado Pago) y, si lo esta, el plan de su `Subscription` si esta habilita features (null si no). Nunca montos ni ids
      * del proveedor. Solo lee el tenant del contexto; no cambia `GET /billing/subscription` ni abre ninguna ruta de cobro.
      */
     async overview(): Promise<BillingOverviewDto> {
@@ -129,7 +129,7 @@ export function createBillingPanelService(deps: BillingPanelServiceDeps) {
       const { transaction } = requireContext();
       const tenant = await TenantModel.findOne({
         where: { id: tenantId },
-        attributes: ["id", "status"],
+        attributes: ["id", "status", "complimentaryReason"],
         transaction,
       });
       if (!tenant) throw notFound();
@@ -142,6 +142,8 @@ export function createBillingPanelService(deps: BillingPanelServiceDeps) {
       });
       const complimentary = isComplimentaryTenant({
         tenantStatus: tenant.status,
+        // D45.2: sin la marca que pone el superadmin nunca es bonificada, aunque este `active` sin suscripcion.
+        marked: tenant.complimentaryReason !== null,
         hasPendingCharge: pendingCharge !== null,
         subscription: sub
           ? {

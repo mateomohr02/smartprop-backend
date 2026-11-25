@@ -25,7 +25,24 @@ describe("GET /billing/overview (D45)", () => {
   });
   beforeEach(async () => {
     await w.reset();
+    await w.signInRoot();
   });
+
+  /** Pone la marca de bonificada por la ruta REAL del backoffice (D45.1): solo la pone el superadmin. */
+  const complimentaryUrl = (tenant: "a" | "b") =>
+    `/api/v1/admin/tenants/${w.tenantId[tenant]}/complimentary`;
+  const adminPut = (url: string, body: object) =>
+    request(w.app)
+      .put(url)
+      .set({ Authorization: `Bearer ${w.root}` })
+      .send(body);
+  const adminDelete = (url: string) =>
+    request(w.app)
+      .delete(url)
+      .set({ Authorization: `Bearer ${w.root}` });
+  const mark = async (tenant: "a" | "b", reason = "Demo de SmartBusiness"): Promise<void> => {
+    await adminPut(complimentaryUrl(tenant), { reason }).expect(200);
+  };
 
   const overview = async (user: Parameters<BillingWorld["get"]>[0]) =>
     BillingOverviewResponseSchema.parse(
@@ -49,8 +66,26 @@ describe("GET /billing/overview (D45)", () => {
     );
   });
 
-  it("active sin fila Subscription: bonificada, sin plan; el 404 de /subscription no cambia", async () => {
+  it("SIN la marca: active sin suscripcion (el cliente nuevo de L11, antes de contratar) NO es bonificada", async () => {
     await withoutSubscription("b");
+    expect(await overview("ownerB")).toEqual({ complimentary: false, plan: null });
+    // Ni siquiera con una Subscription sin id del proveedor: sin marca, nunca.
+    await unconfirmedSubscription("a");
+    expect(await overview("ownerA")).toEqual({ complimentary: false, plan: null });
+    await w.get("ownerB", "/api/v1/billing/subscription").expect(404);
+  });
+
+  it("CON la marca y todo lo demas en orden: bonificada; al quitarla, deja de serlo", async () => {
+    await withoutSubscription("b");
+    await mark("b");
+    expect(await overview("ownerB")).toEqual({ complimentary: true, plan: null });
+    await adminDelete(complimentaryUrl("b")).expect(200);
+    expect(await overview("ownerB")).toEqual({ complimentary: false, plan: null });
+  });
+
+  it("active sin fila Subscription (con la marca): bonificada, sin plan; el 404 de /subscription no cambia", async () => {
+    await withoutSubscription("b");
+    await mark("b");
     expect(await overview("ownerB")).toEqual({ complimentary: true, plan: null });
     const res = await w.get("ownerB", "/api/v1/billing/subscription").expect(404);
     expect(res.body.code).toBe("NOT_FOUND");
@@ -58,6 +93,7 @@ describe("GET /billing/overview (D45)", () => {
 
   it("active con Subscription sin providerSubscriptionId: bonificada, con el plan y sin montos ni ids del proveedor", async () => {
     await unconfirmedSubscription("a");
+    await mark("a");
     const res = await w.get("ownerA", "/api/v1/billing/overview").expect(200);
     expect(BillingOverviewResponseSchema.parse(res.body).data).toEqual({
       complimentary: true,
@@ -72,6 +108,7 @@ describe("GET /billing/overview (D45)", () => {
 
   it("provisioning sin suscripcion: NO bonificada (sigue viendo «Contratar un plan»)", async () => {
     await withoutSubscription("b");
+    await mark("b");
     await w.setTenantStatus("b", "provisioning");
     expect(await overview("ownerB")).toEqual({ complimentary: false, plan: null });
     await w.get("ownerB", "/api/v1/billing/subscription").expect(404);
@@ -79,6 +116,7 @@ describe("GET /billing/overview (D45)", () => {
 
   it("past_due y blocked nunca son bonificada, aunque no haya suscripcion confirmada (ruta exenta del bloqueo)", async () => {
     await unconfirmedSubscription("a");
+    await mark("a");
     for (const status of ["past_due", "blocked", "site_suspended", "canceled"]) {
       await w.setTenantStatus("a", status);
       expect(await overview("ownerA")).toEqual({ complimentary: false, plan: null });
@@ -87,6 +125,7 @@ describe("GET /billing/overview (D45)", () => {
 
   it("active con un alta en curso (pendingProviderSubscriptionId, tras un checkout real): NO bonificada, y el plan elegido sin pagar no se muestra", async () => {
     await withoutSubscription("b");
+    await mark("b");
     expect(await overview("ownerB")).toEqual({ complimentary: true, plan: null });
     await w.post("ownerB", "/api/v1/billing/checkout", { planSlug: "premium" }).expect(201);
     const sub = await w.subscription("b");
@@ -100,6 +139,7 @@ describe("GET /billing/overview (D45)", () => {
 
   it("una bonificada con Subscription que contrata un cambio (checkout real) deja de serlo mientras hay algo pendiente", async () => {
     await unconfirmedSubscription("a");
+    await mark("a");
     expect((await overview("ownerA")).complimentary).toBe(true);
     await w.post("ownerA", "/api/v1/billing/checkout", { planSlug: "base" }).expect(201);
     expect(await overview("ownerA")).toEqual({ complimentary: false, plan: null });
@@ -107,6 +147,7 @@ describe("GET /billing/overview (D45)", () => {
 
   it("active con pendingPlanId y su preaprobacion pendiente (el par es inseparable en la base): NO bonificada", async () => {
     await unconfirmedSubscription("a");
+    await mark("a");
     await w.q(
       `UPDATE "Subscription" SET "pendingPlanId" = "planId", "pendingPriceSnapshot" = "priceSnapshot", "pendingProviderSubscriptionId" = $2 WHERE "tenantId" = $1`,
       [w.tenantId.a, "mp-pending-d45-1"],
@@ -116,6 +157,7 @@ describe("GET /billing/overview (D45)", () => {
 
   it("tenant canceled con la suscripcion cancelada y sin id del proveedor: NO bonificada", async () => {
     await unconfirmedSubscription("a");
+    await mark("a");
     await w.q(`UPDATE "Subscription" SET "status" = 'canceled' WHERE "tenantId" = $1`, [
       w.tenantId.a,
     ]);
@@ -125,6 +167,7 @@ describe("GET /billing/overview (D45)", () => {
 
   it("tenant past_due con providerSubscriptionId presente: NO bonificada (tiene suscripcion confirmada)", async () => {
     expect((await w.subscription("a")).providerSubscriptionId).not.toBeNull();
+    await mark("a");
     await w.setTenantStatus("a", "past_due");
     expect(await overview("ownerA")).toEqual({ complimentary: false, plan: null });
   });
@@ -132,6 +175,7 @@ describe("GET /billing/overview (D45)", () => {
   it("checkout y luego cancelar lo pendiente (DELETE /billing/pending-change): vuelve a ser bonificada (fija D45)", async () => {
     // Sin Subscription: el checkout crea el alta pendiente; al cancelarla, vuelve a no haber contratacion en curso.
     await withoutSubscription("b");
+    await mark("b");
     await w.post("ownerB", "/api/v1/billing/checkout", { planSlug: "premium" }).expect(201);
     expect((await overview("ownerB")).complimentary).toBe(false);
     await cancelPending("ownerB").expect(200);
@@ -141,6 +185,7 @@ describe("GET /billing/overview (D45)", () => {
     expect(await overview("ownerB")).toEqual({ complimentary: true, plan: null });
     // Con una Subscription sin id del proveedor (piloto): lo mismo.
     await unconfirmedSubscription("a");
+    await mark("a");
     await w.post("ownerA", "/api/v1/billing/checkout", { planSlug: "base" }).expect(201);
     expect((await overview("ownerA")).complimentary).toBe(false);
     await cancelPending("ownerA").expect(200);
@@ -151,8 +196,8 @@ describe("GET /billing/overview (D45)", () => {
   });
 
   it("un cobro pendiente (link de la configuracion que genero el superadmin) hace que P8 no lo esconda: NO bonificada", async () => {
-    await w.signInRoot();
     await withoutSubscription("b");
+    await mark("b");
     await w.q(`DELETE FROM "Charge" WHERE "tenantId" = $1`, [w.tenantId.b]);
     expect(await overview("ownerB")).toEqual({ complimentary: true, plan: null });
     await w
@@ -165,6 +210,7 @@ describe("GET /billing/overview (D45)", () => {
     await w.get("ownerB", "/api/v1/billing/subscription").expect(404);
     // El cobro pendiente es de B: A (bonificada, sin nada pendiente) no cambia.
     await unconfirmedSubscription("a");
+    await mark("a");
     expect((await overview("ownerA")).complimentary).toBe(true);
   });
 
@@ -348,6 +394,7 @@ describe("GET /billing/overview (D45)", () => {
   it("aislamiento: B no ve el estado de A y leerlo no cambia nada", async () => {
     // A bonificada con plan Premium; B con suscripcion confirmada.
     await unconfirmedSubscription("a");
+    await mark("a");
     const beforeA = await snapshotTenant(w.h.migrator, w.tenantId.a);
     const beforeB = await snapshotTenant(w.h.migrator, w.tenantId.b);
     expect(await overview("ownerA")).toEqual({
@@ -369,6 +416,7 @@ describe("GET /billing/overview (D45)", () => {
 
   it("las rutas de cobro no cambian por esto: una bonificada sigue pudiendo contratar por la API (D45.4)", async () => {
     await withoutSubscription("b");
+    await mark("b");
     await w.post("ownerB", "/api/v1/billing/checkout", { planSlug: "premium" }).expect(201);
   });
 });

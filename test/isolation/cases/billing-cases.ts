@@ -257,7 +257,7 @@ const pendingChangeCase: CustomCase = {
 };
 
 /**
- * D45 (SEC-01): el estado «bonificada» sale SOLO del tenant de la sesion. A queda bonificada (suscripcion sin id del
+ * D45 (SEC-01): el estado «bonificada» sale SOLO del tenant de la sesion. A queda bonificada (con la marca del superadmin, suscripcion sin id del
  * proveedor, plan Premium) y B con suscripcion confirmada: A ve su plan, B ve que NO esta bonificada y nada de A; ni un
  * `tenantId` en la URL ni un header ajeno cambia el resultado; leer no cambia ninguno de los dos.
  */
@@ -272,6 +272,20 @@ const overviewCase: CustomCase = {
       `UPDATE "Subscription" SET "providerSubscriptionId" = NULL WHERE "tenantId" = $1`,
       [world.seed.a.id],
     );
+    // La marca de bonificada (D45.1) solo la escribe el superadmin: se siembra con su contexto.
+    await world.migrator.query("BEGIN");
+    try {
+      await world.migrator.query(`SELECT set_config('app.role', 'superadmin', true)`);
+      await world.migrator.query(
+        `UPDATE "Tenant" SET "complimentaryReason" = 'Demo de SmartBusiness', "complimentarySince" = now()
+          WHERE "id" = $1`,
+        [world.seed.a.id],
+      );
+      await world.migrator.query("COMMIT");
+    } catch (error) {
+      await world.migrator.query("ROLLBACK");
+      throw error;
+    }
     const beforeA = await snapshotTenant(world.migrator, world.seed.a.id);
     const beforeB = await snapshotTenant(world.migrator, world.seed.b.id);
     const get = (tenant: "a" | "b", suffix = ""): request.Test =>

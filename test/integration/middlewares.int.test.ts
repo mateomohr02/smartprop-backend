@@ -640,8 +640,9 @@ describe("middlewares de L01 con Postgres real, rol app y RLS", () => {
       // (`GET /session` y `GET /users/lookup`, M5-05) + 31 del backoffice y del editor del sitio (M9-02: 16 de
       // inmobiliarias, 6 de errores y envios fallidos, 8 del editor y del canje de la vista previa, 1 de lectura de su
       // sesion) + 4 de auth de Google (D28: `providers`, `google/start`, `google/callback` y `google/exchange`)
-      // + 1 de usuarios (D29: `POST /users/invitations/:id/resend`).
-      expect(routes).toHaveLength(84);
+      // + 1 de usuarios (D29: `POST /users/invitations/:id/resend`) + 2 del backoffice de la marca de bonificada (D45:
+      // `PUT` y `DELETE /admin/tenants/:id/complimentary`).
+      expect(routes).toHaveLength(86);
       // Cada ruta de panel con :param tiene su recurso declarado.
       for (const route of routes.filter((r) => r.surface === "panel" && r.path.includes(":"))) {
         expect(route.resources.length).toBeGreaterThan(0);

@@ -113,6 +113,18 @@ export const ADMIN_CASES: Record<string, AdminCase> = {
     mayChange: ["Tenant"],
     expectMarkers: () => ["admin_action"],
   },
+  "PUT /api/v1/admin/tenants/:id/complimentary": {
+    kind: "admin",
+    params: idOfA,
+    body: { reason: "Prueba de aislamiento de la bonificacion" },
+    mayChange: ["Tenant"],
+    expectMarkers: () => ["complimentary"],
+  },
+  "DELETE /api/v1/admin/tenants/:id/complimentary": {
+    kind: "admin",
+    params: idOfA,
+    expectMarkers: () => ["complimentary"],
+  },
   "GET /api/v1/admin/tenants/:id/health": {
     kind: "admin",
     params: idOfA,

@@ -33,6 +33,9 @@ export class TenantModel extends Model<
   declare emailFromName: CreationOptional<string | null>;
   declare emailReplyTo: CreationOptional<string | null>;
   declare emailDomainStatus: CreationOptional<EmailDomainStatus>;
+  /** D45: marca de bonificada. Solo la escribe el superadmin (el trigger `tenant_protect_columns` la protege). */
+  declare complimentaryReason: CreationOptional<string | null>;
+  declare complimentarySince: CreationOptional<Date | null>;
   declare createdAt: CreationOptional<Date>;
   declare updatedAt: CreationOptional<Date>;
 
@@ -57,6 +60,8 @@ export class TenantModel extends Model<
         emailFromName: { type: DataTypes.TEXT, allowNull: true },
         emailReplyTo: { type: DataTypes.TEXT, allowNull: true },
         emailDomainStatus: { type: DataTypes.TEXT, allowNull: false, defaultValue: "unverified" },
+        complimentaryReason: { type: DataTypes.TEXT, allowNull: true },
+        complimentarySince: { type: DataTypes.DATE, allowNull: true },
         createdAt: DataTypes.DATE,
         updatedAt: DataTypes.DATE,
       },

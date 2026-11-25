@@ -34,6 +34,7 @@ import {
   type UpdateTenantEmailSender,
   type UpdateTenantFeatures,
   type SetEmailDomainStatus,
+  type SetTenantComplimentaryRequest,
 } from "@smartprop/shared";
 import { isDeepStrictEqual } from "node:util";
 import { UniqueConstraintError, type Sequelize } from "sequelize";
@@ -84,6 +85,8 @@ const TENANT_ATTRIBUTES = [
   "emailFromName",
   "emailReplyTo",
   "emailDomainStatus",
+  "complimentaryReason",
+  "complimentarySince",
   "createdAt",
   "updatedAt",
 ] as const;
@@ -226,6 +229,13 @@ export function createAdminTenantService({
       brokerLicense: tenant.brokerLicense,
       emailSender: toEmailSenderDto(tenant),
       subscription: subscription?.summary ?? null,
+      complimentary:
+        tenant.complimentaryReason !== null && tenant.complimentarySince !== null
+          ? {
+              reason: tenant.complimentaryReason,
+              since: tenant.complimentarySince.toISOString(),
+            }
+          : null,
       notices: buildBillingNotices({
         status: tenant.status,
         currentPeriodEnd: subscription?.summary.currentPeriodEnd ?? null,
@@ -504,6 +514,59 @@ export function createAdminTenantService({
           statusReason: tenant.statusReason,
           note: scrubText(input.note, 500),
         },
+      });
+      return detailOf(id);
+    },
+
+    /**
+     * D45 · pone la marca de bonificada (con motivo) o cambia el motivo si ya estaba (la fecha de alta se conserva). Solo el
+     * superadmin (el trigger `tenant_protect_columns` la protege del resto). Una inmobiliaria dada de baja (`canceled`,
+     * `purged`) no admite la marca (409, como la configuracion). Repetir el mismo pedido no cambia nada ni audita. El
+     * `AuditLog` NO lleva el texto del motivo: vive solo en `Tenant.complimentaryReason`.
+     */
+    async setComplimentary(
+      actor: SessionLocals,
+      id: string,
+      input: SetTenantComplimentaryRequest,
+    ): Promise<AdminTenantDetailDto> {
+      const tenant = await findTenant(id, true);
+      if (tenant.status === "canceled" || tenant.status === "purged") {
+        throw new CodedError(
+          "La inmobiliaria esta dada de baja: no admite la bonificacion",
+          409,
+          "INVALID_TRANSITION",
+        );
+      }
+      const wasMarked = tenant.complimentaryReason !== null;
+      if (wasMarked && tenant.complimentaryReason === input.reason) return detailOf(id);
+      tenant.complimentaryReason = input.reason;
+      if (!wasMarked || tenant.complimentarySince === null) {
+        tenant.complimentarySince = clock.now();
+      }
+      await tenant.save();
+      await auditAdmin(actor, {
+        action: ADMIN_AUDIT_ACTIONS.tenantComplimentarySet,
+        entity: "Tenant",
+        entityId: tenant.id,
+        before: { complimentary: wasMarked },
+        after: { complimentary: true },
+      });
+      return detailOf(id);
+    },
+
+    /** D45 · quita la marca de bonificada. Idempotente: sin marca no cambia nada ni audita. */
+    async clearComplimentary(actor: SessionLocals, id: string): Promise<AdminTenantDetailDto> {
+      const tenant = await findTenant(id, true);
+      if (tenant.complimentaryReason === null) return detailOf(id);
+      tenant.complimentaryReason = null;
+      tenant.complimentarySince = null;
+      await tenant.save();
+      await auditAdmin(actor, {
+        action: ADMIN_AUDIT_ACTIONS.tenantComplimentaryCleared,
+        entity: "Tenant",
+        entityId: tenant.id,
+        before: { complimentary: true },
+        after: { complimentary: false },
       });
       return detailOf(id);
     },
