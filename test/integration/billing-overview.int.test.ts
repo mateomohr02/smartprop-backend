@@ -414,6 +414,36 @@ describe("GET /billing/overview (D45)", () => {
     expect(diffSnapshots(beforeB, await snapshotTenant(w.h.migrator, w.tenantId.b))).toEqual([]);
   });
 
+  it("punta a punta: marcada -> checkout -> pago aprobado por webhook -> overview false con la marca todavia presente", async () => {
+    await unconfirmedSubscription("a");
+    await mark("a");
+    expect(await overview("ownerA")).toMatchObject({ complimentary: true });
+
+    await w.post("ownerA", "/api/v1/billing/checkout", { planSlug: "base" }).expect(201);
+    expect((await overview("ownerA")).complimentary).toBe(false);
+    const pendingId = String((await w.subscription("a")).pendingProviderSubscriptionId);
+    w.provider.setSubscription({
+      ...w.provider.subscription(pendingId)!,
+      status: "authorized",
+      nextPaymentDay: "2026-12-11",
+    });
+    const payment = await w.paymentFor("a", {
+      providerSubscriptionId: pendingId,
+      amount: Number((await w.subscription("a")).pendingPriceSnapshot),
+    });
+    expect((await w.deliver(payment)).body.data.outcome).toBe("applied");
+
+    // Ya paga: suscripcion confirmada. La marca sigue ahi (la quita el superadmin), pero no alcanza para ser bonificada.
+    expect((await w.subscription("a")).providerSubscriptionId).toBe(pendingId);
+    expect(await overview("ownerA")).toEqual({ complimentary: false, plan: null });
+    const [row] = await w.q<{ reason: string | null }>(
+      `SELECT "complimentaryReason" AS reason FROM "Tenant" WHERE "id" = $1`,
+      [w.tenantId.a],
+    );
+    expect(row!.reason).toBe("Demo de SmartBusiness");
+    await w.get("ownerA", "/api/v1/billing/subscription").expect(200);
+  });
+
   it("las rutas de cobro no cambian por esto: una bonificada sigue pudiendo contratar por la API (D45.4)", async () => {
     await withoutSubscription("b");
     await mark("b");
