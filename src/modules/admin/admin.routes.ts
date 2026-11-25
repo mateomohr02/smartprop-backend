@@ -10,6 +10,7 @@ import {
   OnboardingChecklistItemSchema,
   RetryOnboardingRequestSchema,
   SetEmailDomainStatusSchema,
+  SetTenantComplimentaryRequestSchema,
   UpdateAdminTenantSchema,
   UpdateChecklistItemSchema,
   UpdateTenantEmailSenderSchema,
@@ -24,6 +25,7 @@ import {
   type RetryOutboxJob,
   type OnboardingChecklistItem,
   type SetEmailDomainStatus,
+  type SetTenantComplimentaryRequest,
   type UpdateAdminTenant,
   type UpdateChecklistItem,
   type UpdateTenantEmailSender,
@@ -195,6 +197,41 @@ export function registerAdminRoutes(registry: RouteRegistry, deps: AdminModuleDe
             req.body as AdminChangeTenantStatus,
           ),
           "Estado actualizado.",
+        );
+      }),
+    })
+    .defineRoute({
+      method: "put",
+      path: "/api/v1/admin/tenants/:id/complimentary",
+      surface: "admin",
+      rateLimit: critical,
+      middlewares: [idParam],
+      body: SetTenantComplimentaryRequestSchema,
+      handler: catchAsync(async (req, res) => {
+        sendResponse(
+          res,
+          200,
+          await tenants.setComplimentary(
+            requireSession(res),
+            String(req.params.id),
+            req.body as SetTenantComplimentaryRequest,
+          ),
+          "Bonificacion registrada.",
+        );
+      }),
+    })
+    .defineRoute({
+      method: "delete",
+      path: "/api/v1/admin/tenants/:id/complimentary",
+      surface: "admin",
+      rateLimit: critical,
+      middlewares: [idParam],
+      handler: catchAsync(async (req, res) => {
+        sendResponse(
+          res,
+          200,
+          await tenants.clearComplimentary(requireSession(res), String(req.params.id)),
+          "Bonificacion quitada.",
         );
       }),
     })

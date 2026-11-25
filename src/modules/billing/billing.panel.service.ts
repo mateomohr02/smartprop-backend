@@ -6,11 +6,15 @@ import {
   toDayKey,
   type DayKey,
   type PlanSlug,
+  BillingOverviewDtoSchema,
   BillingSubscriptionDtoSchema,
   ChargeListDtoSchema,
   PaymentListDtoSchema,
   PlanListDtoSchema,
+  featuresFromSnapshot,
+  isComplimentaryTenant,
   toBillingAccessDto,
+  type BillingOverviewDto,
   type BillingSubscriptionDto,
   type ChargeDto,
   type ChargeListDto,
@@ -115,6 +119,51 @@ export function createBillingPanelService(deps: BillingPanelServiceDeps) {
   }
 
   return {
+    /**
+     * Estado de cobro para P8 (D45), siempre 200: dice si la inmobiliaria esta BONIFICADA (con la marca del superadmin, `active`
+     * y sin suscripcion confirmada con Mercado Pago) y, si lo esta, el plan de su `Subscription` si esta habilita features (null si no). Nunca montos ni ids
+     * del proveedor. Solo lee el tenant del contexto; no cambia `GET /billing/subscription` ni abre ninguna ruta de cobro.
+     */
+    async overview(): Promise<BillingOverviewDto> {
+      const tenantId = requireTenantId();
+      const { transaction } = requireContext();
+      const tenant = await TenantModel.findOne({
+        where: { id: tenantId },
+        attributes: ["id", "status", "complimentaryReason"],
+        transaction,
+      });
+      if (!tenant) throw notFound();
+      const sub = await SubscriptionModel.findOne({ where: { tenantId }, transaction });
+      // Un cobro por pagar (p. ej. el link de la configuracion que genero el superadmin): P8 no lo esconde.
+      const pendingCharge = await ChargeModel.findOne({
+        where: { tenantId, status: "pending" },
+        attributes: ["id", "tenantId"],
+        transaction,
+      });
+      const complimentary = isComplimentaryTenant({
+        tenantStatus: tenant.status,
+        // D45.2: sin la marca que pone el superadmin nunca es bonificada, aunque este `active` sin suscripcion.
+        marked: tenant.complimentaryReason !== null,
+        hasPendingCharge: pendingCharge !== null,
+        subscription: sub
+          ? {
+              providerSubscriptionId: sub.providerSubscriptionId,
+              pendingProviderSubscriptionId: sub.pendingProviderSubscriptionId,
+              pendingPlanId: sub.pendingPlanId,
+            }
+          : null,
+      });
+      // El plan solo se muestra si la suscripcion habilita features: un plan elegido y nunca pagado (alta cancelada) no.
+      const current =
+        complimentary && sub && featuresFromSnapshot(sub.featuresSnapshot).length > 0
+          ? await plans.findById(sub.planId)
+          : null;
+      return BillingOverviewDtoSchema.parse({
+        complimentary,
+        plan: current ? { slug: current.slug, name: current.name } : null,
+      });
+    },
+
     /**
      * Estado de la suscripcion. 404 si el tenant no tiene una confirmada (piloto sin suscripcion o alta todavia sin
      * pagar): el panel muestra los planes (`GET /billing/plans`) para contratar.

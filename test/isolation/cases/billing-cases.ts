@@ -256,6 +256,80 @@ const pendingChangeCase: CustomCase = {
   },
 };
 
+/**
+ * D45 (SEC-01): el estado «bonificada» sale SOLO del tenant de la sesion. A queda bonificada (con la marca del superadmin, suscripcion sin id del
+ * proveedor, plan Premium) y B con suscripcion confirmada: A ve su plan, B ve que NO esta bonificada y nada de A; ni un
+ * `tenantId` en la URL ni un header ajeno cambia el resultado; leer no cambia ninguno de los dos.
+ */
+const overviewCase: CustomCase = {
+  kind: "custom",
+  covers: ["SEC-01"],
+  async run(world, route) {
+    await world.reset();
+    const out: string[] = [];
+    const key = `${route.method.toUpperCase()} ${route.path}`;
+    await world.migrator.query(
+      `UPDATE "Subscription" SET "providerSubscriptionId" = NULL WHERE "tenantId" = $1`,
+      [world.seed.a.id],
+    );
+    // La marca de bonificada (D45.1) solo la escribe el superadmin: se siembra con su contexto.
+    await world.migrator.query("BEGIN");
+    try {
+      await world.migrator.query(`SELECT set_config('app.role', 'superadmin', true)`);
+      await world.migrator.query(
+        `UPDATE "Tenant" SET "complimentaryReason" = 'Demo de SmartBusiness', "complimentarySince" = now()
+          WHERE "id" = $1`,
+        [world.seed.a.id],
+      );
+      await world.migrator.query("COMMIT");
+    } catch (error) {
+      await world.migrator.query("ROLLBACK");
+      throw error;
+    }
+    const beforeA = await snapshotTenant(world.migrator, world.seed.a.id);
+    const beforeB = await snapshotTenant(world.migrator, world.seed.b.id);
+    const get = (tenant: "a" | "b", suffix = ""): request.Test =>
+      request(world.app)
+        .get(`${route.path}${suffix}`)
+        .set("Authorization", `Bearer ${world.panelToken(tenant, "owner")}`);
+    const own = await get("a");
+    if (
+      own.status !== 200 ||
+      !own.text.includes("premium") ||
+      !own.text.includes('"complimentary":true')
+    ) {
+      out.push(
+        `${key} [a]: respondio ${own.status} ${own.text}, se esperaba bonificada con premium`,
+      );
+    }
+    const foreign = get("b", `?tenantId=${world.seed.a.id}`).set("X-Tenant-Id", world.seed.a.id);
+    for (const [label, res] of [
+      ["b", await get("b")],
+      ["b con el tenantId de A en la URL y en un header", await foreign],
+    ] as const) {
+      if (
+        res.status !== 200 ||
+        !res.text.includes('"complimentary":false') ||
+        /premium/i.test(res.text)
+      ) {
+        out.push(
+          `${key} [${label}]: ${res.status} ${res.text}, se esperaba no bonificada sin datos de A`,
+        );
+      }
+      for (const marker of tenantMarkers(world, "a")) {
+        if (res.text.includes(marker))
+          out.push(`${key} [${label}]: contiene datos de A: ${marker}`);
+      }
+    }
+    const changedA = diffSnapshots(beforeA, await snapshotTenant(world.migrator, world.seed.a.id));
+    const changedB = diffSnapshots(beforeB, await snapshotTenant(world.migrator, world.seed.b.id));
+    if (changedA.length > 0 || changedB.length > 0) {
+      out.push(`${key}: una lectura cambio datos: ${[...changedA, ...changedB].join(", ")}`);
+    }
+    return out;
+  },
+};
+
 const panelBilling = (extra: Partial<PanelCase> = {}): PanelCase => ({
   kind: "panel",
   ownStatus: [200],
@@ -263,6 +337,7 @@ const panelBilling = (extra: Partial<PanelCase> = {}): PanelCase => ({
 });
 
 export const BILLING_CASES: Record<string, RouteCase> = {
+  "GET /api/v1/billing/overview": overviewCase,
   "GET /api/v1/billing/subscription": panelBilling({ expectOwnMarkers: () => ["Premium"] }),
   "GET /api/v1/billing/payments": panelBilling({
     expectOwnMarkers: (world) => [world.seed.a.providerPaymentId],

@@ -40,7 +40,11 @@ import {
   providerUnavailable,
 } from "./billing.charges.js";
 import type { BillingConfig } from "./billing.config.js";
-import { markProviderAmountSync, subscriptionFieldsFor } from "./billing.plans.js";
+import {
+  isUnpaidAltaSnapshot,
+  markProviderAmountSync,
+  subscriptionFieldsFor,
+} from "./billing.plans.js";
 
 export interface CheckoutServiceDeps {
   provider: MercadoPagoClient;
@@ -398,12 +402,16 @@ export function createCheckoutService(deps: CheckoutServiceDeps) {
         }
       } else {
         replacedPending = sub.pendingProviderSubscriptionId;
-        if (!activated) {
-          // Nunca se cobro: la fila sigue siendo un alta; se apunta al plan elegido ahora (sin features hasta pagar).
+        if (!activated && isUnpaidAltaSnapshot(sub.featuresSnapshot)) {
+          // «Fila sin features» = «alta sin pagar» (D24; `isUnpaidAltaSnapshot`): la fila se apunta al plan elegido ahora (sin
+          // features hasta pagar). No hay nada que perder; un plan sin features cae aca tambien, y es inocuo.
           Object.assign(sub, subscriptionFieldsFor(plan, { billingCycle: cycle, amount }), {
             featuresSnapshot: buildFeaturesSnapshot(plan.slug, []),
           });
         }
+        // Una fila que nunca se cobro pero SI habilita features es una inmobiliaria bonificada (D45): `planId`, el precio y
+        // `featuresSnapshot` no se tocan al iniciar un checkout (no pierde sus features sin pagar). El plan elegido, su precio
+        // y su ciclo viven en `pending*`; el primer pago aprobado regraba el snapshot del plan pagado (billing.payments.service).
         sub.pendingPlanId = plan.id;
         sub.pendingProviderSubscriptionId = created.providerSubscriptionId;
         // El precio y el ciclo de ESTE cambio quedan fijados ahora: es lo que se espera en su primer pago.
