@@ -28,6 +28,8 @@ describe("marca de bonificada en el backoffice (D45.1)", () => {
   beforeEach(async () => {
     await w.reset();
     await w.signInRoot();
+    // Los tenants sembrados ya pagan (id del proveedor): para poder marcarlos se les saca, salvo en las pruebas de la regla.
+    await w.q(`UPDATE "Subscription" SET "providerSubscriptionId" = NULL`);
   });
 
   const url = (id: string) => `/api/v1/admin/tenants/${id}/complimentary`;
@@ -74,6 +76,44 @@ describe("marca de bonificada en el backoffice (D45.1)", () => {
       after: { complimentary: true },
     });
     expect(JSON.stringify(log)).not.toContain(REASON);
+  });
+
+  it("una inmobiliaria que ya paga (suscripcion con providerSubscriptionId) no se bonifica: 409 SUBSCRIPTION_ACTIVE; el DELETE sigue permitido", async () => {
+    await put(w.tenantId.a, { reason: REASON }).expect(200);
+    // Ahora confirma una suscripcion de pago: el PUT se rechaza y nada cambia.
+    await w.q(
+      `UPDATE "Subscription" SET "providerSubscriptionId" = 'mp-sub-activa-1' WHERE "tenantId" = $1`,
+      [w.tenantId.a],
+    );
+    const before = await columns(w.tenantId.a);
+    const auditsBefore = (await audits()).length;
+    const res = await put(w.tenantId.a, { reason: "Otro motivo" });
+    expect(res.status).toBe(409);
+    expect(res.body.code).toBe("SUBSCRIPTION_ACTIVE");
+    expect(res.body.message).toBe("La inmobiliaria ya paga una suscripción: no se puede bonificar");
+    expect(await columns(w.tenantId.a)).toEqual(before);
+    expect(await audits()).toHaveLength(auditsBefore);
+
+    // Un tenant sin marca que ya paga tampoco se marca.
+    await w.q(
+      `UPDATE "Subscription" SET "providerSubscriptionId" = 'mp-sub-activa-2' WHERE "tenantId" = $1`,
+      [w.tenantId.b],
+    );
+    const other = await put(w.tenantId.b, { reason: REASON });
+    expect(other.status).toBe(409);
+    expect(other.body.code).toBe("SUBSCRIPTION_ACTIVE");
+    expect(await columns(w.tenantId.b)).toEqual([{ reason: null, since: null }]);
+
+    // Quitar la marca siempre se puede.
+    await del(w.tenantId.a).expect(200);
+    expect(await columns(w.tenantId.a)).toEqual([{ reason: null, since: null }]);
+  });
+
+  it("sin fila Subscription o con una sin id del proveedor, si se puede marcar", async () => {
+    await w.q(`DELETE FROM "Payment" WHERE "tenantId" = $1`, [w.tenantId.b]);
+    await w.q(`DELETE FROM "Subscription" WHERE "tenantId" = $1`, [w.tenantId.b]);
+    await put(w.tenantId.b, { reason: REASON }).expect(200);
+    await put(w.tenantId.a, { reason: REASON }).expect(200);
   });
 
   it("repetir el mismo pedido no cambia nada ni audita; otro motivo lo actualiza y conserva la fecha de alta", async () => {

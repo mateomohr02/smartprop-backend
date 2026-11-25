@@ -115,7 +115,14 @@ export const ADMIN_CASES: Record<string, AdminCase> = {
   },
   "PUT /api/v1/admin/tenants/:id/complimentary": {
     kind: "admin",
-    params: idOfA,
+    // A ya paga (id del proveedor): para poder marcarlo se le saca (D45: no se bonifica una suscripcion confirmada).
+    params: async (world) => {
+      await world.migrator.query(
+        `UPDATE "Subscription" SET "providerSubscriptionId" = NULL WHERE "tenantId" = $1`,
+        [world.seed.a.id],
+      );
+      return { id: world.seed.a.id };
+    },
     body: { reason: "Prueba de aislamiento de la bonificacion" },
     mayChange: ["Tenant"],
     expectMarkers: () => ["complimentary"],

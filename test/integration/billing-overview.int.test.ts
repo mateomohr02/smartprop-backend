@@ -166,8 +166,15 @@ describe("GET /billing/overview (D45)", () => {
   });
 
   it("tenant past_due con providerSubscriptionId presente: NO bonificada (tiene suscripcion confirmada)", async () => {
-    expect((await w.subscription("a")).providerSubscriptionId).not.toBeNull();
+    const confirmed = (await w.subscription("a")).providerSubscriptionId;
+    expect(confirmed).not.toBeNull();
+    // La marca no se puede poner sobre una suscripcion confirmada (409): se marca antes y se confirma despues.
+    await unconfirmedSubscription("a");
     await mark("a");
+    await w.q(`UPDATE "Subscription" SET "providerSubscriptionId" = $2 WHERE "tenantId" = $1`, [
+      w.tenantId.a,
+      confirmed,
+    ]);
     await w.setTenantStatus("a", "past_due");
     expect(await overview("ownerA")).toEqual({ complimentary: false, plan: null });
   });

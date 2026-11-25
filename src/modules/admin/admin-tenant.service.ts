@@ -41,6 +41,7 @@ import { UniqueConstraintError, type Sequelize } from "sequelize";
 import { DeploymentModel } from "../../db/models/deployment.model.js";
 import { OnboardingChecklistItemModel } from "../../db/models/onboarding-checklist-item.model.js";
 import { OnboardingRunModel } from "../../db/models/onboarding-run.model.js";
+import { SubscriptionModel } from "../../db/models/subscription.model.js";
 import { TenantSiteModel } from "../../db/models/tenant-site.model.js";
 import { TenantModel } from "../../db/models/tenant.model.js";
 import type { AdminBillingSource } from "../../db/repositories/admin-billing.repository.js";
@@ -521,7 +522,8 @@ export function createAdminTenantService({
     /**
      * D45 · pone la marca de bonificada (con motivo) o cambia el motivo si ya estaba (la fecha de alta se conserva). Solo el
      * superadmin (el trigger `tenant_protect_columns` la protege del resto). Una inmobiliaria dada de baja (`canceled`,
-     * `purged`) no admite la marca (409, como la configuracion). Repetir el mismo pedido no cambia nada ni audita. El
+     * `purged`) no admite la marca (409, como la configuracion), ni una que ya paga (suscripcion con `providerSubscriptionId`:
+     * 409 `SUBSCRIPTION_ACTIVE`). Repetir el mismo pedido no cambia nada ni audita. El
      * `AuditLog` NO lleva el texto del motivo: vive solo en `Tenant.complimentaryReason`.
      */
     async setComplimentary(
@@ -535,6 +537,19 @@ export function createAdminTenantService({
           "La inmobiliaria esta dada de baja: no admite la bonificacion",
           409,
           "INVALID_TRANSITION",
+        );
+      }
+      // Ya paga: no se bonifica una suscripcion confirmada con Mercado Pago (la marca no la cancela ni la ignora).
+      const subscription = await SubscriptionModel.findOne({
+        where: { tenantId: id },
+        attributes: ["id", "tenantId", "providerSubscriptionId"],
+        transaction: requireContext().transaction,
+      });
+      if (subscription !== null && subscription.providerSubscriptionId !== null) {
+        throw new CodedError(
+          "La inmobiliaria ya paga una suscripción: no se puede bonificar",
+          409,
+          "SUBSCRIPTION_ACTIVE",
         );
       }
       const wasMarked = tenant.complimentaryReason !== null;
